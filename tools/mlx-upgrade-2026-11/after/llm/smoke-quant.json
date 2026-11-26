@@ -1,0 +1,197 @@
+[
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 13.579207598107034,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Neris River.",
+        "outputTokens" : 16,
+        "prefillSeconds" : 0.417557954788208,
+        "promptTokens" : 40,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.6042410135269165
+      },
+      {
+        "decodeTokensPerSecond" : 14.233633483532715,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Through this process, plants convert light energy into chemical energy, which allows them to grow and sustain themselves.",
+        "outputTokens" : 39,
+        "prefillSeconds" : 0.18375098705291748,
+        "promptTokens" : 35,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.3538130521774292
+      },
+      {
+        "decodeTokensPerSecond" : 14.026075658725016,
+        "name" : "punctuation",
+        "output" : "The recent data suggests a significant shift in consumer behavior; don't overlook the correlation between social media and purchasing decisions.",
+        "outputTokens" : 24,
+        "prefillSeconds" : 0.18517696857452393,
+        "promptTokens" : 48,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.35929107666015625
+      },
+      {
+        "decodeTokensPerSecond" : 13.774430145924747,
+        "name" : "long_list",
+        "output" : "1. H\n2. He\n3. Li\n4. Be\n5. B\n6. C\n7. N\n8. O\n9. F\n10. Ne\n11. Na\n12. Mg",
+        "outputTokens" : 50,
+        "prefillSeconds" : 0.17939996719360352,
+        "promptTokens" : 43,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.35247504711151123
+      },
+      {
+        "decodeTokensPerSecond" : 14.027026833463292,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has a long history, evolving from a significant center under various empires, notably the Grand Duchy of Lithuania. It has served as a vital cultural and political hub, particularly within the Baltic region, and has experienced periods of both prosperity and turmoil throughout its history.",
+        "outputTokens" : 54,
+        "prefillSeconds" : 0.19681107997894287,
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.3870699405670166
+      },
+      {
+        "decodeTokensPerSecond" : 15.231113580611217,
+        "name" : "multiturn_2",
+        "output" : "Vilnius has held the title of capital at various points throughout its history, often depending on the ruling power. For instance, it was a key center under the Grand Duchy of Lithuania, which significantly shaped its role as a major political and cultural seat.",
+        "outputTokens" : 51,
+        "prefillSeconds" : 0.9748250246047974,
+        "promptTokens" : 105,
+        "reusedTokens" : 88,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 1.1239699125289917
+      }
+    ],
+    "quantizedKV" : true,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 18
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "gemma4-e2b-it-4bit"
+  },
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 18.07947668818875,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Vilnia River, which flows through the city and into the Baltic Sea.",
+        "outputTokens" : 28,
+        "prefillSeconds" : 0.2761598825454712,
+        "promptTokens" : 47,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4661749601364136
+      },
+      {
+        "decodeTokensPerSecond" : 17.88406310425843,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Inside their leaves, they use the sun's energy to turn these ingredients into sugar, which gives them the energy they need to grow.",
+        "outputTokens" : 45,
+        "prefillSeconds" : 0.2780719995498657,
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.46376991271972656
+      },
+      {
+        "decodeTokensPerSecond" : 20.779723155276795,
+        "name" : "punctuation",
+        "output" : "Why don't you ask her?",
+        "outputTokens" : 7,
+        "prefillSeconds" : 0.2961289882659912,
+        "promptTokens" : 54,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4998220205307007
+      },
+      {
+        "decodeTokensPerSecond" : 17.179217576840564,
+        "name" : "long_list",
+        "output" : "Hydrogen (H), Helium (He), Lithium (Li), Beryllium (Be), Boron (B), Carbon (C), Nitrogen (N), Oxygen (O), Fluorine (F), Neon (Ne), Sodium (Na), and Magnesium (Mg).",
+        "outputTokens" : 62,
+        "prefillSeconds" : 0.2559260129928589,
+        "promptTokens" : 50,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.43453705310821533
+      },
+      {
+        "decodeTokensPerSecond" : 17.561930790350896,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1944 and regained its status as the capital of independent Lithuania in 1990.",
+        "outputTokens" : 93,
+        "prefillSeconds" : 0.2751690149307251,
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.46268296241760254
+      },
+      {
+        "decodeTokensPerSecond" : 14.318642779748563,
+        "name" : "multiturn_2",
+        "output" : "Vilnius became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth from 1569 until 1795.",
+        "outputTokens" : 47,
+        "prefillSeconds" : 0.31340599060058594,
+        "promptTokens" : 156,
+        "reusedTokens" : 135,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 1.202625036239624
+      },
+      {
+        "decodeTokensPerSecond" : 17.17695817054492,
+        "name" : "raw_thinking",
+        "output" : "<think>\nThinking Process:\n\n1.  **Analyze the Request:**\n    *   Question: \"Is 91 prime?\"\n    *   Constraint: Answer in two or three sentences.\n    *   Style: Concise, factual.\n\n2.  **Determine the Fact:**\n   ",
+        "outputTokens" : 64,
+        "prefillSeconds" : 0.29296696186065674,
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4914569854736328
+      }
+    ],
+    "quantizedKV" : true,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 19
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "qwen35-4b-4bit"
+  }
+]

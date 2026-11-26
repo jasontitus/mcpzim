@@ -456,10 +456,23 @@ final class ZimDownloadManager: NSObject, ObservableObject {
                                                       received: Int64, expected: Int64,
                                                       live: Bool)]) {
         defer { updateSleepBlocker() }
+        var staleTaskIDs: [Int] = []
         for snapshot in snapshots where snapshot.live && !retiredTaskIDs.contains(snapshot.taskID) {
             guard !items.contains(where: { $0.id == snapshot.label.id }),
                   let url = URL(string: snapshot.label.urlString) else { continue }
             var item = Self.makeItem(label: snapshot.label, url: url)
+            // A model transfer left running by an earlier launch/build whose
+            // weights are already cached would re-pull gigabytes for nothing
+            // (and surface as an error if its signed CDN URL has expired).
+            // Cancel it; if the cached copy later fails its SHA-256 check the
+            // provider starts a fresh, current download itself.
+            if Self.cachedModelSatisfies(item), modelCompletions[item.id] == nil {
+                LogArchive.shared.trace("download: cancelled stale restored model transfer · id=\(item.id) · cached copy present")
+                staleTaskIDs.append(snapshot.taskID)
+                retiredTaskIDs.insert(snapshot.taskID)
+                Self.deleteResumeData(id: item.id)
+                continue
+            }
             item.receivedBytes = max(0, snapshot.received)
             if snapshot.expected > 0 { item.expectedBytes = snapshot.expected }
             items.append(item)
@@ -472,9 +485,30 @@ final class ZimDownloadManager: NSObject, ObservableObject {
             guard let label = Self.readResumeLabel(id: id),
                   let url = URL(string: label.urlString) else { continue }
             var item = Self.makeItem(label: label, url: url)
+            if Self.cachedModelSatisfies(item), modelCompletions[id] == nil {
+                LogArchive.shared.trace("download: dropped stale paused model transfer · id=\(id) · cached copy present")
+                Self.deleteResumeData(id: id)
+                continue
+            }
             item.state = .paused
             items.append(item)
         }
+        if !staleTaskIDs.isEmpty {
+            session.getAllTasks { tasks in
+                for task in tasks where staleTaskIDs.contains(task.taskIdentifier) {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+    /// A model row whose cache slot already holds a file of the expected size.
+    /// ZIM rows never qualify: a re-download of an existing archive is a
+    /// deliberate update.
+    nonisolated static func cachedModelSatisfies(_ item: Item) -> Bool {
+        guard item.kind == .model, let destination = item.destination else { return false }
+        return ArchiveFilePolicy.fileMatchesExpectedSize(destination,
+                                                        expectedBytes: item.expectedBytes)
     }
 
     func progress(taskID: Int, label: TaskLabel?,
@@ -589,6 +623,23 @@ final class ZimDownloadManager: NSObject, ObservableObject {
         // paused state it already has.
         if items[index].state == .paused { return }
         let isModel = items[index].kind == .model
+        LogArchive.shared.trace("download failed: \(items[index].title) · id=\(id) · "
+            + "resumable=\(resumeData != nil) · \(message)")
+        // A model transfer nobody in this process is waiting for (typically
+        // one an earlier build left in the shared background session) whose
+        // weights are already cached is just noise: drop it instead of
+        // showing a red error next to a model that loaded fine.
+        if isModel, modelCompletions[id] == nil, Self.cachedModelSatisfies(items[index]) {
+            LogArchive.shared.trace("download: discarded stale model transfer · id=\(id) · cached copy present")
+            retiredTaskIDs.insert(taskID)
+            taskIDToItemID[taskID] = nil
+            Self.deleteResumeData(id: id)
+            modelProgressCallbacks[id] = nil
+            modelWaitingCallbacks[id] = nil
+            rateClock[id] = nil
+            items.remove(at: index)
+            return
+        }
         if let resumeData, let label {
             Self.writeResumeData(resumeData, id: id)
             Self.writeResumeLabel(label, id: id)
@@ -799,10 +850,8 @@ private final class SessionDelegateShim: NSObject, URLSessionDownloadDelegate {
                     throw CocoaError(.fileNoSuchFile)
                 }
                 let destination = URL(fileURLWithPath: destPath)
-                let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode
-                guard statusCode == 200 || statusCode == 206 else {
-                    throw URLError(.badServerResponse)
-                }
+                try ArchiveFilePolicy.requireSuccessfulStatus(
+                    (downloadTask.response as? HTTPURLResponse)?.statusCode)
                 let expected = label?.expectedBytes ?? 0
                 if expected > 0 {
                     let got = (try? fm.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0

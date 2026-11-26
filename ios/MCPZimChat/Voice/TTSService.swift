@@ -26,6 +26,7 @@
 import AVFoundation
 import Foundation
 import Darwin
+import MCPZimKit
 
 public enum TTSChunkBoundary: Sendable {
     case sentence
@@ -264,7 +265,7 @@ public final class SystemTTSService: NSObject, TTSService, @unchecked Sendable {
     public private(set) var isSpeaking: Bool = false
 
     private let synth = AVSpeechSynthesizer()
-    private let languageCode: String?
+    public let languageCode: String?
     private var continuation: CheckedContinuation<Void, Never>?
 
     public init(languageCode: String? = nil) {
@@ -273,8 +274,15 @@ public final class SystemTTSService: NSObject, TTSService, @unchecked Sendable {
         synth.delegate = self
     }
 
+    /// AVSpeech does its own number/date reading in the voice's language,
+    /// and this voice also reads non-English archives, so it gets only the
+    /// language-neutral markdown/link/citation cleanup.
+    static func spokenText(_ text: String) -> String {
+        SpeechTextNormalizer.normalize(text, for: .system)
+    }
+
     public func speak(_ text: String) async throws {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.spokenText(text)
         guard !trimmed.isEmpty else { return }
         // Resolve the host language voice; AVSpeechUtterance picks the
         // user's default voice when this is nil.
@@ -465,15 +473,11 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: voicesURL.path) else {
             throw TTSError.modelMissing("voices.npz missing; download the Kokoro voice first.")
         }
-        self.kokoro = try KokoroTTS(modelPath: modelURL)
-        // `isPacked: true` matches the format of the voices.npz we
-        // download from the KokoroTestApp repo — MLXUtilsLibrary's
-        // newer NpyzReader signature requires it be explicit.
-        guard let loadedVoices = NpyzReader.read(fileFromPath: voicesURL, isPacked: true),
-              !loadedVoices.isEmpty else {
-            throw TTSError.synthesisFailed("voices.npz could not be parsed.")
-        }
-        guard let embedding = loadedVoices[voice + ".npy"] else {
+        // Reuse (or join) the model the voice controller started loading
+        // while the user was still speaking; never load a second copy.
+        let loaded = try KokoroSharedModel.shared.load(modelURL: modelURL, voicesURL: voicesURL)
+        self.kokoro = loaded.kokoro
+        guard let embedding = loaded.voices[voice + ".npy"] else {
             throw TTSError.synthesisFailed("Voice '\(voice)' not present in voices.npz.")
         }
         self.voiceEmbedding = embedding
@@ -491,14 +495,29 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
     /// execution cost into the listening window rather than the first answer.
     public func prepareForConversation() async throws {
         guard !isPrepared else { return }
-        let phrase = Self.prepForTTS(
-            "Preparing a natural voice to answer the next question clearly."
-        )
-        let samples = try await synthesizeOffMain(phrase)
-        guard !samples.isEmpty else {
-            throw TTSError.synthesisFailed("Kokoro preparation produced no audio.")
-        }
+        // Joins a warm-up already running on the shared model (started at
+        // the user's first recognized words) instead of racing it on MLX.
+        try await KokoroSharedModel.shared.warm(voice: voiceName)
         isPrepared = true
+    }
+
+    /// Load and warm Kokoro's model while the user is still speaking. Touches
+    /// no audio engine (creating one during capture has silenced the mic), so
+    /// it is safe to overlap capture; the service built after submission
+    /// reuses this model and its warm graph.
+    public static func warmSharedModelForUpcomingReply(voice: String) async throws {
+        let modelURL = KokoroAssets.localURL(
+            for: KokoroAssets.downloads.first { $0.filename == "kokoro-v1_0.safetensors" }!)
+        let voicesURL = KokoroAssets.localURL(
+            for: KokoroAssets.downloads.first { $0.filename == "voices.npz" }!)
+        _ = try KokoroSharedModel.shared.load(modelURL: modelURL, voicesURL: voicesURL)
+        try await KokoroSharedModel.shared.warm(voice: voice)
+    }
+
+    /// Drop the shared model when voice chat ends so its memory is returned,
+    /// matching the old per-session lifetime.
+    public static func releaseSharedModel() {
+        KokoroSharedModel.shared.release()
     }
 
     #if DEBUG
@@ -563,6 +582,7 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
         // without the audible gap you'd get by awaiting each chunk's
         // playback before synthesising the next.
         let cleaned = Self.prepForTTS(trimmed)
+        guard !cleaned.isEmpty else { return }
         let chunks = Self.chunkForTTS(cleaned)
         if !engine.isRunning { try engine.start() }
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
@@ -607,8 +627,10 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
     public func speakChunk(_ text: String) async throws {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
-        beginSpeaking()
         let cleaned = Self.prepForTTS(raw)
+        // A chunk can normalize to nothing (a lone markdown marker).
+        guard !cleaned.isEmpty else { return }
+        beginSpeaking()
         let subChunks = Self.chunkForTTS(cleaned)
         if !engine.isRunning { try engine.start() }
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
@@ -652,93 +674,12 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
         finishSpeaking()
     }
 
-    /// Normalise text before it reaches Kokoro's G2P. The phonemiser is
-    /// fragile around parenthesised phrases ("(unnamed road)" → "memenax"
-    /// from the user's route trace), roadway abbreviations ("CA 82" →
-    /// "see-ay eighty-two"), and markdown syntax. Keep this cheap +
-    /// conservative: string substitution only, no lookups.
+    /// Normalise text before it reaches Kokoro's G2P. Every speech path
+    /// (`speak`, `speakChunk`, warm-up, benchmark render) calls this; the
+    /// rules live in MCPZimKit's `SpeechTextNormalizer` so they are unit
+    /// tested and shared with Supertonic and the system voice.
     static func prepForTTS(_ s: String) -> String {
-        var t = s
-        // Parenthesised notes confuse G2P. Keep content, drop brackets.
-        // Route turn-by-turn comes out as "Hamilton Ave for 0.2 mi (~0.5 min)"
-        // which Kokoro then reads as a phonetic gibberish — the "mi" /
-        // "min" / "~" combo in particular. Expand before the phonemiser
-        // ever sees it.
-        t = t.replacingOccurrences(of: "(unnamed road)", with: "an unnamed road")
-        t = t.replacingOccurrences(of: "(unnamed)", with: "an unnamed road")
-        // Regex-based unit expansion. Word boundary on the right so we
-        // don't mangle identifiers like "mission" or "minnesota".
-        let unitPatterns: [(pattern: String, replacement: String)] = [
-            (#"(\d+(?:\.\d+)?)\s*mi\b"#,  "$1 miles"),
-            (#"(\d+(?:\.\d+)?)\s*min\b"#, "$1 minutes"),
-            (#"(\d+(?:\.\d+)?)\s*km\b"#,  "$1 kilometres"),
-            (#"(\d+(?:\.\d+)?)\s*hr\b"#,  "$1 hours"),
-            (#"(\d+(?:\.\d+)?)\s*h\b"#,   "$1 hours"),
-            (#"(\d+(?:\.\d+)?)\s*ft\b"#,  "$1 feet"),
-            (#"(\d+(?:\.\d+)?)\s*m\b"#,   "$1 metres"),
-        ]
-        for (pat, rep) in unitPatterns {
-            t = t.replacingOccurrences(of: pat, with: rep, options: .regularExpression)
-        }
-        // `~N` (approximately) → "about N". Same for `≈`.
-        t = t.replacingOccurrences(of: "~", with: "about ")
-        t = t.replacingOccurrences(of: "≈", with: "about ")
-        // Decimal numbers — Kokoro's G2P ("22.4") collapses to silence
-        // on some locales, which is why "22.4 miles" was being read as
-        // "about miles". Expand to "22 point 4 miles" which the
-        // phonemiser handles reliably.
-        t = t.replacingOccurrences(
-            of: #"(\d+)\.(\d+)"#, with: "$1 point $2",
-            options: .regularExpression
-        )
-        // Drop parens after unit expansion (keeps the content flowing).
-        t = t.replacingOccurrences(of: "(", with: ", ")
-        t = t.replacingOccurrences(of: ")", with: "")
-        // `Dr.` and `St.` are ambiguous in conversational answers. Expanding
-        // them globally made "Dr. Vladimir" become "Drive Vladimir" and
-        // "St. Petersburg" become "Street Petersburg." Treat them as road
-        // suffixes only in the route forms we actually emit: before a comma,
-        // distance/direction continuation, or the end of the utterance.
-        let contextualStreetSuffixes: [(pattern: String, replacement: String)] = [
-            (#"\bDr\.(?=\s*(?:,|$|\d|for\b|toward\b|then\b|and\b))"#, "Drive"),
-            (#"\bSt\.(?=\s*(?:,|$|\d|for\b|toward\b|then\b|and\b))"#, "Street"),
-        ]
-        for (pattern, replacement) in contextualStreetSuffixes {
-            t = t.replacingOccurrences(
-                of: pattern, with: replacement, options: .regularExpression)
-        }
-
-        // Unambiguous highway / road abbreviations.
-        let replacements: [(String, String)] = [
-            ("CA ", "California State Route "),
-            ("US ", "U.S. Route "),
-            ("I-", "Interstate "),
-            ("Ave.", "Avenue"), ("Blvd.", "Boulevard"),
-            ("Rd.", "Road"), ("Ln.", "Lane"),
-            ("Ct.", "Court"), ("Pl.", "Place"), ("Pkwy.", "Parkway"),
-            ("Expwy.", "Expressway"), ("Expy.", "Expressway"),
-            ("Hwy.", "Highway"),
-        ]
-        for (src, dst) in replacements {
-            t = t.replacingOccurrences(of: src, with: dst)
-        }
-        // Markdown we don't want spoken literally.
-        t = t.replacingOccurrences(of: "**", with: "")
-        t = t.replacingOccurrences(of: "__", with: "")
-        t = t.replacingOccurrences(of: "`", with: "")
-        // Kokoro's G2P treats hyphens in compound words as phrase
-        // breaks, so "deep-dish pizza" comes out with a noticeable
-        // pause between each word. Collapsing to a space lets it
-        // phonemise as a single phrase. Only catches intra-word
-        // hyphens (letter-dash-letter); preserves dashes that mean
-        // "minus" or a range ("2024-2025").
-        t = t.replacingOccurrences(
-            of: #"(?<=\p{L})-(?=\p{L})"#, with: " ",
-            options: .regularExpression
-        )
-        // Collapse any doubled whitespace introduced by the above.
-        while t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        SpeechTextNormalizer.normalize(s, for: .kokoro)
     }
 
     /// Split a reply into ≤~400-character chunks at sentence boundaries.
@@ -796,6 +737,108 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
         player.stop()
         stateLock.unlock()
         for waiter in waiters { waiter.resume() }
+    }
+}
+
+/// One Kokoro model per voice session, shared between the early warm-up and
+/// the playback service. Loading is single-flight (a second caller waits for
+/// the in-progress load instead of loading another ~360 MB copy) and the
+/// warm-up synthesis is single-flight per voice, so it never runs
+/// concurrently with itself on the same MLX graph.
+final class KokoroSharedModel: @unchecked Sendable {
+    static let shared = KokoroSharedModel()
+
+    private let condition = NSCondition()
+    private var loading = false
+    private var model: (kokoro: KokoroTTS, voices: [String: MLXArray])?
+    private var generation = 0
+    private var warmedVoices: Set<String> = []
+    private var warmTasks: [String: Task<Void, Error>] = [:]
+
+    func load(modelURL: URL, voicesURL: URL) throws -> (kokoro: KokoroTTS, voices: [String: MLXArray]) {
+        condition.lock()
+        while loading { condition.wait() }
+        if let model { condition.unlock(); return model }
+        loading = true
+        let loadGeneration = generation
+        condition.unlock()
+
+        let result = Result { () throws -> (kokoro: KokoroTTS, voices: [String: MLXArray]) in
+            let kokoro = try KokoroTTS(modelPath: modelURL)
+            // `isPacked: true` matches the voices.npz we download from the
+            // KokoroTestApp repo; MLXUtilsLibrary requires it explicitly.
+            guard let voices = NpyzReader.read(fileFromPath: voicesURL, isPacked: true),
+                  !voices.isEmpty else {
+                throw TTSError.synthesisFailed("voices.npz could not be parsed.")
+            }
+            return (kokoro, voices)
+        }
+
+        condition.lock()
+        loading = false
+        // A release() during the load means voice chat ended: hand the
+        // caller its copy but do not keep it cached.
+        if case .success(let loaded) = result, generation == loadGeneration {
+            model = loaded
+        }
+        condition.broadcast()
+        condition.unlock()
+        return try result.get()
+    }
+
+    func warm(voice: String) async throws {
+        guard let task = try warmTask(for: voice) else { return }
+        defer { finishWarm(voice: voice, task: task) }
+        try await task.value
+    }
+
+    /// The shared warm-up for `voice`: nil when already warm, otherwise the
+    /// in-flight task (joined) or a newly started one.
+    private func warmTask(for voice: String) throws -> Task<Void, Error>? {
+        condition.lock()
+        defer { condition.unlock() }
+        if warmedVoices.contains(voice) { return nil }
+        if let existing = warmTasks[voice] { return existing }
+        guard let model else { throw TTSError.synthesisFailed("Kokoro model is not loaded.") }
+        let warmGeneration = generation
+        let task = Task.detached(priority: .utility) { [self] in
+            guard let embedding = model.voices[voice + ".npy"] else {
+                throw TTSError.synthesisFailed("Voice '\(voice)' not present in voices.npz.")
+            }
+            let language: Language = voice.hasPrefix("a") ? .enUS : .enGB
+            let phrase = KokoroTTSService.prepForTTS(
+                "Preparing a natural voice to answer the next question clearly.")
+            let (samples, _) = try model.kokoro.generateAudio(
+                voice: embedding, language: language, text: phrase, speed: 1.0)
+            Memory.clearCache()
+            guard !samples.isEmpty else {
+                throw TTSError.synthesisFailed("Kokoro preparation produced no audio.")
+            }
+            markWarmed(voice: voice, generation: warmGeneration)
+        }
+        warmTasks[voice] = task
+        return task
+    }
+
+    private func markWarmed(voice: String, generation warmGeneration: Int) {
+        condition.lock()
+        if generation == warmGeneration { warmedVoices.insert(voice) }
+        condition.unlock()
+    }
+
+    private func finishWarm(voice: String, task: Task<Void, Error>) {
+        condition.lock()
+        if warmTasks[voice] == task { warmTasks[voice] = nil }
+        condition.unlock()
+    }
+
+    func release() {
+        condition.lock()
+        generation += 1
+        model = nil
+        warmedVoices.removeAll()
+        warmTasks.removeAll()
+        condition.unlock()
     }
 }
 

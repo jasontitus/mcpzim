@@ -1,3 +1,4 @@
+#if Diarizer
 import Accelerate
 import CoreML
 import Foundation
@@ -69,9 +70,17 @@ public final class SortformerDiarizer: Diarizer {
     // Native mel spectrogram (used when useNativePreprocessing is enabled)
     private let melSpectrogram = AudioMelSpectrogram()
 
-    // Audio buffering
+    // Audio buffering. `audioBuffer` always starts at sample
+    // `melFramesEmitted * melStride - nFFT/2` of the session's virtually
+    // center-padded stream; it is seeded with the nFFT/2-zero batch left pad
+    // at reset.
     private var audioBuffer: [Float] = []
     private var lastAudioSample: Float = 0
+    /// Frames of the session's mel stream emitted so far.
+    internal private(set) var melFramesEmitted: Int = 0
+    /// Set once `padAndEmitRemainingMelLocked` has flushed the final frames.
+    private var melInputExhausted: Bool = false
+    private var warnedDroppedAudio: Bool = false
 
     // Feature buffering
     internal var featureBuffer: [Float] = []
@@ -92,6 +101,7 @@ public final class SortformerDiarizer: Diarizer {
         self.stateUpdater = SortformerStateUpdater(config: config)
         self._state = SortformerStreamingState(config: config)
         self._timeline = DiarizerTimeline(config: timelineConfig)
+        resetMelStreamLocked()
     }
 
     /// Initialize with CoreML models (combined pipeline mode).
@@ -183,17 +193,41 @@ public final class SortformerDiarizer: Diarizer {
 
     /// Internal reset - caller must hold lock
     private func resetBuffersLocked(keepingSpeakers: Bool = false) {
-        audioBuffer = []
-        featureBuffer = []
-        lastAudioSample = 0
-        startFeat = 0
+        resetMelStreamLocked()
         diarizerChunkIndex = 0
         _numFramesProcessed = 0
-        _realSamplesReceived = 0
         _finalized = false
         _timeline.reset(keepingSpeakers: keepingSpeakers)
 
         featureBuffer.reserveCapacity((config.chunkMelFrames + config.coreFrames) * config.melFeatures)
+    }
+
+    /// Reset the incremental mel stream: an empty feature buffer and an audio
+    /// buffer seeded with the batch left pad (nFFT/2 zeros) - caller must
+    /// hold lock.
+    private func resetMelStreamLocked() {
+        featureBuffer.removeAll(keepingCapacity: true)
+        startFeat = 0
+        lastAudioSample = 0
+        melFramesEmitted = 0
+        melInputExhausted = false
+        warnedDroppedAudio = false
+        _realSamplesReceived = 0
+        audioBuffer.removeAll(keepingCapacity: true)
+        audioBuffer.append(contentsOf: [Float](repeating: 0, count: melSpectrogram.nFFT / 2))
+    }
+
+    /// True (after a one-time warning) when the mel stream is exhausted and
+    /// incoming audio must be dropped; buffering it would grow without bound
+    /// since nothing consumes audio after `finalizeSession` - caller must
+    /// hold lock.
+    private func shouldDropAudioLocked() -> Bool {
+        guard melInputExhausted else { return false }
+        if !warnedDroppedAudio {
+            warnedDroppedAudio = true
+            logger.warning("Audio added after finalizeSession is ignored; call reset() to start a new session")
+        }
+        return true
     }
 
     /// Cleanup resources.
@@ -287,16 +321,25 @@ public final class SortformerDiarizer: Diarizer {
             _timeline.reset(keepingSpeakers: true)
             var occupiedIndices = Set(_timeline.speakers.keys)
 
+            // Every exit (guard failures and thrown errors included) must
+            // clear the enrollment clip's mel stream: padAndEmitRemainingMel
+            // sets the exhausted latch, which would otherwise silently
+            // disable all further streaming until reset().
+            defer {
+                resetMelStreamLocked()
+                diarizerChunkIndex = 0
+                _numFramesProcessed = 0
+            }
+
             // Clear audio and feature buffers to avoid enrolling this speaker with stale audio.
-            startFeat = 0
-            lastAudioSample = 0
+            resetMelStreamLocked()
             diarizerChunkIndex = 0
-            audioBuffer.removeAll(keepingCapacity: true)
-            featureBuffer.removeAll(keepingCapacity: true)
-            _realSamplesReceived = 0
+            _realSamplesReceived = normalized.count
             audioBuffer.append(contentsOf: normalized)
 
-            preprocessAudioToFeaturesLocked()
+            // The enrollment clip is a complete utterance: emit its full
+            // mel stream, right pad included.
+            padAndEmitRemainingMelLocked()
 
             // Accumulate per-slot speech frames from the diarizer updates rather than
             // from persisted timeline segments, so enrollment works even when the
@@ -336,13 +379,6 @@ public final class SortformerDiarizer: Diarizer {
                                 + "at index \(bestSlot) and overwritingAssignedSpeakerName=false"
                         )
                         _timeline.reset(keepingSpeakersWhere: { occupiedIndices.contains($0.index) })
-                        _numFramesProcessed = 0
-                        diarizerChunkIndex = 0
-                        startFeat = 0
-                        lastAudioSample = 0
-                        audioBuffer.removeAll(keepingCapacity: true)
-                        featureBuffer.removeAll(keepingCapacity: true)
-                        _realSamplesReceived = 0
                         return nil
                     }
                     logger.warning(
@@ -361,13 +397,6 @@ public final class SortformerDiarizer: Diarizer {
             }
 
             _timeline.reset(keepingSpeakersWhere: { occupiedIndices.contains($0.index) })
-            _numFramesProcessed = 0
-            diarizerChunkIndex = 0
-            startFeat = 0
-            lastAudioSample = 0
-            audioBuffer.removeAll(keepingCapacity: true)
-            featureBuffer.removeAll(keepingCapacity: true)
-            _realSamplesReceived = 0
 
             logger.info(
                 "Enrolled speaker \(description) with \(normalized.count) samples "
@@ -388,6 +417,7 @@ public final class SortformerDiarizer: Diarizer {
     ///   - sourceSampleRate: Source audio sample rate
     public func addAudio(_ samples: [Float]) {
         lock.withLock {
+            guard !shouldDropAudioLocked() else { return }
             audioBuffer.append(contentsOf: samples)
             _realSamplesReceived += samples.count
             preprocessAudioToFeaturesLocked()
@@ -405,6 +435,7 @@ public final class SortformerDiarizer: Diarizer {
     ) throws {
         let normalized = try normalizeSamples(samples, sourceSampleRate: sourceSampleRate)
         lock.withLock {
+            guard !shouldDropAudioLocked() else { return }
             audioBuffer.append(contentsOf: normalized)
             _realSamplesReceived += normalized.count
             preprocessAudioToFeaturesLocked()
@@ -421,6 +452,7 @@ public final class SortformerDiarizer: Diarizer {
         sourceSampleRate: Double? = nil
     ) throws where C.Element == Float {
         try lock.withLock {
+            guard !shouldDropAudioLocked() else { return }
             if let sourceSampleRate, sourceSampleRate != Double(config.sampleRate) {
                 let normalized = try normalizeSamples(Array(samples), sourceSampleRate: sourceSampleRate)
                 audioBuffer.append(contentsOf: normalized)
@@ -455,6 +487,7 @@ public final class SortformerDiarizer: Diarizer {
     ) throws -> DiarizerTimelineUpdate?
     where C.Element == Float {
         return try lock.withLock {
+            guard !shouldDropAudioLocked() else { return nil }
             if let sourceSampleRate, sourceSampleRate != Double(config.sampleRate) {
                 let normalized = try normalizeSamples(Array(samples), sourceSampleRate: sourceSampleRate)
                 audioBuffer.append(contentsOf: normalized)
@@ -479,7 +512,9 @@ public final class SortformerDiarizer: Diarizer {
         return try _timeline.addChunk(chunk)
     }
 
-    private func makeStreamingChunkLocked() throws -> DiarizerChunkResult? {
+    /// - Parameter isFinal: Whether no more audio will arrive, so the final chunks may take whatever
+    ///   right context is left instead of waiting for a full one.
+    private func makeStreamingChunkLocked(isFinal: Bool = false) throws -> DiarizerChunkResult? {
         guard let models = _models else {
             throw SortformerError.notInitialized
         }
@@ -490,7 +525,8 @@ public final class SortformerDiarizer: Diarizer {
         var newTentativeFrameCount = 0
 
         // Step 1: Run preprocessor on available audio
-        while let (chunkFeatures, chunkLengths) = getNextChunkFeaturesLocked() {
+        while let next = getNextChunkFeaturesLocked(isFinal: isFinal) {
+            let (chunkFeatures, chunkLengths, leftOffset, rightOffset) = next
             // Cooperative cancellation: throws `CancellationError` if the enclosing Swift
             // `Task` was cancelled, before the next (expensive) inference call.
             try Task.checkCancellation()
@@ -513,13 +549,13 @@ public final class SortformerDiarizer: Diarizer {
             let embLength = output.chunkLength
             let chunkEmbs = Array(output.chunkEmbeddings.prefix(embLength * config.preEncoderDims))
 
-            // Update state with correct context values
+            // Update state with correct context values (the final chunks can have less right context)
             let updateResult = try stateUpdater.streamingUpdate(
                 state: &_state,
                 chunk: chunkEmbs,
                 preds: probabilities,
-                leftContext: diarizerChunkIndex > 0 ? config.chunkLeftContext : 0,
-                rightContext: config.chunkRightContext
+                leftContext: (leftOffset + config.subsamplingFactor / 2) / config.subsamplingFactor,
+                rightContext: (rightOffset + config.subsamplingFactor - 1) / config.subsamplingFactor
             )
 
             // Accumulate confirmed results
@@ -547,10 +583,11 @@ public final class SortformerDiarizer: Diarizer {
 
     /// Finalize the current streaming session.
     ///
-    /// Drains any remaining full-right-context chunks from the audio buffer
-    /// (matching offline mode's `SortformerFeatureLoader` gate), then absorbs
-    /// the trailing tentative predictions into the timeline as finalized —
-    /// equivalent to offline `rebuild(... isComplete: true)`.
+    /// Drains the remaining audio, giving the final chunks whatever right
+    /// context is left (matching offline mode's `SortformerFeatureLoader`), so
+    /// every frame gets a prediction, then absorbs any trailing tentative
+    /// predictions into the timeline as finalized — equivalent to offline
+    /// `rebuild(... isComplete: true)`.
     ///
     /// Idempotent: subsequent calls return `nil`.
     ///
@@ -565,20 +602,18 @@ public final class SortformerDiarizer: Diarizer {
             }
             guard !_finalized else { return nil }
 
-            // Drain every remaining full-rc chunk. preprocessAudioToFeaturesLocked
-            // only emits one chunk's worth of mel features per call, so loop:
-            // preprocess audio → drain feature chunks → repeat until the audio
-            // buffer can't yield another full chunk.
+            // Emit the trailing mel frames (whose windows overlap the batch
+            // right pad), then drain every remaining chunk, down to the last
+            // partial one.
             var aggFinalized: [Float] = []
             var aggTentative: [Float] = []
             var didDrain = false
-            preprocessAudioToFeaturesLocked()
-            while let chunk = try makeStreamingChunkLocked() {
+            padAndEmitRemainingMelLocked()
+            while let chunk = try makeStreamingChunkLocked(isFinal: true) {
                 aggFinalized.append(contentsOf: chunk.finalizedPredictions)
                 aggTentative = chunk.tentativePredictions
                 _numFramesProcessed += chunk.finalizedFrameCount
                 didDrain = true
-                preprocessAudioToFeaturesLocked()
             }
 
             // Absorb trailing tentative as finalized — mirrors offline
@@ -712,7 +747,7 @@ public final class SortformerDiarizer: Diarizer {
             }
 
             // Reset for fresh processing
-            let keepSpeakers = keepSpeakers ?? (featureBuffer.isEmpty && audioBuffer.isEmpty && diarizerChunkIndex == 0)
+            let keepSpeakers = keepSpeakers ?? (_realSamplesReceived == 0 && diarizerChunkIndex == 0)
             if !keepSpeakers {
                 _state = SortformerStreamingState(config: config)
             }
@@ -801,50 +836,74 @@ public final class SortformerDiarizer: Diarizer {
 
     // MARK: - Helpers
 
-    /// Preprocess audio into mel features - caller must hold lock
+    /// Preprocess audio into mel features - caller must hold lock.
+    ///
+    /// Emits every frame of the session's batch-equivalent (center-padded)
+    /// mel stream whose window is already covered by received samples, so
+    /// frame count and values do not depend on how the audio was batched
+    /// into `addAudio` calls. Frame k spans samples
+    /// `[k * melStride - melWindow/2, k * melStride + melWindow/2)`; the
+    /// trailing frames whose windows overlap the batch right pad are emitted
+    /// by `padAndEmitRemainingMelLocked` at session end.
     private func preprocessAudioToFeaturesLocked() {
-        let targetFeatureFrames = startFeat + config.coreFrames + config.chunkRightContext * config.subsamplingFactor
-        preprocessAudioToFeatureTargetLocked(targetFeatureFrames: targetFeatureFrames)
+        guard !melInputExhausted else { return }
+        let halfWindow = config.melWindow / 2
+        guard _realSamplesReceived >= halfWindow else { return }
+        let computableFrames = (_realSamplesReceived - halfWindow) / config.melStride + 1
+        let count = computableFrames - melFramesEmitted
+        guard count > 0 else { return }
+        emitMelFramesLocked(count)
     }
 
-    private func preprocessAudioToFeatureTargetLocked(targetFeatureFrames: Int) {
-        guard !audioBuffer.isEmpty else { return }
-        if audioBuffer.count < config.melWindow { return }
-
-        let featLength = featureBuffer.count / config.melFeatures
-        let framesNeeded = targetFeatureFrames - featLength
-        guard framesNeeded > 0 else { return }
-
-        let samplesNeeded: Int
-        if featureBuffer.isEmpty {
-            samplesNeeded = (framesNeeded - 1) * config.melStride + config.melWindow
-        } else {
-            samplesNeeded = framesNeeded * config.melStride
-        }
-
-        guard audioBuffer.count >= samplesNeeded else { return }
-
+    /// Compute the next `count` frames of the mel stream from `audioBuffer`
+    /// and append them to `featureBuffer`, consuming `count * melStride`
+    /// samples - caller must hold lock and guarantee the buffer covers the
+    /// frames' windows.
+    private func emitMelFramesLocked(_ count: Int) {
         let (mel, melLength, _) = melSpectrogram.computeFlatTransposed(
             audio: audioBuffer,
-            lastAudioSample: lastAudioSample
+            lastAudioSample: lastAudioSample,
+            paddingMode: .prePadded,
+            expectedFrameCount: count
         )
-
-        guard melLength > 0 else { return }
-
+        assert(melLength == count && mel.count == count * config.melFeatures)
         featureBuffer.append(contentsOf: mel)
 
-        // Invert the center-padded frame count formula to compute samples consumed.
-        // This ensures samplesConsumed ≤ audioBuffer.count, preserving leftover samples
-        // and maintaining preemphasis continuity across streaming chunks.
-        let samplesConsumed = (melLength - 1) * config.melStride + config.melWindow - melSpectrogram.nFFT
+        let samplesConsumed = count * config.melStride
+        lastAudioSample = audioBuffer[samplesConsumed - 1]
+        audioBuffer.removeFirst(samplesConsumed)
+        melFramesEmitted += count
+    }
 
-        if samplesConsumed <= audioBuffer.count {
-            lastAudioSample = audioBuffer[samplesConsumed - 1]
-            audioBuffer.removeFirst(samplesConsumed)
-        } else {
-            lastAudioSample = 0
-            audioBuffer.removeAll()
+    /// Emit the remaining frames of the mel stream by appending the batch
+    /// right pad, reaching the exact frame count batch (`.center`) mode
+    /// produces for the complete session audio - caller must hold lock.
+    /// Idempotent; further audio is ignored once called.
+    private func padAndEmitRemainingMelLocked() {
+        guard !melInputExhausted else { return }
+        melInputExhausted = true
+        guard _realSamplesReceived > 0 else { return }
+
+        let totalFrames =
+            1 + (_realSamplesReceived + melSpectrogram.nFFT - config.melWindow) / config.melStride
+        let remaining = totalFrames - melFramesEmitted
+        guard remaining > 0 else { return }
+
+        // The pad is a preemphasis-cancelling decay rather than literal
+        // zeros: the in-place preemphasis filter turns it into the exact
+        // zeros of the batch right pad.
+        let padLength = melSpectrogram.nFFT / 2
+        var tail = [Float](repeating: 0, count: padLength)
+        if melSpectrogram.preemph != 0, let lastReal = audioBuffer.last {
+            var value = lastReal
+            for i in 0..<padLength {
+                value *= melSpectrogram.preemph
+                tail[i] = value
+            }
         }
+        audioBuffer.append(contentsOf: tail)
+
+        emitMelFramesLocked(remaining)
     }
 
     private func normalizeSamples(
@@ -862,14 +921,27 @@ public final class SortformerDiarizer: Diarizer {
     }
 
     /// Get next chunk features (for testing)
-    internal func getNextChunkFeatures() -> (mel: [Float], melLength: Int)? {
+    internal func getNextChunkFeatures(isFinal: Bool = false) -> (mel: [Float], melLength: Int)? {
         lock.lock()
         defer { lock.unlock() }
-        return getNextChunkFeaturesLocked()
+        return getNextChunkFeaturesLocked(isFinal: isFinal).map { ($0.mel, $0.melLength) }
+    }
+
+    /// Emit the trailing mel frames as `finalizeSession` would, without
+    /// requiring loaded models (for testing).
+    internal func padAndEmitRemainingMel() {
+        lock.lock()
+        defer { lock.unlock() }
+        padAndEmitRemainingMelLocked()
     }
 
     /// Get next chunk features - caller must hold lock
-    private func getNextChunkFeaturesLocked() -> (mel: [Float], melLength: Int)? {
+    ///
+    /// - Parameter isFinal: Whether the session is being finalized: the mel stream is complete, so the
+    ///   final chunks take whatever right context is left (offline `SortformerFeatureLoader` chunking).
+    private func getNextChunkFeaturesLocked(
+        isFinal: Bool = false
+    ) -> (mel: [Float], melLength: Int, leftOffset: Int, rightOffset: Int)? {
         let featLength = featureBuffer.count / config.melFeatures
         let coreFrames = config.chunkLen * config.subsamplingFactor
         let leftContextFrames = config.chunkLeftContext * config.subsamplingFactor
@@ -881,17 +953,18 @@ public final class SortformerDiarizer: Diarizer {
         // Need at least one core frame
         guard endFeat > startFeat else { return nil }
 
-        // Ensure we have the full chunk context (Core + RC)
-        // This prevents issuing chunks too early with zero right context.
+        // While audio can still arrive, wait for the full chunk context (Core + RC)
+        // so chunks aren't issued too early with less right context.
         // Alignment:
         // Chunk 0: startFeat=0. Need 48+56=104 frames. (Returns 104 frames). Matches Batch.
         // Chunk 1: startFeat=8. Need 56+56=112 frames (relative). (Returns 112 frames).
-        guard endFeat + rightContextFrames <= featLength else { return nil }
+        // When finalizing, the final chunks take whatever right context is left, like offline
+        // mode, so the tail isn't dropped.
+        guard isFinal || endFeat + rightContextFrames <= featLength else { return nil }
 
         // Calculate offsets
         let leftOffset = min(leftContextFrames, startFeat)
-        // Since we guarded above, we know we have full right context
-        let rightOffset = rightContextFrames
+        let rightOffset = min(rightContextFrames, featLength - endFeat)
 
         // Extract chunk with context
         let chunkStartFrame = startFeat - leftOffset
@@ -914,6 +987,7 @@ public final class SortformerDiarizer: Diarizer {
             startFeat -= framesToRemove
         }
 
-        return (mel, chunkLength)
+        return (mel, chunkLength, leftOffset, rightOffset)
     }
 }
+#endif

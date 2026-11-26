@@ -344,6 +344,12 @@ settles on.
    against the concrete context cap and bit-rate being chosen — don't
    default to TurboQuant by habit if we're going aggressive on bit-rate.
 
+## Status as of 2026-11-26 (upstream mlx-swift-lm 3.33.0; local Gemma 4 patch retired)
+
+- The vendored `ios/LocalPackages/mlx-swift-lm` is now upstream **3.33.0**. Upstream #237 does what our Option 1 patch did (quantized `updateQuantized` + `quantizedScaledDotProductAttention`, and KV-shared layers get the donor's full-history *quantized* tuple — no FP16 dequant), and #342 drops the redundant `k_proj`/`v_proj`/`k_norm` of KV-shared layers in `sanitize`. Our patch removed those modules without the sanitize step, so on the old fork `mlx-community/gemma-4-e2b-it-4bit` did not load at all. Patch record: `ios/LocalPackages/mlx-swift-lm/MCPZIM_PATCHES.md`.
+- **Who quantizes changed.** `Gemma4Provider` no longer passes `kvBits` to `TokenIterator`: the iterator converted entries in its *private copy* of the cache array, so the cache published for the next turn kept FP16 full-attention layers frozen at the prompt length while the sliding layers advanced. On a cache HIT the full-attention layers silently lacked the previous reply (3.33 asserts on it: "Attention cache offsets diverged before storage adoption"). Now the provider quantizes its own array after each turn (`Gemma4Provider.quantizeOwnedKVCache`) and in `primeCache`. A fresh-prefill turn therefore decodes against FP16 full-attention K/V; everything reused across turns (and what lingers between them) is 4-bit. Sliding layers stay FP16.
+- Regression harness: `tools/mlx-upgrade-2026-11/` (`MCPZimEvalCLI --mlx-smoke --quant-kv` runs the phone path on a Mac).
+
 ## Status as of 2026-04-21 (KV quant live again)
 
 Option 1 is **wired and on by default** on iOS after a full migration

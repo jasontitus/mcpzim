@@ -1,0 +1,210 @@
+[
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 14.336452214264181,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Neris River.",
+        "outputTokens" : 16,
+        "prefillSeconds" : 3.6926859617233276,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nWhat is the capital of Lithuania, and on what river does it sit?<turn|>\n<|turn>model\n",
+        "promptTokens" : 40,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 4.160161018371582
+      },
+      {
+        "decodeTokensPerSecond" : 18.95955903651234,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Through this process, plants convert light energy into chemical energy, which allows them to grow and sustain themselves.",
+        "outputTokens" : 39,
+        "prefillSeconds" : 0.29200100898742676,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nExplain photosynthesis to a ten-year-old.<turn|>\n<|turn>model\n",
+        "promptTokens" : 35,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5216350555419922
+      },
+      {
+        "decodeTokensPerSecond" : 18.939374912363675,
+        "name" : "punctuation",
+        "output" : "The solar system, a vast collection of celestial bodies, doesn't obey simple, predictable laws.",
+        "outputTokens" : 20,
+        "prefillSeconds" : 0.15052592754364014,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nWrite one sentence that uses a comma, a question mark, an apostrophe, and the word don't.<turn|>\n<|turn>model\n",
+        "promptTokens" : 48,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.3036379814147949
+      },
+      {
+        "decodeTokensPerSecond" : 19.402374722494006,
+        "name" : "long_list",
+        "output" : "1. H\n2. He\n3. Li\n4. Be\n5. B\n6. C\n7. N\n8. O\n9. F\n10. Ne\n11. Na\n12. Mg",
+        "outputTokens" : 50,
+        "prefillSeconds" : 0.15491199493408203,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nList the first twelve chemical elements by atomic number, one per line, with their symbols.<turn|>\n<|turn>model\n",
+        "promptTokens" : 43,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.30890190601348877
+      },
+      {
+        "decodeTokensPerSecond" : 20.049953587008115,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has a long and complex history, evolving from a significant center under various empires, including the Grand Duchy of Lithuania and the Polish-Lithuanian Commonwealth. It has served as a vital cultural and political hub, experiencing periods of prosperity and turmoil throughout its history.",
+        "outputTokens" : 55,
+        "prefillSeconds" : 0.15033090114593506,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nTell me briefly about the history of Vilnius.<turn|>\n<|turn>model\n",
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.29875898361206055
+      },
+      {
+        "decodeTokensPerSecond" : 18.94329965373317,
+        "name" : "multiturn_2",
+        "output" : "Vilnius has served as a capital at various points throughout its history, most notably under the Grand Duchy of Lithuania. Its status as a major center has been fluid, reflecting the shifting political and cultural dominance of the region.",
+        "outputTokens" : 45,
+        "prefillSeconds" : 0.10328197479248047,
+        "prompt" : "<bos><|turn>user\nYou are a concise, factual assistant. Answer in two or three sentences.\nTell me briefly about the history of Vilnius.<turn|>\n<|turn>model\nVilnius has a long and complex history, evolving from a significant center under various empires, including the Grand Duchy of Lithuania and the Polish-Lithuanian Commonwealth. It has served as a vital cultural and political hub, experiencing periods of prosperity and turmoil throughout its history.<turn|>\n<|turn>user\nWhen did it become the capital?<turn|>\n<|turn>model\n",
+        "promptTokens" : 106,
+        "reusedTokens" : 89,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.20912206172943115
+      }
+    ],
+    "quantizedKV" : false,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 18
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "gemma4-e2b-it-4bit"
+  },
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 18.78378476329441,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Vilnia River, which flows through the city and into the Baltic Sea.",
+        "outputTokens" : 28,
+        "prefillSeconds" : 1.7835400104522705,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nWhat is the capital of Lithuania, and on what river does it sit?<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 47,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 4.71583890914917
+      },
+      {
+        "decodeTokensPerSecond" : 23.41224969074286,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Inside their leaves, they use the sun's energy to turn these ingredients into sugar, which gives them the energy they need to grow.",
+        "outputTokens" : 45,
+        "prefillSeconds" : 0.21223807334899902,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nExplain photosynthesis to a ten-year-old.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.383139967918396
+      },
+      {
+        "decodeTokensPerSecond" : 25.08633793824268,
+        "name" : "punctuation",
+        "output" : "Why don't you ask her?",
+        "outputTokens" : 7,
+        "prefillSeconds" : 0.1972949504852295,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nWrite one sentence that uses a comma, a question mark, an apostrophe, and the word don't.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 54,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.35754597187042236
+      },
+      {
+        "decodeTokensPerSecond" : 21.43778658667328,
+        "name" : "long_list",
+        "output" : "Hydrogen (H), Helium (He), Lithium (Li), Beryllium (Be), Boron (B), Carbon (C), Nitrogen (N), Oxygen (O), Fluorine (F), Neon (Ne), Sodium (Na), and Magnesium (Mg).",
+        "outputTokens" : 62,
+        "prefillSeconds" : 0.20553600788116455,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nList the first twelve chemical elements by atomic number, one per line, with their symbols.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 50,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.36419999599456787
+      },
+      {
+        "decodeTokensPerSecond" : 21.420101749877066,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1944 and regained its status as the capital of independent Lithuania in 1990.",
+        "outputTokens" : 93,
+        "prefillSeconds" : 0.20884191989898682,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nTell me briefly about the history of Vilnius.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.3706040382385254
+      },
+      {
+        "decodeTokensPerSecond" : 22.828296734989387,
+        "name" : "multiturn_2",
+        "output" : "Vilnius became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth from 1569 until 1795.",
+        "outputTokens" : 47,
+        "prefillSeconds" : 0.12077903747558594,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nTell me briefly about the history of Vilnius.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\nVilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1944 and regained its status as the capital of independent Lithuania in 1990.<|im_end|>\n<|im_start|>user\nWhen did it become the capital?<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 156,
+        "reusedTokens" : 135,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.22315502166748047
+      },
+      {
+        "decodeTokensPerSecond" : 21.827025951406252,
+        "name" : "raw_thinking",
+        "output" : "<think>\nThinking Process:\n\n1.  **Analyze the Request:**\n    *   Question: \"Is 91 prime?\"\n    *   Constraint: Answer in two or three sentences.\n    *   Style: Concise, factual.\n\n2.  **Determine the Fact:**\n   ",
+        "outputTokens" : 64,
+        "prefillSeconds" : 0.20581400394439697,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nIs 91 prime?<|im_end|>\n<|im_start|>assistant\n",
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.35987603664398193
+      }
+    ],
+    "quantizedKV" : false,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 19
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "qwen35-4b-4bit"
+  }
+]

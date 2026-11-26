@@ -1,7 +1,14 @@
+#if Diarizer
 import Accelerate
 @preconcurrency import CoreML
 import Foundation
 import OSLog
+
+@available(macOS 14.0, iOS 17.0, *)
+private enum OfflinePreparationWorkerResult: Sendable {
+    case segmentation(SegmentationOutput, TimeInterval)
+    case embeddings([TimedEmbedding], TimeInterval)
+}
 
 @available(macOS 14.0, iOS 17.0, *)
 public final class OfflineDiarizerManager {
@@ -11,14 +18,47 @@ public final class OfflineDiarizerManager {
     // CoreML models are not Sendable but are used read-only after initialization.
     // We manage the safety ourselves by only writing during initialization.
     nonisolated(unsafe) private var models: OfflineDiarizerModels?
+    /// Runs `embedSpans`; replaced with the models, like them only written during initialization.
+    nonisolated(unsafe) private var spanEmbedder: OfflineSpanEmbedder?
 
     public init(config: OfflineDiarizerConfig = .default) {
         self.config = config
     }
 
     public func initialize(models: OfflineDiarizerModels) {
+        if Self.isBnnsCrashProneOS(ProcessInfo.processInfo.operatingSystemVersion) {
+            logger.warning(
+                "macOS 14 has a known Apple BNNS bug that can crash offline "
+                    + "diarization (EXC_BAD_ACCESS in libBNNS) when predictions run on the "
+                    + "BNNS CPU path. Reproduced 1200/1200 with .cpuAndNeuralEngine on "
+                    + "hosts without an ANE; serialization does not help. GPU-enabled "
+                    + "routing (.all) is reported to stop reproduction but is unverified. "
+                    + "Fixed in macOS 15. "
+                    + "See https://github.com/FluidInference/FluidAudio/issues/878")
+        }
         self.models = models
+        self.spanEmbedder = OfflineSpanEmbedder(models: models, config: config)
         logger.info("Offline diarizer models initialized")
+    }
+
+    #if os(macOS)
+    private static let runningOnMacOS = true
+    #else
+    private static let runningOnMacOS = false
+    #endif
+
+    /// macOS 14 carries an Apple BNNS bug that crashes Core ML predictions on
+    /// the BNNS CPU path (`BNNSGraphContextExecute_v2` → `_platform_memmove`,
+    /// #661/#878). Deterministic on machines without an ANE, intermittent on
+    /// Apple Silicon when predictions fall back from the ANE. Serialization does
+    /// not avoid it. The #878 matrix only tested `.cpuAndNeuralEngine`; its
+    /// harness notes that GPU-enabled routing (`.all`) stops reproduction, which
+    /// is unverified as a mitigation. Apple fixed it in macOS 15. iOS is
+    /// unflagged — no reproduction has been reported on the iOS 17 line.
+    static func isBnnsCrashProneOS(
+        _ version: OperatingSystemVersion, onMacOS: Bool = runningOnMacOS
+    ) -> Bool {
+        onMacOS && version.majorVersion == 14
     }
 
     /// Ensure offline diarizer models are available, downloading and compiling them when needed.
@@ -137,6 +177,36 @@ public final class OfflineDiarizerManager {
         audioLoadingSeconds: TimeInterval,
         progressCallback: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> DiarizationResult {
+        let prepared = try await prepare(
+            audioSource: audioSource,
+            audioLoadingSeconds: audioLoadingSeconds,
+            progressCallback: progressCallback
+        )
+        return try cluster(prepared)
+    }
+
+    /// Runs deterministic segmentation and embedding extraction over `audio`.
+    ///
+    /// - Parameters:
+    ///   - audio: Mono audio samples at the model's target sample rate.
+    ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
+    public func prepare(
+        audio: [Float],
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PreparedDiarization {
+        try await prepare(
+            audioSource: ArrayAudioSampleSource(samples: audio),
+            audioLoadingSeconds: 0,
+            progressCallback: progressCallback
+        )
+    }
+
+    /// Runs deterministic segmentation and embedding extraction over `audioSource`.
+    public func prepare(
+        audioSource: AudioSampleSource,
+        audioLoadingSeconds: TimeInterval = 0,
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PreparedDiarization {
         try config.validate()
         if models == nil {
             try await prepareModels()
@@ -146,7 +216,7 @@ public final class OfflineDiarizerManager {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
         }
 
-        let totalStart = Date()
+        let prepareStart = Date()
         let totalChunks = max(
             1, (audioSource.sampleCount + config.samplesPerStep - 1) / config.samplesPerStep)
 
@@ -154,74 +224,127 @@ public final class OfflineDiarizerManager {
         let chunkStream = streamPair.stream
         let chunkContinuation = streamPair.continuation
 
-        // Capture models for concurrent tasks
         let capturedModels = models
         let capturedConfig = config
 
-        let segmentationTask = Task.detached(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> (SegmentationOutput, TimeInterval) in
-            let processor = OfflineSegmentationProcessor()
-            let start = Date()
-            do {
-                let segmentation = try await processor.process(
-                    audioSource: audioSource,
-                    segmentationModel: capturedModels.segmentationModel,
-                    config: capturedConfig,
-                    chunkHandler: { chunk in
-                        progressCallback?(chunk.chunkIndex + 1, totalChunks)
-                        switch chunkContinuation.yield(chunk) {
-                        case .enqueued, .dropped:
-                            return .continue
-                        case .terminated:
-                            return .stop
-                        @unknown default:
-                            return .stop
+        let results = try await withThrowingTaskGroup(
+            of: OfflinePreparationWorkerResult.self,
+            returning: (
+                segmentation: (SegmentationOutput, TimeInterval),
+                embeddings: ([TimedEmbedding], TimeInterval)
+            ).self
+        ) { group in
+            group.addTask(priority: .userInitiated) { [capturedModels, capturedConfig] in
+                let processor = OfflineSegmentationProcessor()
+                let start = Date()
+                do {
+                    let segmentation = try await processor.process(
+                        audioSource: audioSource,
+                        segmentationModel: capturedModels.segmentationModel,
+                        config: capturedConfig,
+                        chunkHandler: { chunk in
+                            progressCallback?(chunk.chunkIndex + 1, totalChunks)
+                            switch chunkContinuation.yield(chunk) {
+                            case .enqueued, .dropped:
+                                return .continue
+                            case .terminated:
+                                return .stop
+                            @unknown default:
+                                return .stop
+                            }
                         }
-                    }
+                    )
+                    chunkContinuation.finish()
+                    return .segmentation(
+                        segmentation,
+                        Date().timeIntervalSince(start)
+                    )
+                } catch {
+                    chunkContinuation.finish(throwing: error)
+                    throw error
+                }
+            }
+
+            group.addTask(priority: .userInitiated) { [capturedModels, capturedConfig] in
+                let extractor = OfflineEmbeddingExtractor(
+                    fbankModel: capturedModels.fbankModel,
+                    embeddingModel: capturedModels.embeddingModel,
+                    pldaTransform: PLDATransform(
+                        pldaRhoModel: capturedModels.pldaRhoModel,
+                        psi: capturedModels.pldaPsi
+                    ),
+                    config: capturedConfig
                 )
-                chunkContinuation.finish()
-                return (segmentation, Date().timeIntervalSince(start))
+                let start = Date()
+                let embeddings = try await extractor.extractEmbeddings(
+                    audioSource: audioSource,
+                    segmentationStream: chunkStream
+                )
+                return .embeddings(
+                    embeddings,
+                    Date().timeIntervalSince(start)
+                )
+            }
+
+            var segmentationResult: (SegmentationOutput, TimeInterval)?
+            var embeddingResult: ([TimedEmbedding], TimeInterval)?
+
+            do {
+                while let result = try await group.next() {
+                    switch result {
+                    case .segmentation(let segmentation, let duration):
+                        segmentationResult = (segmentation, duration)
+                    case .embeddings(let embeddings, let duration):
+                        embeddingResult = (embeddings, duration)
+                    }
+                }
             } catch {
+                group.cancelAll()
                 chunkContinuation.finish(throwing: error)
                 throw error
             }
+
+            guard let segmentationResult, let embeddingResult else {
+                throw OfflineDiarizationError.processingFailed(
+                    "Offline preparation workers ended without complete results"
+                )
+            }
+            return (segmentationResult, embeddingResult)
         }
 
-        let embeddingTask = Task.detached(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> ([TimedEmbedding], TimeInterval) in
-            let extractor = OfflineEmbeddingExtractor(
-                fbankModel: capturedModels.fbankModel,
-                embeddingModel: capturedModels.embeddingModel,
-                pldaTransform: PLDATransform(pldaRhoModel: capturedModels.pldaRhoModel, psi: capturedModels.pldaPsi),
-                config: capturedConfig
-            )
-            let start = Date()
-            let embeddings = try await extractor.extractEmbeddings(
-                audioSource: audioSource,
-                segmentationStream: chunkStream
-            )
-            return (embeddings, Date().timeIntervalSince(start))
-        }
-
-        let segmentationResult: (SegmentationOutput, TimeInterval)
-        let embeddingResult: ([TimedEmbedding], TimeInterval)
-        do {
-            async let awaitedSegmentation = segmentationTask.value
-            async let awaitedEmbeddings = embeddingTask.value
-            segmentationResult = try await awaitedSegmentation
-            embeddingResult = try await awaitedEmbeddings
-        } catch {
-            segmentationTask.cancel()
-            embeddingTask.cancel()
-            chunkContinuation.finish(throwing: error)
-            throw error
-        }
+        let segmentationResult = results.segmentation
+        let embeddingResult = results.embeddings
 
         let (segmentation, segmentationTime) = segmentationResult
         logger.debug("Segmentation completed in \(segmentationTime)s (async)")
 
         let (timedEmbeddings, embeddingTime) = embeddingResult
         logger.debug("Embedding extraction produced \(timedEmbeddings.count) vectors in \(embeddingTime)s (async)")
+
+        return PreparedDiarization(
+            audioSource: audioSource,
+            segmentation: segmentation,
+            timedEmbeddings: timedEmbeddings,
+            audioLoadingSeconds: audioLoadingSeconds,
+            segmentationSeconds: segmentationTime,
+            embeddingExtractionSeconds: embeddingTime,
+            prepareWallSeconds: Date().timeIntervalSince(prepareStart)
+        )
+    }
+
+    /// Clusters and reconstructs a prepared diarization without repeating model inference.
+    ///
+    /// The receiving instance supplies its models and configuration, and must already be
+    /// initialized. Reusing a prepared value is supported.
+    public func cluster(_ prepared: PreparedDiarization) throws -> DiarizationResult {
+        guard let models else {
+            throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+
+        let clusterPhaseStart = Date()
+        let audioSource = prepared.audioSource
+        let segmentation = prepared.segmentation
+        let timedEmbeddings = prepared.timedEmbeddings
 
         let pldaTransform = PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi)
 
@@ -288,18 +411,12 @@ public final class OfflineDiarizerManager {
             )
         }
 
-        let centroidComputation = computeCentroids(
-            trainingEmbeddings: trainingEmbeddings,
+        let (centroids, assignments) = clusterAssignments(
             vbxOutput: vbxOutput,
-            initialClusters: initialClusters
-        )
-        var centroids = centroidComputation.centroids
-        if centroids.isEmpty {
-            centroids = computeFallbackCentroids(from: embeddingFeatures)
-        }
-        let assignments = assignEmbeddings(
+            trainingEmbeddings: trainingEmbeddings,
             embeddingFeatures: embeddingFeatures,
-            centroids: centroids
+            initialClusters: initialClusters,
+            chunkIndices: timedEmbeddings.map(\.chunkIndex)
         )
 
         let chunkAssignments = buildChunkAssignments(
@@ -370,14 +487,20 @@ public final class OfflineDiarizerManager {
             )
             : nil
 
-        let totalProcessing = Date().timeIntervalSince(totalStart)
+        // Total pipeline wall time: the prepare phase plus this cluster phase. When called
+        // back-to-back via `process(...)` this equals the pre-split single-call measurement.
+        let totalProcessing = prepared.prepareWallSeconds + Date().timeIntervalSince(clusterPhaseStart)
         let timings = PipelineTimings(
             modelCompilationSeconds: models.compilationDuration,
-            audioLoadingSeconds: audioLoadingSeconds,
-            segmentationSeconds: segmentationTime,
-            embeddingExtractionSeconds: embeddingTime,
+            audioLoadingSeconds: prepared.audioLoadingSeconds,
+            segmentationSeconds: prepared.segmentationSeconds,
+            embeddingExtractionSeconds: prepared.embeddingExtractionSeconds,
             speakerClusteringSeconds: clusteringTime,
-            postProcessingSeconds: max(0, totalProcessing - segmentationTime - embeddingTime - clusteringTime)
+            postProcessingSeconds: max(
+                0,
+                totalProcessing - prepared.segmentationSeconds - prepared.embeddingExtractionSeconds
+                    - clusteringTime
+            )
         )
 
         return DiarizationResult(
@@ -386,6 +509,42 @@ public final class OfflineDiarizerManager {
             chunkEmbeddings: publicChunkEmbeddings,
             timings: timings
         )
+    }
+
+    /// Embeds time spans of `audioSource` directly, without segmentation or clustering.
+    ///
+    /// Returns one raw (not L2-normalized) 256-dim speaker embedding per span, in order: the same
+    /// kind of vector as `DiarizationResult.speakerDatabase` values. Use it when the speaker turns
+    /// are already known, e.g. to get a voice embedding per turn from another diarizer's output.
+    ///
+    /// Each span is repeated to fill the model window and every frame is weighted, so only the
+    /// span's own audio counts. Spans longer than a window are cut into equal pieces of at most
+    /// one window and their embeddings averaged. Predictions run in batches of up to
+    /// `embedding.batchSize` windows.
+    ///
+    /// The Core ML work runs off the caller's executor, and calls on one manager run one at a
+    /// time (they share its models). Cancellation is checked between batches. Don't call it
+    /// while `process(audio:)` or `prepare` is running on the same manager.
+    ///
+    /// - Parameters:
+    ///   - audioSource: Mono audio at the model's sample rate.
+    ///   - spans: Time spans in seconds; each must be finite and start within the audio.
+    /// - Returns: One embedding per span.
+    /// - Throws: `OfflineDiarizationError.invalidSpan` for a non-finite or reversed span or one
+    ///   that starts after the audio ends, `.processingFailed` for a span with no samples, and
+    ///   `.invalidConfiguration` / `.invalidBatchSize` when the config doesn't validate.
+    public func embedSpans(
+        audioSource: AudioSampleSource,
+        spans: [Range<TimeInterval>]
+    ) async throws -> [[Float]] {
+        try config.validate()
+        if models == nil {
+            try await prepareModels()
+        }
+        guard let spanEmbedder else {
+            throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+        return try await spanEmbedder.embedSpans(audioSource: audioSource, spans: spans)
     }
 
     /// Map the internal `[TimedEmbedding] + assignments` pair to the public
@@ -530,6 +689,54 @@ public final class OfflineDiarizerManager {
         }
 
         return selected
+    }
+
+    /// Turns a VBx output into per-embedding cluster assignments.
+    ///
+    /// Split out of `cluster(_:)` so the centroid census and the assignment rule
+    /// can be exercised together without CoreML models: given a `VBxOutput`, the
+    /// rest of this stage is pure arithmetic. The speaker count a caller finally
+    /// observes is `Set(assignments).count`, which is what speaker count
+    /// constraints have to hold for.
+    func clusterAssignments(
+        vbxOutput: VBxOutput,
+        trainingEmbeddings: [[Double]],
+        embeddingFeatures: [[Double]],
+        initialClusters: [Int],
+        chunkIndices: [Int]
+    ) -> (centroids: [[Double]], assignments: [Int]) {
+        let centroidComputation = computeCentroids(
+            trainingEmbeddings: trainingEmbeddings,
+            vbxOutput: vbxOutput,
+            initialClusters: initialClusters
+        )
+        var centroids = centroidComputation.centroids
+        if centroids.isEmpty {
+            centroids = computeFallbackCentroids(from: embeddingFeatures)
+        }
+        // pyannote parity: constrain co-chunk speakers to distinct clusters, but
+        // not when the count was forced via K-Means — the constraint can then
+        // artificially inflate the number of speakers.
+        let useConstrainedAssignment =
+            config.clustering.constrainedAssignment
+            && !vbxOutput.wasAdjusted
+            && centroids.count > 1
+        let assignments: [Int]
+        if useConstrainedAssignment {
+            assignments = ConstrainedClusterAssignment.assign(
+                scores: centroidScores(
+                    embeddingFeatures: embeddingFeatures,
+                    centroids: centroids
+                ),
+                chunkIndices: chunkIndices
+            )
+        } else {
+            assignments = assignEmbeddings(
+                embeddingFeatures: embeddingFeatures,
+                centroids: centroids
+            )
+        }
+        return (centroids, assignments)
     }
 
     private func computeCentroids(
@@ -707,6 +914,18 @@ public final class OfflineDiarizerManager {
         return [accumulator]
     }
 
+    /// Cosine similarity of every embedding against every centroid.
+    private func centroidScores(
+        embeddingFeatures: [[Double]],
+        centroids: [[Double]]
+    ) -> [[Double]] {
+        let normalizedCentroids = centroids.map(normalize)
+        return embeddingFeatures.map { embedding in
+            let normalizedEmbedding = normalize(embedding)
+            return normalizedCentroids.map { dot(normalizedEmbedding, $0) }
+        }
+    }
+
     private func assignEmbeddings(
         embeddingFeatures: [[Double]],
         centroids: [[Double]]
@@ -716,17 +935,16 @@ public final class OfflineDiarizerManager {
             return Array(repeating: 0, count: embeddingFeatures.count)
         }
 
-        let normalizedCentroids = centroids.map(normalize)
-        return embeddingFeatures.map { embedding in
-            let normalizedEmbedding = normalize(embedding)
+        let scores = centroidScores(
+            embeddingFeatures: embeddingFeatures,
+            centroids: centroids
+        )
+        return scores.map { row in
             var bestIndex = 0
             var bestScore = -Double.infinity
-            for (index, centroid) in normalizedCentroids.enumerated() {
-                let score = dot(normalizedEmbedding, centroid)
-                if score > bestScore {
-                    bestScore = score
-                    bestIndex = index
-                }
+            for (index, score) in row.enumerated() where score > bestScore {
+                bestScore = score
+                bestIndex = index
             }
             return bestIndex
         }
@@ -865,3 +1083,33 @@ public final class OfflineDiarizerManager {
         logger.info("Exported \(payload.count) embeddings to \(path)")
     }
 }
+
+/// Owns the extractor `embedSpans` uses. Being an actor, it runs one call at a time on the shared
+/// Core ML models and keeps that synchronous work off the caller's executor; the extractor (model
+/// descriptions, shapes, no PLDA) is built on first use and kept.
+@available(macOS 14.0, iOS 17.0, *)
+private actor OfflineSpanEmbedder {
+    private let models: OfflineDiarizerModels
+    private let config: OfflineDiarizerConfig
+    private var extractor: OfflineEmbeddingExtractor?
+
+    init(models: OfflineDiarizerModels, config: OfflineDiarizerConfig) {
+        self.models = models
+        self.config = config
+    }
+
+    func embedSpans(audioSource: AudioSampleSource, spans: [Range<TimeInterval>]) throws -> [[Float]] {
+        let extractor =
+            self.extractor
+            ?? OfflineEmbeddingExtractor(
+                fbankModel: models.fbankModel,
+                embeddingModel: models.embeddingModel,
+                pldaTransform: nil,
+                config: config
+            )
+        self.extractor = extractor
+        return try extractor.embedSpans(audioSource: audioSource, spans: spans)
+    }
+}
+
+#endif

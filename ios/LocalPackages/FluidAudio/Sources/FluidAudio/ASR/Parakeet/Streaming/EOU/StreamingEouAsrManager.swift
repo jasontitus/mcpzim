@@ -207,12 +207,25 @@ public actor StreamingEouAsrManager {
     private var partialCallback: PartialCallback?
 
     // EOU Debouncing - requires sustained silence before triggering
-    /// Minimum duration of silence (in ms) before EOU is confirmed
+    /// Wall-clock silence (in ms) after the EOU head first fires before EOU is confirmed.
+    /// Measured from the first EOU signal; only newly decoded words reset it, so a silent
+    /// chunk that does not re-emit the EOU token does not restart the timer.
     public var eouDebounceMs: Int = 1280
     /// Timestamp when EOU was first detected (for debouncing)
     private var eouFirstDetectedAt: Int?  // in processed samples
     /// Total samples processed (for timing)
     private var totalSamplesProcessed: Int = 0
+    /// Audio shifted out since the debounce anchor, replayed by `rearm(keepTranscript:)`.
+    private var replayTail = EouReplayTail(maxSamples: 30 * 16000)
+    /// True while a chunk is between its first and last suspension point in `processChunkAndDecode`.
+    private var chunkInFlight = false
+    /// A `rearm` requested while a chunk was in flight, applied once that chunk has been consumed.
+    private var pendingRearmKeepsTranscript: Bool?
+    /// True while `drainBufferedChunks` runs. The actor can start a second drain while the first is suspended in a
+    /// decode, and both would read the same unshifted chunk, so drains run one at a time.
+    private var isDraining = false
+    /// Callers waiting for the running drain to end, resumed in order when it does.
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
 
     public private(set) var configuration: MLModelConfiguration
     public let debugFeatures: Bool
@@ -277,6 +290,50 @@ public actor StreamingEouAsrManager {
         frameDurationMs: Int
     ) -> [Int] {
         tokenFrames.map { (baseFrame + $0) * frameDurationMs }
+    }
+
+    /// Outcome of the per-chunk EOU debounce evaluation.
+    struct EouDebounceDecision: Equatable {
+        /// Updated debounce anchor (in processed samples), or nil if the timer is not running.
+        let anchorSamples: Int?
+        /// Whether EOU should be confirmed on this chunk.
+        let confirmed: Bool
+    }
+
+    /// Pure debounce rule for confirming End-of-Utterance.
+    ///
+    /// `debounceMs` measures wall-clock silence — the elapsed time since the EOU head first
+    /// fired during which no new words are decoded. The anchor starts on the first chunk that
+    /// signals EOU with no new tokens, and only a chunk that decodes new words (ongoing speech)
+    /// resets it. A silent chunk that fails to re-emit the EOU token neither starts nor resets
+    /// the timer, so the value behaves as the duration its name implies rather than requiring
+    /// consecutive EOU emissions. See issue #827.
+    static func evaluateEouDebounce(
+        hasNewTokens: Bool,
+        eouSignal: Bool,
+        totalSamplesProcessed: Int,
+        anchorSamples: Int?,
+        alreadyConfirmed: Bool,
+        debounceMs: Int,
+        sampleRate: Int = 16000
+    ) -> EouDebounceDecision {
+        // Newly decoded words mean speech is ongoing - reset the timer.
+        if hasNewTokens {
+            return EouDebounceDecision(anchorSamples: nil, confirmed: false)
+        }
+
+        // Start the timer on the first EOU signal; otherwise carry the existing anchor forward.
+        var anchor = anchorSamples
+        if anchor == nil, eouSignal {
+            anchor = totalSamplesProcessed
+        }
+
+        guard let firstDetected = anchor, !alreadyConfirmed else {
+            return EouDebounceDecision(anchorSamples: anchor, confirmed: false)
+        }
+
+        let elapsedMs = ((totalSamplesProcessed - firstDetected) * 1000) / sampleRate
+        return EouDebounceDecision(anchorSamples: anchor, confirmed: elapsedMs >= debounceMs)
     }
 
     /// Load models from a specific directory
@@ -351,19 +408,16 @@ public actor StreamingEouAsrManager {
         }
         let modelDir = modelsRoot.appendingPathComponent(repo.folderName, isDirectory: true)
 
-        let requiredModels = ModelNames.ParakeetEOU.requiredModels
-        let modelsExist = requiredModels.allSatisfy { modelName in
-            FileManager.default.fileExists(atPath: modelDir.appendingPathComponent(modelName).path)
+        // Completeness-checked download + purge-and-retry on load failure: a
+        // bare file-existence gate mistook an interrupted encoder fetch for a
+        // warm cache and bricked loading permanently (issue #819).
+        try await ModelHub.loadWithRecovery(
+            repo, directory: modelsRoot,
+            requiredFiles: ModelNames.ParakeetEOU.requiredModels,
+            progressHandler: progressHandler
+        ) {
+            try await self.loadModels(from: modelDir)
         }
-
-        if !modelsExist {
-            logger.info("Downloading Parakeet EOU models to \(modelsRoot.path)...")
-            try await ModelHub.download(repo, to: modelsRoot, progressHandler: progressHandler)
-        } else {
-            logger.info("Using cached Parakeet EOU models at \(modelDir.path)")
-        }
-
-        try await loadModels(from: modelDir)
     }
 
     private static func defaultCacheDirectory() -> URL {
@@ -406,30 +460,17 @@ public actor StreamingEouAsrManager {
 
         // 2. Process chunks with 50% overlap (NeMo-style)
         // We accumulate encoder outputs and decode at the end
-        while true {
-            // Check buffer size before processing
-            guard self.audioBuffer.count >= chunkSamples else { break }
-
-            // Extract chunk and calculate how many samples we'll shift
-            let chunk = Array(self.audioBuffer.prefix(self.chunkSamples))
-            let samplesToShift = self.shiftSamples
-
-            // 3. Run encoder and decode incrementally (NeMo-style)
-            try await processChunkAndDecode(chunk)
-
-            // 4. Shift buffer by 80ms (50% overlap) - re-check count after await
-            // Another actor method (e.g., reset()) could have modified the buffer during the await
-            let actualShift = min(samplesToShift, self.audioBuffer.count)
-            if actualShift > 0 {
-                self.audioBuffer.removeFirst(actualShift)
-            }
-        }
+        try await drainBufferedChunks()
 
         // Return empty - actual transcription happens in finish()
         return ""
     }
 
     public func finish() async throws -> String {
+        try Task.checkCancellation()
+        await waitForRunningDrain()
+        pendingRearmKeepsTranscript = nil
+
         // 1. Process remaining audio (padded) if any
         if !audioBuffer.isEmpty {
             let remaining = audioBuffer.count
@@ -476,8 +517,94 @@ public actor StreamingEouAsrManager {
         eouDetected = false
         eouFirstDetectedAt = nil
         totalSamplesProcessed = 0
+        replayTail.clear()
+        pendingRearmKeepsTranscript = nil
         try? resetStates()
         rnntDecoder?.resetState()
+    }
+
+    /// Rebuilds the decoding state after a raw `<EOU>` and replays the audio since the debounce anchor.
+    ///
+    /// The RNN-T loop stops at the `<EOU>` token without consuming the rest of the chunk, and the encoder caches and
+    /// decoder state it leaves behind decode nothing until speech outweighs them, so words spoken after a raw
+    /// `<EOU>` and before the debounce confirms are lost. NeMo's voice agent resets the audio buffer, encoder
+    /// caches and decoder hypothesis on every raw `<EOU>`; `rearm` does the same and also keeps the audio.
+    ///
+    /// It rebuilds the encoder caches and the decoder state, drops the debounce anchor, clears the `eouDetected`
+    /// latch so the next utterance can confirm, and feeds the audio shifted out since the anchor (plus whatever is
+    /// still buffered) through the fresh state. Token timestamps stay on the conversation clock.
+    ///
+    /// Call it from the EOU callback's task or any time after an end is confirmed. If a chunk is being decoded when
+    /// it arrives, the rearm is applied as soon as that chunk has been consumed and this method returns at once;
+    /// otherwise the replay runs before it returns.
+    ///
+    /// - Parameter keepTranscript: `true` keeps the accumulated tokens, timestamps and EOU timestamps, so the
+    ///   transcript continues across the rearm. `false` clears them, like `reset()` does, but keeps the audio.
+    public func rearm(keepTranscript: Bool = true) async throws {
+        guard !chunkInFlight, !isDraining else {
+            pendingRearmKeepsTranscript = keepTranscript
+            return
+        }
+        try applyRearm(keepTranscript: keepTranscript)
+        try await drainBufferedChunks()
+    }
+
+    private func applyRearm(keepTranscript: Bool) throws {
+        try resetStates()
+        rnntDecoder?.resetState()
+
+        let replay = replayTail.take()
+        audioBuffer.insert(contentsOf: replay.samples, at: 0)
+        processedChunks = max(0, processedChunks - replay.chunkCount)
+        totalSamplesProcessed = max(0, totalSamplesProcessed - replay.samples.count)
+
+        eouDetected = false
+        eouFirstDetectedAt = nil
+
+        guard !keepTranscript else { return }
+        accumulatedTokenIds.removeAll()
+        accumulatedTokenTimestampsMs.removeAll()
+        accumulatedRawTokenStrings.removeAll()
+        accumulatedEouTimestampsMs.removeAll()
+    }
+
+    /// Waits until no drain is running. A drain suspends only inside a decode, so this returns between chunks.
+    private func waitForRunningDrain() async {
+        while isDraining {
+            await withCheckedContinuation { drainWaiters.append($0) }
+        }
+    }
+
+    /// Decodes every full chunk in the buffer, shifting it by one hop after each. Drains run one at a time: a call
+    /// made while another is running waits for it, then decodes whatever is still buffered, so the buffered audio
+    /// has been decoded when this returns.
+    private func drainBufferedChunks() async throws {
+        await waitForRunningDrain()
+        isDraining = true
+        defer {
+            isDraining = false
+            let waiters = drainWaiters
+            drainWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
+        while audioBuffer.count >= chunkSamples {
+            try Task.checkCancellation()
+            let chunk = Array(audioBuffer.prefix(chunkSamples))
+            try await processChunkAndDecode(chunk)
+
+            // Re-check the count after the await: reset() may have emptied the buffer meanwhile.
+            let shifted = audioBuffer.prefix(min(shiftSamples, audioBuffer.count))
+            if eouFirstDetectedAt != nil {
+                replayTail.record(shifted)
+            } else {
+                replayTail.clear()
+            }
+            audioBuffer.removeFirst(shifted.count)
+
+            guard let keepTranscript = pendingRearmKeepsTranscript else { continue }
+            pendingRearmKeepsTranscript = nil
+            try applyRearm(keepTranscript: keepTranscript)
+        }
     }
 
     public func cleanup() async {
@@ -510,6 +637,8 @@ public actor StreamingEouAsrManager {
         else {
             throw ASRError.notInitialized
         }
+        chunkInFlight = true
+        defer { chunkInFlight = false }
 
         // A. Compute mel spectrogram with native Swift implementation (NeMo-matching)
         let (melFlat, melLength, numFrames) = melProcessor.computeFlat(audio: samples)
@@ -611,39 +740,28 @@ public actor StreamingEouAsrManager {
         // Track total samples for timing
         totalSamplesProcessed += shiftSamples
 
-        // Handle EOU detection with debouncing
-        // EOU requires sustained silence for eouDebounceMs before triggering
-        if decodeResult.eouDetected {
-            // If new tokens were produced, speech is ongoing - reset debounce timer
-            if !decodeResult.tokenIds.isEmpty {
-                eouFirstDetectedAt = nil
-            } else if eouFirstDetectedAt == nil {
-                // First EOU detection - start debounce timer
-                eouFirstDetectedAt = totalSamplesProcessed
-                logger.debug("EOU candidate at chunk \(processedChunks), starting debounce timer")
+        // Handle EOU detection with debouncing (see evaluateEouDebounce for the rule).
+        let decision = Self.evaluateEouDebounce(
+            hasNewTokens: !decodeResult.tokenIds.isEmpty,
+            eouSignal: decodeResult.eouDetected,
+            totalSamplesProcessed: totalSamplesProcessed,
+            anchorSamples: eouFirstDetectedAt,
+            alreadyConfirmed: eouDetected,
+            debounceMs: eouDebounceMs
+        )
+        eouFirstDetectedAt = decision.anchorSamples
+
+        if decision.confirmed {
+            eouDetected = true
+            let eouTimestampMs = (totalSamplesProcessed * 1000) / 16000
+            logger.info("EOU confirmed at chunk \(processedChunks) (\(eouTimestampMs)ms)")
+            accumulatedEouTimestampsMs.append(eouTimestampMs)
+
+            // Invoke callback with current transcript
+            if let callback = eouCallback, let tokenizer = tokenizer {
+                let transcript = tokenizer.decode(ids: accumulatedTokenIds)
+                callback(transcript)
             }
-
-            // Check if debounce period has elapsed
-            if let firstDetected = eouFirstDetectedAt {
-                let elapsedSamples = totalSamplesProcessed - firstDetected
-                let elapsedMs = (elapsedSamples * 1000) / 16000  // Convert samples to ms at 16kHz
-
-                if elapsedMs >= eouDebounceMs && !eouDetected {
-                    eouDetected = true
-                    logger.info("EOU confirmed at chunk \(processedChunks) after \(elapsedMs)ms silence")
-                    let eouTimestampMs = (totalSamplesProcessed * 1000) / 16000
-                    accumulatedEouTimestampsMs.append(eouTimestampMs)
-
-                    // Invoke callback with current transcript
-                    if let callback = eouCallback, let tokenizer = tokenizer {
-                        let transcript = tokenizer.decode(ids: accumulatedTokenIds)
-                        callback(transcript)
-                    }
-                }
-            }
-        } else {
-            // Model did not predict EOU - speech is ongoing, reset debounce timer
-            eouFirstDetectedAt = nil
         }
 
         processedChunks += 1
@@ -673,15 +791,7 @@ extension StreamingEouAsrManager: StreamingAsrManager {
     }
 
     public func processBufferedAudio() async throws {
-        while audioBuffer.count >= chunkSamples {
-            let chunk = Array(audioBuffer.prefix(chunkSamples))
-            let samplesToShift = shiftSamples
-            try await processChunkAndDecode(chunk)
-            let actualShift = min(samplesToShift, audioBuffer.count)
-            if actualShift > 0 {
-                audioBuffer.removeFirst(actualShift)
-            }
-        }
+        try await drainBufferedChunks()
     }
 
     public func setPartialTranscriptCallback(_ callback: @escaping @Sendable (String) -> Void) {

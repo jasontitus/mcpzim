@@ -1,0 +1,112 @@
+[
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 33.05934986940025,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Vilnia River, which flows through the city and into the Baltic Sea.",
+        "outputTokens" : 28,
+        "prefillSeconds" : 0.29072391986846924,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nWhat is the capital of Lithuania, and on what river does it sit?<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 47,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.48786604404449463
+      },
+      {
+        "decodeTokensPerSecond" : 35.43357770520584,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Inside their leaves, they use the sun's energy to turn these ingredients into sugar, which gives them the energy they need to grow.",
+        "outputTokens" : 45,
+        "prefillSeconds" : 0.22210192680358887,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nExplain photosynthesis to a ten-year-old.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4151979684829712
+      },
+      {
+        "decodeTokensPerSecond" : 36.53389273193145,
+        "name" : "punctuation",
+        "output" : "Why don't you ask her?",
+        "outputTokens" : 7,
+        "prefillSeconds" : 0.2507079839706421,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nWrite one sentence that uses a comma, a question mark, an apostrophe, and the word don't.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 54,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4419889450073242
+      },
+      {
+        "decodeTokensPerSecond" : 36.143866273121304,
+        "name" : "long_list",
+        "output" : "Hydrogen (H), Helium (He), Lithium (Li), Beryllium (Be), Boron (B), Carbon (C), Nitrogen (N), Oxygen (O), Fluorine (F), Neon (Ne), Sodium (Na), and Magnesium (Mg).",
+        "outputTokens" : 62,
+        "prefillSeconds" : 0.24161994457244873,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nList the first twelve chemical elements by atomic number, one per line, with their symbols.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 50,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.40518903732299805
+      },
+      {
+        "decodeTokensPerSecond" : 32.507364147358935,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1944 and regained its status as the capital of independent Lithuania in 1990.",
+        "outputTokens" : 93,
+        "prefillSeconds" : 0.2600640058517456,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nTell me briefly about the history of Vilnius.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4768400192260742
+      },
+      {
+        "decodeTokensPerSecond" : 24.751835560089578,
+        "name" : "multiturn_2",
+        "output" : "Vilnius became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth from 1569 until 1795.",
+        "outputTokens" : 47,
+        "prefillSeconds" : 0.26940393447875977,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nTell me briefly about the history of Vilnius.<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\nVilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1944 and regained its status as the capital of independent Lithuania in 1990.<|im_end|>\n<|im_start|>user\nWhen did it become the capital?<|im_end|>\n<|im_start|>assistant\n<think>\n\n<\/think>\n\n",
+        "promptTokens" : 156,
+        "reusedTokens" : 135,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4741779565811157
+      },
+      {
+        "decodeTokensPerSecond" : 36.4191533534756,
+        "name" : "raw_thinking",
+        "output" : "<think>\nThinking Process:\n\n1.  **Analyze the Request:**\n    *   Question: \"Is 91 prime?\"\n    *   Constraint: Answer in two or three sentences.\n    *   Style: Concise, factual.\n\n2.  **Determine the Fact:**\n   ",
+        "outputTokens" : 64,
+        "prefillSeconds" : 0.23137104511260986,
+        "prompt" : "<|im_start|>system\nYou are a concise, factual assistant. Answer in two or three sentences.<|im_end|>\n<|im_start|>user\nIs 91 prime?<|im_end|>\n<|im_start|>assistant\n",
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4109690189361572
+      }
+    ],
+    "quantizedKV" : true,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 19
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "qwen35-4b-4bit"
+  }
+]

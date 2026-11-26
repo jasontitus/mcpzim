@@ -1,0 +1,83 @@
+diff -ruN a/Libraries/MLXLMCommon/Tokenizer.swift b/Libraries/MLXLMCommon/Tokenizer.swift
+--- a/Libraries/MLXLMCommon/Tokenizer.swift	2026-11-17 11:52:43
++++ b/Libraries/MLXLMCommon/Tokenizer.swift	2026-11-26 10:05:01
+@@ -103,6 +103,15 @@
+ }
+ 
+ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
++    /// MCPZim patch: retaining the entire paragraph makes decode work grow
++    /// quadratically (every `next()` re-decodes the whole segment, and a
++    /// segment only resets at a newline — a long prose paragraph is hundreds
++    /// of tokens). One previous token is enough to preserve the tokenizer's
++    /// boundary context when starting a fresh segment (the same strategy
++    /// already used at newlines), so periodically roll the segment forward.
++    /// See ios/LocalPackages/mlx-swift-lm/MCPZIM_PATCHES.md.
++    static let maxSegmentTokens = 32
++
+     let tokenizer: any Tokenizer
+ 
+     var segmentTokens = [Int]()
+@@ -185,7 +194,7 @@
+             return nil
+         }
+ 
+-        if new.hasSuffix("\n") {
++        if new.hasSuffix("\n") || segmentTokens.count >= Self.maxSegmentTokens {
+             startNewSegment()
+         } else {
+             self.segment = newSegment
+diff -ruN a/Tests/MLXLMTests/MCPZimBoundedDetokenizerTests.swift b/Tests/MLXLMTests/MCPZimBoundedDetokenizerTests.swift
+--- a/Tests/MLXLMTests/MCPZimBoundedDetokenizerTests.swift	1969-12-31 16:00:00
++++ b/Tests/MLXLMTests/MCPZimBoundedDetokenizerTests.swift	2026-11-26 10:05:13
+@@ -0,0 +1,51 @@
++// MCPZim patch test (see MCPZIM_PATCHES.md): NaiveStreamingDetokenizer must
++// keep its per-`next()` decode window bounded on a long newline-free stream
++// while still emitting exactly the full decoded text.
++
++import Foundation
++import XCTest
++
++@testable import MLXLMCommon
++
++private final class CountingTokenizer: MLXLMCommon.Tokenizer, @unchecked Sendable {
++    private(set) var largestDecode = 0
++
++    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++
++    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++        largestDecode = max(largestDecode, tokenIds.count)
++        return tokenIds.map { $0 == 2 ? " b" : "a" }.joined()
++    }
++
++    func convertTokenToId(_ token: String) -> Int? { 1 }
++    func convertIdToToken(_ id: Int) -> String? { "a" }
++    var bosToken: String? { nil }
++    var eosToken: String? { nil }
++    var unknownToken: String? { nil }
++
++    func applyChatTemplate(
++        messages: [[String: any Sendable]],
++        tools: [[String: any Sendable]]?,
++        additionalContext: [String: any Sendable]?
++    ) throws -> [Int] { [] }
++}
++
++final class MCPZimBoundedDetokenizerTests: XCTestCase {
++    func testLongStreamRetainsOutputWhileBoundingDecodeHistory() {
++        let tokenizer = CountingTokenizer()
++        var detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
++        var output = ""
++        var expected = ""
++        for i in 0 ..< 200 {
++            let token = i % 3 == 0 ? 2 : 1
++            expected += token == 2 ? " b" : "a"
++            detokenizer.append(token: token)
++            output += detokenizer.next() ?? ""
++        }
++        output += detokenizer.finish() ?? ""
++
++        XCTAssertEqual(output, expected)
++        XCTAssertLessThanOrEqual(
++            tokenizer.largestDecode, NaiveStreamingDetokenizer.maxSegmentTokens + 1)
++    }
++}

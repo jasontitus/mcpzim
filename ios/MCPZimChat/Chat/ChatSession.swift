@@ -996,18 +996,19 @@ public final class ChatSession {
         // are not a stable interchange format; changing the bundled Prism
         // runtime must produce a fresh file even when the prompt/model did
         // not change.
-        let raw = [
+        let parts = [
             // v2 stores only sequence 0 (KV + recurrent state), omitting
             // unrelated whole-context state such as logits and RNG.
-            "mcpzim-llama-prefix-sequence-state-v2-prism-b9591",
+            "mcpzim-llama-prefix-sequence-state-v2-prism-b12232-f702476",
             provider.id,
             provider.ggufFilename,
             String(provider.expectedGGUFBytes ?? -1),
             String(provider.contextTokens),
             provider.kvCacheType.rawValue,
-            prefixPrompt,
-        ].joined(separator: "\n")
-        let key = Self.sha256Hex(raw)
+        ]
+        // KV and recurrent state depend on the adapter as well as the base.
+        let adapterParts = provider.bundledLoRA.map { [$0.cacheKey] } ?? []
+        let key = Self.sha256Hex((parts + adapterParts + [prefixPrompt]).joined(separator: "\n"))
         return llamaPromptCacheDirectory()
             .appendingPathComponent("llama-\(key.prefix(24)).bin")
     }
@@ -1794,9 +1795,16 @@ public final class ChatSession {
         // GGUF runtime gives mcpzim the safer side of the iPhone 17 Pro Max's
         // 6144 MB per-process ceiling. The pinned Prism XCFramework provides
         // the packed Q1_0_g128 Metal kernels — weights stay packed on GPU.
+        #if MCPZIM_EVAL
+        let bonsaiAdapter: LlamaCppProvider.BundledLoRA? = nil
+        #else
+        let bonsaiAdapter: LlamaCppProvider.BundledLoRA? = .init(
+            resourceName: "Bonsai-27B-Q1-MCPZim-LoRA-step64", scale: 0.25)
+        #endif
         let bonsai27b_1bit = LlamaCppProvider(
             id: "bonsai-27b-q1-gguf",
-            displayName: "Bonsai 27B (1-bit · Metal)",
+            displayName: bonsaiAdapter == nil
+                ? "Bonsai 27B (1-bit · Metal)" : "Bonsai 27B (1-bit · MCPZim tuned)",
             huggingFaceRepo: "prism-ml/Bonsai-27B-gguf",
             ggufFilename: "Bonsai-27B-Q1_0.gguf",
             expectedGGUFBytes: 3_803_452_480,
@@ -1817,6 +1825,7 @@ public final class ChatSession {
             samplingProfile: GenerationSamplingProfile(
                 temperature: 0.7, topP: 0.8, topK: 20,
                 presencePenalty: 1.5),
+            bundledLoRA: bonsaiAdapter,
             template: QwenChatMLTemplate()
         )
         var providers: [any ModelProvider] = [
@@ -1830,7 +1839,7 @@ public final class ChatSession {
         // Quality-oriented Bonsai operating point for Macs: Ternary Bonsai
         // 2.5 27B (Qwen3.8-27B base, Hadamard-rotated ternary weights), in
         // Prism's PQ2_0 packing — the format Prism benchmarks on Metal. Needs
-        // the pinned Prism b12220 XCFramework (Hadamard activation runtime;
+        // the pinned Prism b12232 XCFramework (Hadamard activation runtime;
         // older engines load these weights silently and emit garbage). The
         // 2026-11-25 Mac grid scored 27/32 vs v1 ternary's 24/32 at identical
         // decode speed (tools/llama-smoke/GRID_RESULTS_BONSAI25_TERNARY_27B_MAC.md).
@@ -3913,6 +3922,7 @@ public final class ChatSession {
                 // of the model re-narrating what's already clean prose.
                 if isPassThrough, !passThroughText.isEmpty {
                     updateAssistant(passThroughText)
+                    markNarrationLanguage(zim: fullResult["zim"] as? String)
                     debug("narrate pass-through: emitted \(passThroughText.count) chars (iter 1 skipped)",
                           category: "Chat")
                     return
@@ -3996,21 +4006,43 @@ public final class ChatSession {
     private func presentArticleAmbiguity(args: [String: Any], result: [String: Any]) -> Bool {
         guard (result["ambiguous"] as? Bool) == true else { return false }
         discussionState = nil
-        let text = IntentRouter.synthesizeArticleMissReply(args: args, fullResult: result)
-        updateAssistant(text)
-        let rows = result["disambiguation"] as? [[String: String]] ?? []
-        let choices = rows.compactMap { row -> DiscoveryThread? in
-            guard let title = row["title"] else { return nil }
-            return DiscoveryThread(label: title, kind: .topic, source: .wikilink,
-                zimPath: row["path"], zim: row["zim"], prompt: "Tell me about \(title)")
-        }
-        if let idx = messages.indices.last { messages[idx].suggestions = choices }
-        focus.setLastList(rows.compactMap { row in
-            guard let title = row["title"] else { return nil }
-            return FocusEntity(name: title, kind: .topic, zimPath: row["path"])
-        }, kind: .disambiguation)
+        let text = presentArticleMiss(args: args, result: result)
         debug(text, category: "Assistant")
         return true
+    }
+
+    /// Every article miss ("Did you mean …?") posts the offered titles as
+    /// real cards. A tap or a spoken reply — including a re-misheard one such
+    /// as "Dutch of Lithuania" for "Duchy" (device capture 2026-11-26) —
+    /// then opens the offered article instead of starting a model search.
+    /// Names the next utterance is likely to contain: the latest reply's
+    /// offered cards, the list the user can pick from, and the article(s)
+    /// under discussion. Fed to the recognizer as contextual strings.
+    public func speechRecognitionHints() -> [String] {
+        var names: [String] = []
+        if let last = messages.last, last.role == .assistant {
+            names += last.suggestions.map(\.label)
+        }
+        names += focus.lastList.map(\.name)
+        if let discussionState {
+            names.append(discussionState.anchorTitle)
+            names += discussionState.sources.map(\.title)
+        }
+        return SpeechRecognitionHints.phrases(names)
+    }
+
+    @discardableResult
+    private func presentArticleMiss(args: [String: Any], result: [String: Any]) -> String {
+        let text = IntentRouter.synthesizeArticleMissReply(args: args, fullResult: result)
+        updateAssistant(text)
+        let choices = ArticleMissChoices.threads(fromMissResult: result)
+        guard !choices.isEmpty, let idx = messages.indices.last,
+              messages[idx].role == .assistant else { return text }
+        messages[idx].suggestions = choices
+        focus.setLastList(choices.map {
+            FocusEntity(name: $0.label, kind: .topic, zimPath: $0.zimPath)
+        }, kind: .disambiguation)
+        return text
     }
 
     private func finishSourceBoundToolAnswer() {
@@ -4477,6 +4509,7 @@ public final class ChatSession {
                 return
             }
             updateAssistant(text)
+            markNarrationLanguage(zim: (result["zim"] as? String) ?? st.zim)
             debug("continue-reading: emitted \(text.count) chars", category: "Chat")
             if let next = (result["next_section_index"] as? Int)
                 ?? (result["next_section_index"] as? NSNumber)?.intValue
@@ -4530,8 +4563,7 @@ public final class ChatSession {
         dictArgs: [String: Any], fullResult: [String: Any]
     ) async -> Bool {
         if let err = fullResult["error"] as? String, !err.isEmpty {
-            updateAssistant(IntentRouter.synthesizeArticleMissReply(
-                args: dictArgs, fullResult: fullResult))
+            presentArticleMiss(args: dictArgs, result: fullResult)
             return true
         }
         guard let title = fullResult["title"] as? String,
@@ -4706,8 +4738,7 @@ public final class ChatSession {
             rawResult: resultString,
             error: nil))
         if let error = result["error"] as? String, !error.isEmpty {
-            updateAssistant(IntentRouter.synthesizeArticleMissReply(
-                args: args, fullResult: result))
+            presentArticleMiss(args: args, result: result)
             debug("explicit Wikipedia source missed: \(error)",
                   category: "Router")
             return true
@@ -5791,6 +5822,7 @@ public final class ChatSession {
                     toolName: "narrate_article",
                     result: fullResult)
                 updateAssistant(body)
+                markNarrationLanguage(zim: fullResult["zim"] as? String)
                 if let idx = messages.indices.last,
                    messages[idx].role == .assistant
                 {
@@ -5927,8 +5959,7 @@ public final class ChatSession {
                     if dictArgs["zim"] as? String != nil {
                         // An explicit archive choice must not silently
                         // rescue a missing WikiMed article from Wikipedia.
-                        updateAssistant(IntentRouter.synthesizeArticleMissReply(
-                            args: dictArgs, fullResult: fullResult))
+                        presentArticleMiss(args: dictArgs, result: fullResult)
                         return true
                     }
                     // Voice dictation drops possessive apostrophes
@@ -5957,9 +5988,7 @@ public final class ChatSession {
                     // The adapter already offers plausible title choices. If
                     // none survive, stop here instead of silently opening a
                     // second search's top hit ("The Pit Bar" → "Barrow pit").
-                    let synth = IntentRouter.synthesizeArticleMissReply(
-                        args: dictArgs, fullResult: fullResult)
-                    updateAssistant(synth)
+                    presentArticleMiss(args: dictArgs, result: fullResult)
                     debug("article miss — did-you-mean, skipping LLM",
                           category: "Router")
                     return true
@@ -6745,6 +6774,22 @@ public final class ChatSession {
             bits.append("About \(totalTurns) steps.")
         }
         return bits.joined(separator: " ")
+    }
+
+    /// Record the archive language on the assistant message that now holds
+    /// verbatim narrated article text, so voice mode can pick a voice that
+    /// speaks it. `zim` is the library file name the tool reported.
+    private func markNarrationLanguage(zim: String?) {
+        guard let idx = messages.indices.last, messages[idx].role == .assistant else { return }
+        messages[idx].speechLanguage = Self.speechLanguage(forZim: zim, in: library)
+    }
+
+    /// BCP-47 language of a library ZIM by file name; nil when unknown.
+    static func speechLanguage(forZim zim: String?, in library: [LibraryEntry]) -> String? {
+        guard let zim, !zim.isEmpty,
+              let entry = library.first(where: { $0.url.lastPathComponent == zim })
+        else { return nil }
+        return SpeechLanguagePolicy.bcp47(fromZimLanguage: entry.reader.metadata.language)
     }
 
     /// Store a tool-call → tool-response round-trip on the current

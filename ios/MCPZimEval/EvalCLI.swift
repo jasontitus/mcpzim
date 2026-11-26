@@ -50,6 +50,11 @@ struct EvalCLI {
             await ProbeDiscussCLI.run(args: Array(args))
             return
         }
+        if args.first == "--mlx-smoke" {
+            _ = args.removeFirst()
+            await MLXSmokeCLI.run(args: Array(args))
+            return
+        }
         if args.first == "--probe-llama" {
             _ = args.removeFirst()
             await LlamaCppProbeCLI.run(args: Array(args))

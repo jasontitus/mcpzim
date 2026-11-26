@@ -1,3 +1,4 @@
+#if Diarizer
 import Foundation
 
 /// Errors surfaced by the offline diarization pipeline.
@@ -8,6 +9,8 @@ public enum OfflineDiarizationError: Error, LocalizedError {
     case processingFailed(String)
     case noSpeechDetected
     case exportFailed(String)
+    /// A time span passed to `embedSpans` is not finite, ends before it starts, or starts after the audio ends.
+    case invalidSpan(String)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +26,8 @@ public enum OfflineDiarizationError: Error, LocalizedError {
             return "No speech detected in audio"
         case .exportFailed(let message):
             return "Failed to export data: \(message)"
+        case .invalidSpan(let message):
+            return "Invalid span: \(message)"
         }
     }
 }
@@ -42,6 +47,10 @@ public struct OfflineDiarizerConfig: Sendable {
         public var stepRatio: Double
         public var speechOnsetThreshold: Float
         public var speechOffsetThreshold: Float
+        /// Windows per segmentation model call (1...32). Peak memory grows with it: a 10 s window adds
+        /// about 13 MB, so 32 peaks near 400 MB while 8 stays near 100 MB. Smaller batches don't change
+        /// the output, and 8 runs at about the same speed per window as 32.
+        public var batchSize: Int
 
         public static let community = Segmentation(
             windowDurationSeconds: 10.0,
@@ -51,7 +60,8 @@ public struct OfflineDiarizerConfig: Sendable {
             // This with 1.0 min speech duration gives us ~1.4% worse DER but 2x the speed.
             stepRatio: 0.2,
             speechOnsetThreshold: 0.5,
-            speechOffsetThreshold: 0.5
+            speechOffsetThreshold: 0.5,
+            batchSize: 32
         )
 
         public init(
@@ -61,7 +71,8 @@ public struct OfflineDiarizerConfig: Sendable {
             minDurationOff: Double,
             stepRatio: Double,
             speechOnsetThreshold: Float,
-            speechOffsetThreshold: Float
+            speechOffsetThreshold: Float,
+            batchSize: Int = 32
         ) {
             self.windowDurationSeconds = windowDurationSeconds
             self.sampleRate = sampleRate
@@ -70,6 +81,7 @@ public struct OfflineDiarizerConfig: Sendable {
             self.stepRatio = stepRatio
             self.speechOnsetThreshold = speechOnsetThreshold
             self.speechOffsetThreshold = speechOffsetThreshold
+            self.batchSize = batchSize
         }
     }
 
@@ -118,7 +130,11 @@ public struct OfflineDiarizerConfig: Sendable {
     }
 
     public struct Clustering: Sendable {
-        /// Euclidean distance threshold for unit-normalized embeddings.
+        /// Euclidean distance threshold for unit-normalized embeddings, in [0, 2].
+        ///
+        /// Applied directly as the AHC dendrogram cut distance (pyannote parity):
+        /// embeddings closer than this merge into one cluster, so **larger values
+        /// merge more aggressively and yield fewer speakers**.
         public var threshold: Double
 
         /// VBx warm-start parameters (Fa controls precision, Fb controls recall)
@@ -126,13 +142,27 @@ public struct OfflineDiarizerConfig: Sendable {
         public var warmStartFb: Double
 
         /// Minimum number of speakers. Ignored if `numSpeakers` is set.
+        ///
+        /// Only binds when the auto-detected count falls below it; it cannot
+        /// change a partition whose count already satisfies the bound.
         public var minSpeakers: Int?
 
         /// Maximum number of speakers. Ignored if `numSpeakers` is set.
         public var maxSpeakers: Int?
 
         /// Exact number of speakers. Overrides `minSpeakers` and `maxSpeakers` when set.
+        ///
+        /// Treated as a target, not a guarantee: when it differs from the
+        /// auto-detected count, embeddings are re-clustered with K-Means to this
+        /// count, but downstream assignment may leave some clusters unused.
         public var numSpeakers: Int?
+
+        /// When true (pyannote parity), local speakers sharing a segmentation
+        /// chunk are assigned to distinct clusters instead of each snapping to
+        /// its nearest centroid independently. Automatically disabled when the
+        /// speaker count is forced via `numSpeakers`/`minSpeakers`/`maxSpeakers`
+        /// re-clustering.
+        public var constrainedAssignment: Bool
 
         public static let community = Clustering(
             threshold: 0.6,
@@ -140,7 +170,8 @@ public struct OfflineDiarizerConfig: Sendable {
             warmStartFb: 0.8,
             minSpeakers: nil,
             maxSpeakers: nil,
-            numSpeakers: nil
+            numSpeakers: nil,
+            constrainedAssignment: true
         )
 
         public init(
@@ -149,7 +180,8 @@ public struct OfflineDiarizerConfig: Sendable {
             warmStartFb: Double,
             minSpeakers: Int? = nil,
             maxSpeakers: Int? = nil,
-            numSpeakers: Int? = nil
+            numSpeakers: Int? = nil,
+            constrainedAssignment: Bool = true
         ) {
             self.threshold = threshold
             self.warmStartFa = warmStartFa
@@ -157,6 +189,7 @@ public struct OfflineDiarizerConfig: Sendable {
             self.minSpeakers = minSpeakers
             self.maxSpeakers = maxSpeakers
             self.numSpeakers = numSpeakers
+            self.constrainedAssignment = constrainedAssignment
         }
     }
 
@@ -183,17 +216,25 @@ public struct OfflineDiarizerConfig: Sendable {
         public var minGapDurationSeconds: Double
 
         /// When true, output segments are made non-overlapping by trimming later segments
-        /// so that only one speaker is active at any given time.
+        /// so that only one speaker is active at any given time: a segment that starts while an
+        /// earlier one is still active starts when that one ends, and is dropped if nothing, or less
+        /// than `Embedding.minSegmentDurationSeconds`, is left.
+        /// Use it when every instant needs a single speaker, for example to attribute ASR words.
+        ///
+        /// Defaults to false, which keeps overlapping speech like pyannote community-1's main
+        /// `speaker_diarization` output. Trimming drops the second speaker of every overlap, which
+        /// counts as missed speech when overlap is scored (#1049).
+        ///
         /// This is independent of `Embedding.excludeOverlap` which controls overlap masking
         /// during embedding extraction.
         public var exclusiveSegments: Bool
 
         public static let community = PostProcessing(
             minGapDurationSeconds: 0.1,
-            exclusiveSegments: true
+            exclusiveSegments: false
         )
 
-        public init(minGapDurationSeconds: Double, exclusiveSegments: Bool = true) {
+        public init(minGapDurationSeconds: Double, exclusiveSegments: Bool = false) {
             self.minGapDurationSeconds = minGapDurationSeconds
             self.exclusiveSegments = exclusiveSegments
         }
@@ -334,10 +375,11 @@ public struct OfflineDiarizerConfig: Sendable {
 
     /// Validate configuration values and throw if they fall outside expected ranges.
     public func validate() throws {
-        let maxClusteringThreshold = sqrt(2.0)
+        // Euclidean distances between unit-normalized embeddings live in [0, 2].
+        let maxClusteringThreshold = 2.0
         guard clustering.threshold > 0, clustering.threshold <= maxClusteringThreshold else {
             throw OfflineDiarizationError.invalidConfiguration(
-                "clustering.threshold must be within (0, sqrt(2)], got \(clustering.threshold)"
+                "clustering.threshold must be within (0, 2], got \(clustering.threshold)"
             )
         }
 
@@ -360,6 +402,12 @@ public struct OfflineDiarizerConfig: Sendable {
         guard segmentation.stepRatio > 0, segmentation.stepRatio <= 1 else {
             throw OfflineDiarizationError.invalidConfiguration(
                 "segmentation.stepRatio must be within (0, 1], got \(segmentation.stepRatio)"
+            )
+        }
+
+        guard (1...32).contains(segmentation.batchSize) else {
+            throw OfflineDiarizationError.invalidBatchSize(
+                "segmentation.batchSize must be within 1...32 (the segmentation model's batch range), got \(segmentation.batchSize)"
             )
         }
 
@@ -637,6 +685,46 @@ public struct VBxOutput: Sendable {
         self.wasAdjusted = wasAdjusted
         self.originalClusterCount = originalClusterCount
     }
+
+    /// Mixture-weight epsilon below which a VBx cluster counts as collapsed.
+    public static let activeClusterEpsilon = 1e-7
+
+    /// Number of clusters VBx actually kept (mixture weight above epsilon).
+    ///
+    /// VBx is warm-started with the AHC cluster count (`numClusters`) and prunes
+    /// clusters by driving their mixture weight to zero, so this — not
+    /// `numClusters` — is the auto-detected speaker count (pyannote parity).
+    ///
+    /// Note: a cluster can keep trace mixture weight without ever being any
+    /// embedding's best cluster; `assignedClusterCount` is the count callers
+    /// actually observe after hard assignment.
+    public var activeClusterCount: Int {
+        guard !pi.isEmpty else { return numClusters }
+        return pi.filter { $0 > Self.activeClusterEpsilon }.count
+    }
+
+    /// Number of clusters that win at least one embedding's argmax responsibility.
+    ///
+    /// A cluster can survive the `pi > epsilon` test while never being any
+    /// embedding's best cluster; it then receives no hard assignments and
+    /// vanishes from the pipeline output. Speaker-count constraints must be
+    /// checked against this count — the one callers see — or a request equal to
+    /// the pi-census is silently ignored while the output shows fewer speakers.
+    public var assignedClusterCount: Int {
+        guard !gamma.isEmpty else { return activeClusterCount }
+        var winners = Set<Int>()
+        for row in gamma {
+            guard !row.isEmpty else { continue }
+            var best = 0
+            var bestValue = row[0]
+            for index in 1..<row.count where row[index] > bestValue {
+                bestValue = row[index]
+                best = index
+            }
+            winners.insert(best)
+        }
+        return winners.isEmpty ? activeClusterCount : winners.count
+    }
 }
 
 /// Intermediate representation of an embedding associated with its timeline.
@@ -690,3 +778,4 @@ extension OfflineDiarizerConfig {
         return copy
     }
 }
+#endif

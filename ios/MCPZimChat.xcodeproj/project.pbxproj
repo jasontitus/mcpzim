@@ -20,7 +20,6 @@
 		0CFAA697E603F3DA76F850D1 /* KokoroDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6E5D7B98B9F26DC13252C7E /* KokoroDownloader.swift */; };
 		0D3DFA7E4D37B077303CA421 /* LibzimReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A13C2EE422E1BB55369509CE /* LibzimReader.swift */; };
 		0E25AB75B33A4FFF6F852817 /* ZimfoIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 329B26FE7E2249C4CD99F96F /* ZimfoIntents.swift */; };
-		EC8E7BB3C7DBBBEC33204EDD /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9CF088223904ED0B513D62 /* SiriCurrentArticle.swift */; };
 		10FF797EA9AC81D9E7AB7A85 /* Message.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C05D5166643856E4261880 /* Message.swift */; };
 		116583BFD7EF5B09CB1F1CF0 /* NearbyShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EEDF996EE1E2EA5E2FB182B /* NearbyShareView.swift */; };
 		1184368CEFF0ECE27456F558 /* Supertonic3TTSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE5C3D5D0A549907CDF0C871 /* Supertonic3TTSService.swift */; };
@@ -59,6 +58,7 @@
 		3569A18ECEA25DFFA02E346C /* ZimfoContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = C51F39432F92BDC2873FF548 /* ZimfoContext.swift */; };
 		38C77B4EF968848BB9665767 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94CDCFF57A4AB75EE05BE3B3 /* LibraryView.swift */; };
 		3954B88FDE1B89124784C1CF /* MCPZimKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4E12D282336A335C69AF41FE /* MCPZimKit */; };
+		3C1DE42203D7475B60F0BE9A /* MLX in Frameworks */ = {isa = PBXBuildFile; productRef = FC5A04B9FEF93D6BB14FD41E /* MLX */; };
 		3C403937365930A740A531DA /* KokoroSwift in Frameworks */ = {isa = PBXBuildFile; productRef = A1C8B5FF643D29FA1090128B /* KokoroSwift */; };
 		3C72C6C746E0B238AE9C04A6 /* LocationFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7495A1AA64C657297341FF95 /* LocationFetcher.swift */; };
 		3D4D53142FB1C8EB3410CA85 /* AppTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69386D37EC10EA89A562EBC0 /* AppTelemetry.swift */; };
@@ -77,11 +77,11 @@
 		5369533E7A4AC1E924B5F602 /* ZimfoContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = C51F39432F92BDC2873FF548 /* ZimfoContext.swift */; };
 		548F9C6F420D9AEE553DB012 /* SemanticReranker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9BED45C834E5C10D2376B3C /* SemanticReranker.swift */; };
 		55F36BCEE603E78AF6BD536D /* ZimfoIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 329B26FE7E2249C4CD99F96F /* ZimfoIntents.swift */; };
-		D5D725F896B2428EBD0A31DD /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9CF088223904ED0B513D62 /* SiriCurrentArticle.swift */; };
 		596AC66F609D652B602B468E /* MLXUtilsLibrary in Frameworks */ = {isa = PBXBuildFile; productRef = 3E2FE9FB9928746EDEDB1F23 /* MLXUtilsLibrary */; };
 		5A8471899899133BC701BE88 /* ChatSession+ModelSharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A82BB5CABD10E8B7E0842E56 /* ChatSession+ModelSharing.swift */; };
 		5AA8354ADF3A57116E84B014 /* SpeechRecognizerService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B325A1633250C44B267166D /* SpeechRecognizerService.swift */; };
 		5B5BC65586F1CB5B8B00E9B3 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 94333E6F9FCA8D53D381D08A /* Assets.xcassets */; };
+		5C99F835533056484E1B8728 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf in Resources */ = {isa = PBXBuildFile; fileRef = 6BEBA29AF2B54A9558794C88 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf */; };
 		5E811913A5328F9377D2BD13 /* ZimfoContext+Adapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75C0CEDA42215DBD3FC2E34F /* ZimfoContext+Adapter.swift */; };
 		5EA70DF0913B75281CCC3765 /* LocalSwarmEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 98713DC656FD88C391EA124A /* LocalSwarmEngine */; };
 		5ECED997884E2EF46FF2A099 /* ModelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C313188252286C00B327D81 /* ModelProvider.swift */; };
@@ -92,6 +92,7 @@
 		672A35C6F30C5CC8A8EEE527 /* LlamaCppProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D3FBD42D2F26DC6F05177EE /* LlamaCppProvider.swift */; };
 		6AB7E66F0F9B50E3281B4F99 /* Message.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C05D5166643856E4261880 /* Message.swift */; };
 		6B0637D6A676705D2580B068 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F116399360AD2DE54223FA7 /* ChatView.swift */; };
+		6C809084DDCC4D5D7A07A4A7 /* MLXSmokeCLI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B0E20D18C4E08E550719B43 /* MLXSmokeCLI.swift */; };
 		6C9740917ACF6926C792C76E /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = 36DC7A228BE4E4873218936A /* MLXLLM */; };
 		6D7C51E18886D0389EA31EA2 /* FoundationModelsNativeTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C0066AA27205AE502993C03 /* FoundationModelsNativeTools.swift */; };
 		6DDC0A1A00428E2129F5DCF6 /* ConversationalEvalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5814FC5C00DC7003BA980822 /* ConversationalEvalTests.swift */; };
@@ -103,6 +104,7 @@
 		74DAC895C6ED5C745E46FDE8 /* HeroMediaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119D4682BACA6C6EC4BA208E /* HeroMediaView.swift */; };
 		75F3449BD67167AE2D95E62B /* VoiceChatController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F09000EF5528CAD3D37E2DF /* VoiceChatController.swift */; };
 		799EF5736678928BFBA4962C /* ZimfoContext+Adapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75C0CEDA42215DBD3FC2E34F /* ZimfoContext+Adapter.swift */; };
+		7B6A39F4E01DAC38C35E1B23 /* MLXRandom in Frameworks */ = {isa = PBXBuildFile; productRef = 7C323FCACD7455FDA28B6838 /* MLXRandom */; };
 		7C80D1F8333B3BEEE7348FC0 /* KokoroAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BDDE71862DDBAA167E3A237 /* KokoroAssets.swift */; };
 		7D95AB543012486EE345F757 /* ZimDownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CB3BD714E8800F7312E23C1 /* ZimDownloadManager.swift */; };
 		7DB08BA62F598A060EB40F39 /* DebugPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 267EDFBA28517128DC5EB6E5 /* DebugPane.swift */; };
@@ -136,8 +138,10 @@
 		A332602332894F8A97B72609 /* ModelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C313188252286C00B327D81 /* ModelProvider.swift */; };
 		A3C032E9575D15C07A0F5570 /* HeroMediaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119D4682BACA6C6EC4BA208E /* HeroMediaView.swift */; };
 		A3F8DDA8CE492A709D73CDBC /* CoreKiwix.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C488AB551CB3BA4BA8FB329 /* CoreKiwix.xcframework */; };
+		A401FD44F10D520289987CF0 /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C9D5D3E5AEB1472335A465F /* SiriCurrentArticle.swift */; };
 		A48D9C241C822695267563AF /* ModelDownloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B6AE9CB8C29C9ABFB5C540C /* ModelDownloadTests.swift */; };
 		A54A973CBA0A78BA50B9F26F /* ZimURLSchemeHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CD4F4779980B1468D5C6829 /* ZimURLSchemeHandler.swift */; };
+		A6CE154F367078D464054B54 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf in Resources */ = {isa = PBXBuildFile; fileRef = 6BEBA29AF2B54A9558794C88 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf */; };
 		ABC183FA8F2C74F1291480B2 /* ObjCExceptionWrapper.m in Sources */ = {isa = PBXBuildFile; fileRef = 582650D8EC9DDD6EF2ED8F23 /* ObjCExceptionWrapper.m */; };
 		AE27F4A14BEE41CC8BE6B697 /* ZimDownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CB3BD714E8800F7312E23C1 /* ZimDownloadManager.swift */; };
 		AE843C00BE5209BD3320E18B /* ZimfoContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = C51F39432F92BDC2873FF548 /* ZimfoContext.swift */; };
@@ -152,6 +156,7 @@
 		B5AB4FB6D93A6F9C20C68B40 /* LocationFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7495A1AA64C657297341FF95 /* LocationFetcher.swift */; };
 		B8D9A7D450C7981AC144DB32 /* CoreKiwix.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C488AB551CB3BA4BA8FB329 /* CoreKiwix.xcframework */; };
 		B93CC3FCA3D2C291F13B4709 /* FirebaseAnalytics in Frameworks */ = {isa = PBXBuildFile; productRef = E7366F57EE7D2B994774193F /* FirebaseAnalytics */; };
+		BA47CE48465EA4BE7913D7AB /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C9D5D3E5AEB1472335A465F /* SiriCurrentArticle.swift */; };
 		BA5ECC4F7C675EBB99609961 /* EvalHarness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 937C8D68F64A20DE1D02AFC7 /* EvalHarness.swift */; };
 		C18272874D5C8E7B3F730008 /* MockProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0775822A936033CF0B59DD4C /* MockProvider.swift */; };
 		C1F4E0B907961011AB3A4109 /* MLXUtilsLibrary in Frameworks */ = {isa = PBXBuildFile; productRef = 7F33F54C0FE3FBFC81232125 /* MLXUtilsLibrary */; };
@@ -185,12 +190,12 @@
 		DB563556A253AE9F07B3FCE1 /* FirebasePerformance in Frameworks */ = {isa = PBXBuildFile; productRef = 9A634903D03F005E92034688 /* FirebasePerformance */; };
 		DC19A1CA500A7E5308E0505F /* FoundationModelsProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99473B48A554D4D0FD4C3D2D /* FoundationModelsProvider.swift */; };
 		DC31AA377E56FEC379F716AE /* LibzimBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = ECFB9A58FA96810183B7FC1D /* LibzimBridge.mm */; };
+		DEE3538590BC429AF3C3873E /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C9D5D3E5AEB1472335A465F /* SiriCurrentArticle.swift */; };
 		DEE474FDE1C8EB10036FC46E /* LocalSwarmEngine in Frameworks */ = {isa = PBXBuildFile; productRef = DC84E434B432A53AF19945FB /* LocalSwarmEngine */; };
 		DF65D0F49519D238DE60C1E5 /* FoundationModelsProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99473B48A554D4D0FD4C3D2D /* FoundationModelsProvider.swift */; };
 		E18395D889A1ACFD60C1F226 /* KokoroAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BDDE71862DDBAA167E3A237 /* KokoroAssets.swift */; };
 		E1D81FA198B01F3774BBC0BB /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 661598B25A1979D4207EE34B /* FluidAudio */; };
 		E1FB76DEEBFB837F5D6F65A6 /* ZimfoIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 329B26FE7E2249C4CD99F96F /* ZimfoIntents.swift */; };
-		28C3E963B18D35E907A00992 /* SiriCurrentArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9CF088223904ED0B513D62 /* SiriCurrentArticle.swift */; };
 		E3A0F6A5DE2419C07E0BB3DF /* DiagnosticsUploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93A07280ED6DE33767EC53F6 /* DiagnosticsUploader.swift */; };
 		E3B934A7B93D5C7AD77033D9 /* SemanticReranker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9BED45C834E5C10D2376B3C /* SemanticReranker.swift */; };
 		E6D3EA87BF3CA84F3A685700 /* CatalogParsingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD00ECE74DF66F2F9C624291 /* CatalogParsingTests.swift */; };
@@ -264,10 +269,10 @@
 		2B7FE3FA8B63BF9DBD844158 /* MCPZimChatMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MCPZimChatMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		2C313188252286C00B327D81 /* ModelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelProvider.swift; sourceTree = "<group>"; };
 		329B26FE7E2249C4CD99F96F /* ZimfoIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZimfoIntents.swift; sourceTree = "<group>"; };
-		AD9CF088223904ED0B513D62 /* SiriCurrentArticle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriCurrentArticle.swift; sourceTree = "<group>"; };
 		349569ECF3028238D99DA6C7 /* GoogleService-Info-Mac.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "GoogleService-Info-Mac.plist"; sourceTree = "<group>"; };
 		42850CF0B4389C3AECAAF578 /* ZimCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZimCatalog.swift; sourceTree = "<group>"; };
 		4A320A42DAA63F3797271EC6 /* llama.cpp-swift */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "llama.cpp-swift"; path = "LocalPackages/llama.cpp-swift"; sourceTree = SOURCE_ROOT; };
+		4B0E20D18C4E08E550719B43 /* MLXSmokeCLI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXSmokeCLI.swift; sourceTree = "<group>"; };
 		4B325A1633250C44B267166D /* SpeechRecognizerService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechRecognizerService.swift; sourceTree = "<group>"; };
 		4B38ED453CF29B878AB6F6AF /* ProbeCompareCLI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeCompareCLI.swift; sourceTree = "<group>"; };
 		4C1E2487F517981835A37F64 /* swift */ = {isa = PBXFileReference; lastKnownFileType = folder; name = swift; path = ../swift; sourceTree = SOURCE_ROOT; };
@@ -286,7 +291,9 @@
 		6AB08857ED66D69CE7FD5FC2 /* MCPZimChatApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPZimChatApp.swift; sourceTree = "<group>"; };
 		6AE2D547A30E2A7A5B07A6A7 /* RouteWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteWebView.swift; sourceTree = "<group>"; };
 		6B6AE9CB8C29C9ABFB5C540C /* ModelDownloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadTests.swift; sourceTree = "<group>"; };
+		6BEBA29AF2B54A9558794C88 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf */ = {isa = PBXFileReference; path = "Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf"; sourceTree = "<group>"; };
 		6C0066AA27205AE502993C03 /* FoundationModelsNativeTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoundationModelsNativeTools.swift; sourceTree = "<group>"; };
+		6C9D5D3E5AEB1472335A465F /* SiriCurrentArticle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriCurrentArticle.swift; sourceTree = "<group>"; };
 		71F26EEF012F57C0CF856CC2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		7495A1AA64C657297341FF95 /* LocationFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationFetcher.swift; sourceTree = "<group>"; };
 		750E1DC97B680C7C902A5729 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
@@ -342,6 +349,8 @@
 			files = (
 				3C403937365930A740A531DA /* KokoroSwift in Frameworks */,
 				C1F4E0B907961011AB3A4109 /* MLXUtilsLibrary in Frameworks */,
+				3C1DE42203D7475B60F0BE9A /* MLX in Frameworks */,
+				7B6A39F4E01DAC38C35E1B23 /* MLXRandom in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -463,9 +472,9 @@
 			isa = PBXGroup;
 			children = (
 				7495A1AA64C657297341FF95 /* LocationFetcher.swift */,
+				6C9D5D3E5AEB1472335A465F /* SiriCurrentArticle.swift */,
 				C51F39432F92BDC2873FF548 /* ZimfoContext.swift */,
 				329B26FE7E2249C4CD99F96F /* ZimfoIntents.swift */,
-				AD9CF088223904ED0B513D62 /* SiriCurrentArticle.swift */,
 				2063D3B0115E793DA18B3027 /* ZimfoRunner.swift */,
 			);
 			path = AppIntents;
@@ -477,6 +486,7 @@
 				52CC1FDF76D168C1BA8178B8 /* EvalCLI.swift */,
 				937C8D68F64A20DE1D02AFC7 /* EvalHarness.swift */,
 				E196FA7E0406873EABDF2142 /* LlamaCppProbeCLI.swift */,
+				4B0E20D18C4E08E550719B43 /* MLXSmokeCLI.swift */,
 				4B38ED453CF29B878AB6F6AF /* ProbeCompareCLI.swift */,
 				1E673F36C96015359C21E846 /* ProbeE2ECLI.swift */,
 			);
@@ -571,6 +581,14 @@
 			path = App;
 			sourceTree = "<group>";
 		};
+		B6DED5E19A9FC497C743A109 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				6BEBA29AF2B54A9558794C88 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
 		C4A4F99392DBB3B2B690EDEB /* MCPZimCoreMLTTSBench */ = {
 			isa = PBXGroup;
 			children = (
@@ -637,6 +655,7 @@
 				3801A17E9694F07298EF9237 /* Frameworks */,
 				742AA7AD01DC46ADAB3B4BF4 /* Libzim */,
 				65C700AFCD5402203EFCF696 /* Providers */,
+				B6DED5E19A9FC497C743A109 /* Resources */,
 				C66538D0C7ECE3953C64BF51 /* Sharing */,
 				5DF82013E2E831EF665530BE /* Views */,
 				3BA3A138856E6CCA146BFFFB /* Voice */,
@@ -696,6 +715,8 @@
 			packageProductDependencies = (
 				A1C8B5FF643D29FA1090128B /* KokoroSwift */,
 				7F33F54C0FE3FBFC81232125 /* MLXUtilsLibrary */,
+				FC5A04B9FEF93D6BB14FD41E /* MLX */,
+				7C323FCACD7455FDA28B6838 /* MLXRandom */,
 			);
 			productName = MCPZimTTSBenchCLI;
 			productReference = 214C3B5B9DF092D8DB560D07 /* MCPZimTTSBenchCLI */;
@@ -864,6 +885,7 @@
 			packageReferences = (
 				C44398C94355E648AD13BFB2 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
 				930697A42CF9F14987AF1B2A /* XCRemoteSwiftPackageReference "MLXUtilsLibrary" */,
+				14526B7F289B780F6BD55E8D /* XCRemoteSwiftPackageReference "mlx-swift" */,
 				62E8AFA272C2AB32C77F8565 /* XCRemoteSwiftPackageReference "swift-huggingface" */,
 				CADBCB32581D76115FC78463 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 				45F5CDFA3FA652D1E1B8E669 /* XCLocalSwiftPackageReference "LocalPackages/FluidAudio" */,
@@ -894,6 +916,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5B5BC65586F1CB5B8B00E9B3 /* Assets.xcassets in Resources */,
+				A6CE154F367078D464054B54 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf in Resources */,
 				05D209BE3A2D769FEA34A551 /* GoogleService-Info.plist in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -903,6 +926,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0AA041615E3E93AAE0FDEF38 /* Assets.xcassets in Resources */,
+				5C99F835533056484E1B8728 /* Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf in Resources */,
 				99782EFCA850E4FE60B60189 /* CoreKiwix.xcframework in Resources */,
 				1FC6647F38D2866671E9EC62 /* GoogleService-Info-Mac.plist in Resources */,
 			);
@@ -1036,6 +1060,7 @@
 				6EE940AF26ADE1C9F6E1E48C /* RootView.swift in Sources */,
 				1AF01DC71F41BFA84E20663D /* RouteWebView.swift in Sources */,
 				E3B934A7B93D5C7AD77033D9 /* SemanticReranker.swift in Sources */,
+				BA47CE48465EA4BE7913D7AB /* SiriCurrentArticle.swift in Sources */,
 				5AA8354ADF3A57116E84B014 /* SpeechRecognizerService.swift in Sources */,
 				1184368CEFF0ECE27456F558 /* Supertonic3TTSService.swift in Sources */,
 				CE739BBD78E30B102A53F8C8 /* TTSService.swift in Sources */,
@@ -1048,7 +1073,6 @@
 				799EF5736678928BFBA4962C /* ZimfoContext+Adapter.swift in Sources */,
 				3569A18ECEA25DFFA02E346C /* ZimfoContext.swift in Sources */,
 				55F36BCEE603E78AF6BD536D /* ZimfoIntents.swift in Sources */,
-				D5D725F896B2428EBD0A31DD /* SiriCurrentArticle.swift in Sources */,
 				2FDFC126506F934041D5B973 /* ZimfoRunner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1091,18 +1115,19 @@
 				C3F04EAD0DCA27AD811D8246 /* LlamaCppProvider.swift in Sources */,
 				2F1E1FEB8ACA41EF8F715E1F /* LocationFetcher.swift in Sources */,
 				2569A6718DB05620462B8C37 /* LogArchive.swift in Sources */,
+				6C809084DDCC4D5D7A07A4A7 /* MLXSmokeCLI.swift in Sources */,
 				D46144F1C9865D70B6E0F298 /* Message.swift in Sources */,
 				C18272874D5C8E7B3F730008 /* MockProvider.swift in Sources */,
 				96F628EF2AF82D5A1505DA9A /* ModelProvider.swift in Sources */,
 				A0F054FD94F4415F7502A573 /* ProbeCompareCLI.swift in Sources */,
 				86136E0023E6718920F529D8 /* ProbeE2ECLI.swift in Sources */,
 				548F9C6F420D9AEE553DB012 /* SemanticReranker.swift in Sources */,
+				A401FD44F10D520289987CF0 /* SiriCurrentArticle.swift in Sources */,
 				075D94CE196131260C103118 /* ZimCatalog.swift in Sources */,
 				D75EFBB34077A6D69A80BBEA /* ZimDownloadManager.swift in Sources */,
 				5E811913A5328F9377D2BD13 /* ZimfoContext+Adapter.swift in Sources */,
 				AE843C00BE5209BD3320E18B /* ZimfoContext.swift in Sources */,
 				E1FB76DEEBFB837F5D6F65A6 /* ZimfoIntents.swift in Sources */,
-				28C3E963B18D35E907A00992 /* SiriCurrentArticle.swift in Sources */,
 				195A361EA7F2F73ECE06E638 /* ZimfoRunner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1148,6 +1173,7 @@
 				60C3938C951EE44EACDD57B9 /* RootView.swift in Sources */,
 				F285CF4AF2E92E604BBD35A7 /* RouteWebView.swift in Sources */,
 				07B6BBF1C2A214E0CBEFCDB8 /* SemanticReranker.swift in Sources */,
+				DEE3538590BC429AF3C3873E /* SiriCurrentArticle.swift in Sources */,
 				EA80F310F58B8C7072C29E67 /* SpeechRecognizerService.swift in Sources */,
 				C6CD867AEC5CB03078A3A71F /* Supertonic3TTSService.swift in Sources */,
 				22D8B4100D754239A285761E /* TTSService.swift in Sources */,
@@ -1160,7 +1186,6 @@
 				D4C6FA388511ADE3EEF2F1F2 /* ZimfoContext+Adapter.swift in Sources */,
 				5369533E7A4AC1E924B5F602 /* ZimfoContext.swift in Sources */,
 				0E25AB75B33A4FFF6F852817 /* ZimfoIntents.swift in Sources */,
-				EC8E7BB3C7DBBBEC33204EDD /* SiriCurrentArticle.swift in Sources */,
 				C9AFDA297646DDAD66FEE56A /* ZimfoRunner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1669,12 +1694,20 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		14526B7F289B780F6BD55E8D /* XCRemoteSwiftPackageReference "mlx-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ml-explore/mlx-swift";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.33.0;
+			};
+		};
 		62E8AFA272C2AB32C77F8565 /* XCRemoteSwiftPackageReference "swift-huggingface" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/huggingface/swift-huggingface.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 0.9.0;
+				minimumVersion = 1.0.1;
 			};
 		};
 		930697A42CF9F14987AF1B2A /* XCRemoteSwiftPackageReference "MLXUtilsLibrary" */ = {
@@ -1690,7 +1723,7 @@
 			repositoryURL = "https://github.com/firebase/firebase-ios-sdk.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 12.16.0;
+				minimumVersion = 12.19.3;
 			};
 		};
 		CADBCB32581D76115FC78463 /* XCRemoteSwiftPackageReference "swift-transformers" */ = {
@@ -1698,7 +1731,7 @@
 			repositoryURL = "https://github.com/huggingface/swift-transformers.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 1.3.0;
+				minimumVersion = 1.4.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -1776,6 +1809,11 @@
 		7A078221459C94BA58733091 /* FluidAudio */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = FluidAudio;
+		};
+		7C323FCACD7455FDA28B6838 /* MLXRandom */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 14526B7F289B780F6BD55E8D /* XCRemoteSwiftPackageReference "mlx-swift" */;
+			productName = MLXRandom;
 		};
 		7F33F54C0FE3FBFC81232125 /* MLXUtilsLibrary */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -1880,6 +1918,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 930697A42CF9F14987AF1B2A /* XCRemoteSwiftPackageReference "MLXUtilsLibrary" */;
 			productName = MLXUtilsLibrary;
+		};
+		FC5A04B9FEF93D6BB14FD41E /* MLX */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 14526B7F289B780F6BD55E8D /* XCRemoteSwiftPackageReference "mlx-swift" */;
+			productName = MLX;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

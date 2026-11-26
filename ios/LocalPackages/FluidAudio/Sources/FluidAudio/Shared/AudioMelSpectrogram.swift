@@ -29,11 +29,11 @@ public final class AudioMelSpectrogram {
     // Config
     private let sampleRate: Int
     public let nFFT: Int
-    private let hopLength: Int  // window_stride * sample_rate
-    private let winLength: Int  // window_size * sample_rate
+    public let hopLength: Int  // window_stride * sample_rate
+    public let winLength: Int  // window_size * sample_rate
     private let fMin: Float = 0.0
     private let fMax: Float  // sample_rate / 2
-    private let preemph: Float  // NeMo preemphasis coefficient
+    internal let preemph: Float  // NeMo preemphasis coefficient
     private let logFloor: Float
     private let logFloorMode: LogFloorMode
     private let padValue: Float = 0
@@ -56,17 +56,22 @@ public final class AudioMelSpectrogram {
     private var imagSq: [Float]
     private var frame: [Float]
 
+    /// NeMo's default pre-emphasis coefficient.
+    public static let defaultPreemph: Float = 0.97
+
     public init(
         sampleRate: Int = 16000,
         nMels: Int = 128,
         nFFT: Int = 512,
         hopLength: Int = 160,
         winLength: Int = 400,
-        preemph: Float = 0.97,
+        preemph: Float = AudioMelSpectrogram.defaultPreemph,
         padTo: Int = 0,
         logFloor: Float = powf(2, -24),
         logFloorMode: LogFloorMode = .additive,
-        windowPeriodic: Bool = false
+        windowPeriodic: Bool = false,
+        window: [Float]? = nil,
+        filterbank: [Float]? = nil
     ) {
         self.nMels = nMels
         self.padTo = max(1, padTo)
@@ -81,20 +86,37 @@ public final class AudioMelSpectrogram {
         self.fMax = Float(sampleRate) / 2.0
 
         // 1. Create Hann window. NeMo defaults to a symmetric window, while
-        // librosa/STFT paths use a periodic window.
-        self.hannWindow = Self.createHannWindow(length: winLength, periodic: windowPeriodic)
+        // librosa/STFT paths use a periodic window. A model that ships its own
+        // window (e.g. the checkpoint's bf16 table) passes it in instead.
+        let numFreqBins = nFFT / 2 + 1
+        if let window {
+            precondition(window.count == winLength, "window has \(window.count) samples, expected \(winLength)")
+            self.hannWindow = window
+        } else {
+            self.hannWindow = Self.createHannWindow(length: winLength, periodic: windowPeriodic)
+        }
 
-        // 2. Create mel filterbank with Slaney normalization
-        self.melFilterbank = Self.createMelFilterbank(
-            nFFT: nFFT,
-            nMels: nMels,
-            sampleRate: sampleRate,
-            fMin: fMin,
-            fMax: fMax
-        )
+        // 2. Create mel filterbank with Slaney normalization, or take the shipped
+        // [nMels, numFreqBins] row-major table.
+        if let filterbank {
+            precondition(
+                filterbank.count == nMels * numFreqBins,
+                "filterbank has \(filterbank.count) values, expected \(nMels * numFreqBins) (\(nMels) x \(numFreqBins))"
+            )
+            self.melFilterbank = (0..<nMels).map {
+                Array(filterbank[($0 * numFreqBins)..<(($0 + 1) * numFreqBins)])
+            }
+        } else {
+            self.melFilterbank = Self.createMelFilterbank(
+                nFFT: nFFT,
+                nMels: nMels,
+                sampleRate: sampleRate,
+                fMin: fMin,
+                fMax: fMax
+            )
+        }
 
         // 3. Flatten filterbank for vDSP matrix multiply: [nMels, numFreqBins] row-major
-        let numFreqBins = nFFT / 2 + 1
         var flat = [Float](repeating: 0, count: nMels * numFreqBins)
         for m in 0..<nMels {
             for f in 0..<numFreqBins {

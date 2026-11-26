@@ -34,6 +34,10 @@ struct FluidAudioCLI {
             await VadBenchmark.runVadBenchmark(arguments: Array(arguments.dropFirst(2)))
         case "vad-analyze":
             await VadAnalyzeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "enhance":
+            await EnhanceCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "enhance-benchmark":
+            await EnhanceBenchmarkCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "asr-benchmark":
             await ASRBenchmark.runASRBenchmark(arguments: Array(arguments.dropFirst(2)))
         case "unified-benchmark":
@@ -48,6 +52,8 @@ struct FluidAudioCLI {
             await TTS.run(arguments: Array(arguments.dropFirst(2)))
         case "tts-asr-verify":
             await TTSAsrVerifyCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "luxtts-g2p-dump":
+            await LuxTtsG2pDumpCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "tts-benchmark":
             await TtsBenchmarkCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "minimax-corpus":
@@ -66,6 +72,12 @@ struct FluidAudioCLI {
             await EmissionDelayBenchmark.runCLI(arguments: Array(arguments.dropFirst(2)))
         case "sortformer":
             await SortformerCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "nemotron3-diarize":
+            await Nemotron3DiarizeCommand.runDiarize(arguments: Array(arguments.dropFirst(2)))
+        case "nemotron3-benchmark":
+            await Nemotron3DiarizeCommand.runBenchmark(arguments: Array(arguments.dropFirst(2)))
+        case "nemotron3-batch":
+            await Nemotron3DiarizeCommand.runBatch(arguments: Array(arguments.dropFirst(2)))
         case "sortformer-benchmark":
             await SortformerBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "lseend":
@@ -82,10 +94,22 @@ struct FluidAudioCLI {
             await NemotronMultilingualTranscribe.run(arguments: Array(arguments.dropFirst(2)))
         case "nemotron-multilingual-benchmark":
             await NemotronMultilingualFleursBenchmark.runCLI(arguments: Array(arguments.dropFirst(2)))
+        case "nemotron-vocab-benchmark":
+            await NemotronVocabBenchmark.runCLI(arguments: Array(arguments.dropFirst(2)))
         case "nemotron-multilingual-multi-stream-bench":
             await NemotronMultilingualMultiStreamBench.run(arguments: Array(arguments.dropFirst(2)))
+        case "nemotron35-transcribe":
+            await Nemotron35TranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        #if arch(arm64)
+        case "lfm3-audio":
+            await LFM3AudioCommand.run(arguments: Array(arguments.dropFirst(2)))
+        #endif
         case "sensevoice-transcribe":
             await SenseVoiceTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "campplus-embed":
+            await CampPlusEmbedCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "fsmn-vad-segment":
+            await FsmnVadSegmentCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "sensevoice-benchmark":
             await SenseVoiceBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "paraformer-transcribe":
@@ -96,6 +120,10 @@ struct FluidAudioCLI {
             await CohereTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "cohere-benchmark":
             await CohereBenchmark.run(arguments: Array(arguments.dropFirst(2)))
+        case "canary-transcribe":
+            await CanaryTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "canary-earnings-benchmark":
+            await CanaryEarningsBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "help", "--help", "-h":
             printUsage()
         default:
@@ -117,11 +145,14 @@ struct FluidAudioCLI {
                 diarization-benchmark   Run diarization benchmark
                 vad-benchmark           Run VAD-specific benchmark
                 vad-analyze             Inspect VAD segmentation and streaming events
+                fsmn-vad-segment        Detect speech segments with FSMN-VAD (beta)
+                enhance                 LocalVQE echo cancellation + noise suppression on a mic (+ reference) file (beta)
+                enhance-benchmark       Near-end word recall / far-end leakage of LocalVQE on the AEC-Challenge synthetic set
                 asr-benchmark           Run ASR benchmark on LibriSpeech
                 fleurs-benchmark        Run multilingual ASR benchmark on FLEURS dataset
                 transcribe              Transcribe audio file using streaming ASR
                 multi-stream            Transcribe multiple audio files in parallel
-                tts                     Synthesize speech from text (KokoroAne / PocketTTS / StyleTTS2)
+                tts                     Synthesize speech (KokoroAne / PocketTTS / StyleTTS2 / NeuTTS / Inflect beta)
                 tts-asr-verify          Batch TTS→ASR roundtrip WER verification
                 tts-benchmark           Quantitative TTS benchmark (latency, quality, compute-unit sweep)
                 minimax-corpus          Fetch MiniMax TTS Multilingual Test Set into Benchmarks/tts/corpus/minimax
@@ -132,15 +163,21 @@ struct FluidAudioCLI {
                 sortformer-benchmark    Run Sortformer benchmark on AMI dataset
                 lseend                  Run LS-EEND diarization on a single file
                 lseend-benchmark        Run LS-EEND benchmark on AMI dataset
+                campplus-embed          CAM++ speaker embedding / cosine similarity (beta)
                 g2p-benchmark           Run multilingual G2P benchmark
                 nemotron-benchmark      Run Nemotron 0.6B streaming ASR benchmark
                 nemotron-transcribe     Transcribe custom audio files with Nemotron
                 nemotron-multilingual-transcribe   Transcribe audio with Nemotron multilingual (local model path)
                 nemotron-multilingual-benchmark    Run Nemotron multilingual benchmark on FLEURS / MCV-17 / MLS (local model path)
+                nemotron-vocab-benchmark  Paired baseline-vs-biased custom vocabulary benchmark (earnings22-kws)
                 nemotron-multilingual-multi-stream-bench  Parallel multi-stream benchmark (N concurrent managers)
                 ja-benchmark            Run Japanese ASR benchmark on JSUT/Common Voice
+                nemotron35-transcribe   Nemotron 3.5 Transcribe Lite: words + speakers (encoder + CTC head, no LLM)
+                lfm3-audio              LFM3-Audio-2B: transcribe | live | tts | benchmark (Core ML / Core AI)
                 cohere-transcribe       Transcribe using Cohere Transcribe (cache-external pipeline, 14 languages)
                 cohere-benchmark        Run Cohere Transcribe FLEURS benchmark
+                canary-transcribe       Transcribe using Canary-1B-v2 (beta model conversion)
+                canary-earnings-benchmark  Run Canary-1B-v2 earnings custom-vocab benchmark (beta)
                 download                Download evaluation datasets
                 help                    Show this help message
 

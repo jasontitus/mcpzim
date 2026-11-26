@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 
 /// Compile-time constants for the Supertonic-3 multilingual TTS pipeline.
@@ -69,7 +70,7 @@ public enum Supertonic3Constants {
     public static let defaultSpeed: Float = 1.05
 
     /// Default silence inserted between text chunks when synthesizing long
-    /// utterances. The Latin chunk cap (#669) splits a paragraph into many
+    /// utterances. The 70-char chunk cap (#669) splits a paragraph into many
     /// chunks; the reference CLI's 0.3 s pad stacks on top of the model's own
     /// trailing sentence silence, inflating natural ~0.5–1.0 s sentence pauses
     /// to ~1.1–1.2 s (the "unintended pauses" of #736). 0.05 s keeps the seams
@@ -107,3 +108,4 @@ public enum Supertonic3Constants {
     /// Languages that should use the tighter `maxChunkLengthCJK` (57-char) chunker.
     public static let cjkLanguages: Set<String> = ["ko", "ja"]
 }
+#endif

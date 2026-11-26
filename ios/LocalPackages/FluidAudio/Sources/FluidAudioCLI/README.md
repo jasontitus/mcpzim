@@ -109,7 +109,7 @@ Benchmark VAD performance on test datasets.
 # Run VAD benchmark
 swift run fluidaudiocli vad-benchmark --num-files 40
 
-# With custom threshold
+# With custom threshold 
 swift run fluidaudiocli vad-benchmark --threshold 0.8
 
 # Test on specific dataset

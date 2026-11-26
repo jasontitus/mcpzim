@@ -39,24 +39,29 @@ public enum WiredMemoryUtils {
         guard count > 0 else { return [] }
 
         let pad = tokenizer.eosTokenId ?? tokenizer.unknownTokenId ?? 0
-
-        // Encode the seed ONCE and tile the resulting ids — the old loop
-        // re-encoded an ever-growing repeated-seed string per iteration,
-        // spending tokenizer work proportional to the full requested
-        // length on filler whose only requirement is being valid tokens.
-        let seedTokens = tokenizer.encode(text: seedText)
-        guard !seedTokens.isEmpty else {
-            return Array(repeating: pad, count: count)
-        }
-
         var tokens: [Int] = []
-        tokens.reserveCapacity(count + seedTokens.count)
+
+        var chunk = seedText
         while tokens.count < count {
-            tokens.append(contentsOf: seedTokens)
+            let newTokens = tokenizer.encode(text: chunk)
+            if newTokens.isEmpty {
+                tokens.append(pad)
+            } else {
+                tokens.append(contentsOf: newTokens)
+            }
+            if tokens.count < count {
+                chunk += seedText
+            }
         }
+
         if tokens.count > count {
             tokens = Array(tokens.prefix(count))
         }
+
+        if tokens.count < count {
+            tokens.append(contentsOf: repeatElement(pad, count: count - tokens.count))
+        }
+
         return tokens
     }
 
@@ -88,31 +93,24 @@ public enum WiredMemoryUtils {
         model: any LanguageModel,
         parameters: GenerateParameters
     ) throws -> [KVCache] {
-        var cache = model.newCache(parameters: parameters)
+        let kvCachePlan = try parameters.kvCachePlan()
+        var cache = try kvCachePlan.validated(try model.newCache(parameters: parameters))
 
-        switch try model.prepare(input, cache: cache, windowSize: parameters.prefillStepSize) {
+        switch try model.prepare(
+            input, cache: cache, state: nil, prefill: parameters.prefill)
+        {
         case .tokens(let tokens):
             let result = model(
                 tokens[text: .newAxis],
                 cache: cache.isEmpty ? nil : cache,
                 state: nil
             )
-            maybeQuantizeKVCache(
-                cache: &cache,
-                kvBits: parameters.kvBits,
-                kvGroupSize: parameters.kvGroupSize,
-                quantizedKVStart: parameters.quantizedKVStart
-            )
             eval(result.logits)
         case .logits(let result):
-            maybeQuantizeKVCache(
-                cache: &cache,
-                kvBits: parameters.kvBits,
-                kvGroupSize: parameters.kvGroupSize,
-                quantizedKVStart: parameters.quantizedKVStart
-            )
             eval(result.logits)
         }
+
+        try kvCachePlan.applyAndValidate(to: &cache)
 
         return cache
     }
@@ -165,7 +163,7 @@ public enum WiredMemoryUtils {
             workspaceBytes: workspace,
             peakActiveBytes: peakActive,
             tokenCount: tokenCount,
-            prefillStepSize: parameters.prefillStepSize
+            prefillStepSize: parameters.prefill.resolvedStepSize()
         )
     }
 
@@ -209,7 +207,7 @@ public enum WiredMemoryUtils {
             workspaceBytes: workspace,
             peakActiveBytes: peakActive,
             tokenCount: input.text.tokens.size,
-            prefillStepSize: parameters.prefillStepSize
+            prefillStepSize: parameters.prefill.resolvedStepSize()
         )
     }
 

@@ -241,6 +241,47 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
         return true
     }
 
+    /// Convert the full-attention `KVCacheSimple` layers of a cache WE own
+    /// to 4-bit groupwise `QuantizedKVCache` (sliding `RotatingKVCache`
+    /// layers stay FP16 — upstream has no rotating-quantized cache), then
+    /// evaluate the quantized tensors so the FP16 originals are released
+    /// now instead of whenever the next prefill happens to force them.
+    ///
+    /// This is the ONLY place the provider quantizes. Letting
+    /// `TokenIterator` do it (`GenerateParameters.kvBits`) swaps the
+    /// entries in the iterator's private copy of the array, so the cache we
+    /// published for the next turn kept the FP16 full-attention objects
+    /// frozen at the prompt length while the sliding layers kept growing —
+    /// on reuse the full-attention layers silently lacked the previous
+    /// reply (mlx-swift-lm 3.33 now asserts "Attention cache offsets
+    /// diverged before storage adoption" on exactly that state).
+    static func quantizeOwnedKVCache(_ cache: inout [KVCache]) {
+        MLXLMCommon.maybeQuantizeKVCache(
+            cache: &cache, kvBits: 4, kvGroupSize: 64, quantizedKVStart: 0
+        )
+        let quantizedState = cache.compactMap { $0 as? QuantizedKVCache }.flatMap(\.state)
+        if !quantizedState.isEmpty {
+            MLX.eval(quantizedState)
+        }
+    }
+
+    /// Swap the published cache for its quantized form after a turn, but
+    /// only if nothing replaced or invalidated it meanwhile (`expected` is
+    /// compared by object identity, element by element).
+    @discardableResult
+    private func replacePromptKVCache(
+        _ cache: [KVCache], expected: [KVCache], ifEpoch epoch: UInt64
+    ) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard cacheEpoch == epoch, let current = promptKVCache,
+              current.count == expected.count,
+              zip(current, expected).allSatisfy({ ($0 as AnyObject) === ($1 as AnyObject) })
+        else { return false }
+        promptKVCache = cache
+        return true
+    }
+
     /// Install a cache restored from disk. Counts as an invalidation
     /// (epoch bump) so a `generate()` already in flight can't overwrite
     /// the restored state with its own.
@@ -296,6 +337,9 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
     /// at the sampled-placeholder token.
     public func primeCache(prompt: String) async throws {
         guard let container else { throw ModelError.notLoaded }
+        // A previous turn's tail must not append its tokens onto the cache
+        // this prefill publishes.
+        await Self.settle(previousGenerationTask())
         // Sample the epoch BEFORE the prefill: a memory warning or a
         // conversation reset arriving while we prefill must win over
         // the state we're about to publish.
@@ -310,35 +354,29 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
         debug("primeCache: encoded \(tokens32.count) tokens — prefilling…")
         try await container.perform { context in
             // On iPhone: quantize the post-prefill KV cache to 4-bit
-            // groupwise. On Qwen, `Qwen3Attention` already goes through
-            // `attentionWithCacheUpdate` which routes to the quantized
-            // path when the cache is `QuantizedKVCache`. On Gemma 4,
-            // our vendored mlx-swift-lm `Gemma4Text` patch handles the
-            // same routing. Mac stays FP16 (Mac has the RAM; quant's
-            // only win is on memory-constrained devices).
+            // groupwise. Both Qwen (`attentionWithCacheUpdate`) and Gemma 4
+            // (upstream mlx-swift-lm #237) route a `QuantizedKVCache` through
+            // `quantizedScaledDotProductAttention`. Mac stays FP16 (Mac has
+            // the RAM; quant's only win is on memory-constrained devices).
             //
-            // Subtlety that bit us in v1 of this fix: `TokenIterator`'s
-            // init takes `cache` BY VALUE (Swift array). Its internal
-            // `maybeQuantizeKVCache(&self.cache, …)` replaces
-            // `self.cache[i]` with a fresh `QuantizedKVCache`, but our
-            // outer `kvCache` array still holds the ORIGINAL
-            // `KVCacheSimple` element (a class reference that was
-            // mutated in-place during prefill — so it's grown to full
-            // FP16 state). When the iterator is discarded the quantized
-            // version drops with it and we keep the FP16 blob, which
-            // is the opposite of what we want. Fix: after `prepare()`
-            // has filled `kvCache[*]` via the shared-class mutation,
-            // explicitly run `maybeQuantizeKVCache` on our own array.
+            // `TokenIterator` keeps its OWN copy of the cache array, and
+            // with `kvBits` set it swaps entries to `QuantizedKVCache` in
+            // that copy only — our `kvCache` would keep the FP16 objects.
+            // So the iterator never quantizes (`kvBits: nil`); we convert
+            // our own array once the prefill is done (see
+            // `quantizeOwnedKVCache`). This also avoids the iterator
+            // building a quantized duplicate that is thrown away.
             let useQuant = DeviceProfile.current.useQuantizedKVCache
             let params = GenerateParameters(
                 maxTokens: 0,                 // no generation
-                kvBits: useQuant ? 4 : nil,
-                kvGroupSize: 64,
-                quantizedKVStart: 0,
+                kvBits: nil,
                 temperature: 0.0, topP: 1.0,
-                prefillStepSize: 128
+                // mlx-swift-lm 3.33: 128 is now a ceiling — balanced
+                // chunking splits the prompt into the fewest equal chunks
+                // of at most 128 tokens, so the prefill peak is unchanged.
+                prefill: .init(stepSize: 128)
             )
-            var kvCache = context.model.newCache(parameters: params)
+            var kvCache = try context.model.newCache(parameters: params)
             let input = LMInput(tokens: MLXArray(tokens32))
             // Constructing a TokenIterator runs the full prefill via
             // `model.prepare(...)` + one `step(...)` over the remaining
@@ -349,15 +387,7 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                 input: input, model: context.model, cache: kvCache, parameters: params
             )
             if useQuant {
-                // Swap each `KVCacheSimple` (full-attention layers) for
-                // its `.toQuantized(...)` counterpart. `RotatingKVCache`
-                // (sliding layers) isn't supported upstream yet and gets
-                // left alone by the library's dispatch. Measures ~4×
-                // smaller on iPhone for the prefilled KV.
-                MLXLMCommon.maybeQuantizeKVCache(
-                    cache: &kvCache,
-                    kvBits: 4, kvGroupSize: 64, quantizedKVStart: 0
-                )
+                Self.quantizeOwnedKVCache(&kvCache)
             }
             if !self.publishPromptCache(kvCache, tokens: tokens32, ifEpoch: epochAtStart) {
                 self.debug("primeCache: result dropped — cache invalidated mid-prefill")
@@ -580,7 +610,7 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                 from: #hubDownloader(hub),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: modelConfiguration,
-                progressHandler: { [weak self] progress in
+                progress: .download { [weak self] progress in
                     let pct = progress.fractionCompleted
                     // diskFrac is an actor; we can't `await` from a sync
                     // closure. Instead update with the Hub value and let
@@ -636,8 +666,12 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                 return
             }
             let generationID = UUID()
+            let previous = self.previousGenerationTask()
             let task = Task {
                 defer { self.clearGeneration(generationID) }
+                // See `previousGenerationTask`: the prior turn may still be
+                // committing / quantizing the cache this turn is about to use.
+                await Self.settle(previous)
                 do {
                     self.debug("generate() prompt=\(prompt.count) chars, maxTokens=\(parameters.maxTokens)")
                     log.notice("generate() prompt=\(prompt.count) chars, maxTokens=\(parameters.maxTokens)")
@@ -662,27 +696,22 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                         prompt.count, tokens.count, tokenizeSeconds,
                         Self.thermalStateLabel(), memoryStarted))
 
-                    // KV-cache quantization, wired via the vendored
-                    // mlx-swift-lm fork's patched `Gemma4Attention`.
-                    // `maybeQuantizeKVCache` inside `TokenIterator`
-                    // swaps every `KVCacheSimple` (full-attention)
-                    // layer to `QuantizedKVCache` once
-                    // `offset > quantizedKVStart`. Our patch branches
-                    // on `QuantizedKVCacheProtocol` and routes through
-                    // `quantizedScaledDotProductAttention` against the
-                    // 4-bit groupwise state. Sliding (RotatingKVCache)
-                    // layers stay FP16 — upstream MLX doesn't support
-                    // rotating-quantized yet.
-                    //
-                    // `quantizedKVStart: 0`: swap immediately after the
-                    // first step. Prefill itself stays FP16 because
-                    // `model.prepare(...)` does chunked prefill without
-                    // calling `maybeQuantizeKVCache` between chunks,
-                    // so the peak-prefill spike is unchanged — but the
-                    // steady-state cache (what lingers during and
-                    // after generation) is ~4× smaller. Gated on
-                    // `DeviceProfile.useQuantizedKVCache` (Mac stays
-                    // FP16 — the memory win doesn't matter there).
+                    // KV-cache quantization (iPhone tiers only — gated on
+                    // `DeviceProfile.useQuantizedKVCache`; Mac stays FP16).
+                    // The provider quantizes ITS OWN cache array after the
+                    // turn (`quantizeOwnedKVCache`), never via
+                    // `GenerateParameters.kvBits`: TokenIterator would swap
+                    // the entries in its private copy only, leaving the
+                    // cache we publish for the next turn with full-attention
+                    // layers frozen at the prompt length (see the helper).
+                    // So: a fresh-prefill turn decodes against FP16
+                    // full-attention layers, and from the next turn on the
+                    // reused prefix lives in 4-bit groupwise
+                    // `QuantizedKVCache` (upstream mlx-swift-lm #237 routes
+                    // it through `quantizedScaledDotProductAttention`, and
+                    // KV-shared Gemma 4 layers receive the donor's quantized
+                    // full-history tuple). Sliding (RotatingKVCache) layers
+                    // stay FP16 — upstream MLX has no rotating-quantized cache.
                     let useQuant = DeviceProfile.current.useQuantizedKVCache
                     // Publisher sampling profile, same precedence rule as
                     // LlamaCppProvider: model profile wins when the caller
@@ -698,12 +727,12 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                         temperature, topP, topK, presencePenalty))
                     var configuredParams = GenerateParameters(
                         maxTokens: parameters.maxTokens,
-                        kvBits: useQuant ? 4 : nil,
-                        kvGroupSize: 64,
-                        quantizedKVStart: 0,
+                        kvBits: nil,   // see the quantization note above
                         temperature: Float(temperature),
                         topP: Float(topP),
-                        prefillStepSize: 128
+                        // Ceiling, not stride, since mlx-swift-lm 3.33
+                        // (balanced chunking) — see primeCache.
+                        prefill: .init(stepSize: 128)
                     )
                     configuredParams.topK = topK
                     if presencePenalty != 0 {
@@ -740,7 +769,7 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                     // round-trips, follow-up user turns without
                     // conversation reset).
                     let prefillStarted = Date()
-                    let (tokenStream, tokenizerBox, prefillInputCount, reusedCount, lcpCandidate) = try await container.perform { (context) -> (AsyncStream<TokenGeneration>, SendableTokenizer, Int, Int, Int) in
+                    let (tokenStream, producerTask, tokenizerBox, prefillInputCount, reusedCount, lcpCandidate) = try await container.perform { (context) -> (AsyncStream<TokenGeneration>, Task<Void, Never>, SendableTokenizer, Int, Int, Int) in
                         let snapshot = self.snapshotPromptCache()
                         let existing = snapshot.cache
                         let cached = snapshot.tokens
@@ -802,7 +831,7 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                             // Anything else (mismatch, shrink, empty
                             // cache) → fresh prefill of the whole
                             // prompt.
-                            kvCache = context.model.newCache(parameters: genParams)
+                            kvCache = try context.model.newCache(parameters: genParams)
                             inputTokens = tokens32
                             hit = false
                         }
@@ -860,11 +889,15 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                         // `generateTokens` with this payload.
                         self.debug("generateTokens ← input=\(inputTokens.count) tokens, cache=\(cacheShape), hit=\(hit)")
                         let input = LMInput(tokens: MLXArray(inputTokens))
-                        let stream = try MLXLMCommon.generateTokens(
+                        // `generateTokensTask` (not `generateTokens`) so we
+                        // can await the producer before touching the cache
+                        // after the turn — breaking out of the stream only
+                        // CANCELS it, and it may still be mid-step.
+                        let (stream, producer) = try MLXLMCommon.generateTokensTask(
                             input: input, cache: kvCache,
                             parameters: genParams, context: context
                         )
-                        return (stream, SendableTokenizer(context.tokenizer),
+                        return (stream, producer, SendableTokenizer(context.tokenizer),
                                 inputTokens.count, hit ? common : 0, cached.count)
                     }
                     // `generateTokens` runs the chunked prefill inside
@@ -1040,6 +1073,14 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
                     if !self.commitGeneratedTokens(committed, ifEpoch: epochAtStart) {
                         self.debug("generated tokens not committed — cache was reset during this turn")
                     }
+                    // Let the MLX producer finish (a `break` above only
+                    // cancelled it) so nothing is still appending to the
+                    // cache we are about to convert / hand to the next turn.
+                    await producerTask.value
+                    if useQuant {
+                        await self.quantizePublishedPromptCache(
+                            container: container, ifEpoch: epochAtStart)
+                    }
                     // Across multi-turn sessions the Metal buffer pool
                     // creeps well past the DeviceProfile cache cap even
                     // with prefillStepSize=128, and a long-form turn
@@ -1131,6 +1172,29 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
         }
     }
 
+    /// After a turn on a quantized-KV device: convert any FP16
+    /// full-attention layers left in the published cache (a fresh-prefill
+    /// turn decodes against FP16) to `QuantizedKVCache`, so the reused
+    /// prefix — and what lingers between turns — is 4-bit. No-op once the
+    /// cache is already quantized (every cache-HIT turn after the first).
+    private func quantizePublishedPromptCache(
+        container: ModelContainer, ifEpoch epoch: UInt64
+    ) async {
+        let snapshot = snapshotPromptCache()
+        guard snapshot.epoch == epoch, let published = snapshot.cache,
+              published.contains(where: { $0 is KVCacheSimple })
+        else { return }
+        let box = UncheckedKVCacheBox(published)
+        let replaced: Bool = await container.perform { _ in
+            var quantized = box.cache
+            Self.quantizeOwnedKVCache(&quantized)
+            return self.replacePromptKVCache(quantized, expected: box.cache, ifEpoch: epoch)
+        }
+        debug(replaced
+              ? "prompt cache quantized to 4-bit for reuse · cache=\(Self.describeCache(snapshotPromptCache().cache ?? []))"
+              : "prompt cache changed during the turn — skipped post-turn quantization")
+    }
+
     // MARK: - Cancellation
     //
     // 2026-08-13 review, "Fix first" #4: this provider inherited the
@@ -1146,6 +1210,29 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
         generationLock.lock()
         defer { generationLock.unlock() }
         activeGeneration = (id, task)
+    }
+
+    /// The latest turn's task. After ChatSession stops reading a stream (it
+    /// breaks out as soon as it sees a tool call), that task keeps running
+    /// its tail — committing the token mirror, draining the MLX producer and
+    /// quantizing the published cache. A new turn started meanwhile shared
+    /// those cache objects: the old tail could swap them for a quantized
+    /// copy while the new turn appended to the FP16 originals, leaving the
+    /// full-attention layers behind the sliding ones (wrong context, or
+    /// mlx-swift-lm 3.33's "Attention cache offsets diverged" assertion).
+    private func previousGenerationTask() -> Task<Void, Never>? {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return activeGeneration?.task
+    }
+
+    /// Wait for the previous turn to finish its cache tail before touching
+    /// the cache. Not cancelled here: an abandoned stream was already
+    /// cancelled by its `onTermination`, and a stream someone is still
+    /// reading must not be cut off by a newer request — it is serialized.
+    /// A finished task returns immediately.
+    private static func settle(_ previous: Task<Void, Never>?) async {
+        await previous?.value
     }
 
     private func clearGeneration(_ id: UUID) {
@@ -1231,6 +1318,14 @@ public final class Gemma4Provider: ModelProvider, @unchecked Sendable {
 /// In mlx-swift-lm 3.x the `Tokenizer` protocol lives in
 /// `MLXLMCommon` directly (no longer imported from `Tokenizers`),
 /// so the module import at the top of this file is enough.
+
+/// Carries the (non-Sendable) `[KVCache]` into `container.perform`; the
+/// container serialises all model/cache work, and the published array is
+/// only mutated under `cacheLock` by identity-checked replacement.
+private struct UncheckedKVCacheBox: @unchecked Sendable {
+    let cache: [KVCache]
+    init(_ cache: [KVCache]) { self.cache = cache }
+}
 
 private struct SendableTokenizer: @unchecked Sendable {
     // Both `MLXLMCommon` and `Tokenizers` (swift-transformers) declare

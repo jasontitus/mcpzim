@@ -1,5 +1,6 @@
 #if os(macOS)
 import AVFoundation
+import CoreML
 import FluidAudio
 import Foundation
 
@@ -130,7 +131,7 @@ enum ProcessCommand {
                 embeddingSkipStrategy: args.skipStrategy,
                 minSegmentDuration: args.minSegmentDuration,
                 minGapDuration: args.minGapDuration,
-                exclusiveSegments: !args.overlappingSegments,
+                exclusiveSegments: args.exclusiveSegments,
                 speechOnsetThreshold: args.speechOnsetThreshold,
                 speechOffsetThreshold: args.speechOffsetThreshold,
                 segmentationMinDurationOn: args.minDurationOn,
@@ -152,7 +153,10 @@ enum ProcessCommand {
             let modelDir = OfflineDiarizerModels.defaultModelsDirectory()
             let manager = OfflineDiarizerManager(config: offlineConfig)
 
-            let models = try await OfflineDiarizerModels.load(from: modelDir)
+            let configuration = MLModelConfigurationUtils.defaultConfiguration(
+                computeUnits: args.computeUnits)
+            let models = try await OfflineDiarizerModels.load(
+                from: modelDir, configuration: configuration)
             manager.initialize(models: models)
 
             logger.info("Offline manager initialized")
@@ -268,7 +272,7 @@ enum ProcessCommand {
         var skipStrategy: OfflineDiarizerConfig.EmbeddingSkipStrategy = .none
         var minSegmentDuration: Double = 1.0
         var minGapDuration: Double = 0.1
-        var overlappingSegments = false
+        var exclusiveSegments = false
         var speechOnsetThreshold: Float = 0.5
         var speechOffsetThreshold: Float = 0.5
         var minDurationOn: Double = 0.0
@@ -278,6 +282,7 @@ enum ProcessCommand {
         var minSpeakers: Int?
         var maxSpeakers: Int?
         var numSpeakers: Int?
+        var computeUnits: MLComputeUnits = .all
     }
 
     private static func parseArguments(_ args: [String]) -> ParsedArgs {
@@ -401,8 +406,10 @@ enum ProcessCommand {
                     parsed.minGapDuration = Double(args[i + 1]) ?? 0.1
                     i += 1
                 }
+            case "--exclusive-segments":
+                parsed.exclusiveSegments = true
             case "--overlapping-segments":
-                parsed.overlappingSegments = true
+                parsed.exclusiveSegments = false
             case "--onset-threshold":
                 if i + 1 < args.count {
                     parsed.speechOnsetThreshold = Float(args[i + 1]) ?? 0.5
@@ -453,6 +460,17 @@ enum ProcessCommand {
                     parsed.embeddingExportPath = args[i + 1]
                     i += 1
                 }
+            case "--compute-units":
+                if i + 1 < args.count {
+                    switch args[i + 1].lowercased() {
+                    case "all": parsed.computeUnits = .all
+                    case "cpu-only": parsed.computeUnits = .cpuOnly
+                    case "ane": parsed.computeUnits = .cpuAndNeuralEngine
+                    default:
+                        logger.warning("Invalid --compute-units value '\(args[i + 1])', using 'all'")
+                    }
+                    i += 1
+                }
 
             default:
                 logger.warning("Unknown option: \(args[i])")
@@ -488,7 +506,7 @@ enum ProcessCommand {
 
             OFFLINE MODE OPTIONS (VBx clustering, all optional):
                 --rttm <file>                   Compute DER/JER against RTTM annotations
-                --threshold <0-√2>              Euclidean clustering threshold (default: 0.6)
+                --threshold <0-2>               AHC cut distance, higher = fewer speakers (default: 0.6)
                 --fa <float>                    VBx warm-start precision (default: 0.07)
                 --fb <float>                    VBx warm-start recall (default: 0.8)
                 --window-duration <sec>         Segmentation window size (default: 10.0)
@@ -499,7 +517,8 @@ enum ProcessCommand {
                 --skip-similarity <0-1>         Skip embedding if mask similarity ≥ threshold (default: none)
                 --min-segment-duration <sec>    Minimum segment duration (default: 1.0)
                 --min-gap-duration <sec>        Merge segments separated by less than this gap (default: 0.1)
-                --overlapping-segments          Allow speakers to overlap in output
+                --exclusive-segments            One speaker at a time: trim overlapping speech from the output
+                --overlapping-segments          Keep overlapping speech in the output (default)
                 --onset-threshold <0-1>         VAD onset probability threshold (default: 0.5)
                 --offset-threshold <0-1>        VAD offset probability threshold (default: 0.5)
                 --min-duration-on <sec>         Min speech duration to trigger VAD on (default: 0.0)
@@ -510,6 +529,8 @@ enum ProcessCommand {
                 --max-speakers <n>              Maximum number of speakers
                 --num-speakers <n>              Exact speaker count (overrides min/max)
                 --export-embeddings <file>      Export embeddings to JSON for debugging
+                --compute-units <all|cpu-only|ane>  ML compute units for inference; use cpu-only/ane
+                                                to guarantee off-GPU (default: all)
 
             Examples:
                 # Streaming mode (default)

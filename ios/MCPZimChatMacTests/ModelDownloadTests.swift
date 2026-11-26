@@ -2,6 +2,7 @@
 
 import XCTest
 import CryptoKit
+import MCPZimKit
 @testable import MCPZimChatMac
 
 /// Pins the model-download safety rails added on top of the shared background
@@ -174,5 +175,73 @@ final class ModelDownloadTests: XCTestCase {
                        "lfm2.5-8b-a1b-q3km-gguf-ft")
 
         DeviceProfile.override = nil
+    }
+
+    // MARK: - Stale background model transfers
+
+    /// A model transfer an earlier build left in the shared background session
+    /// can finish (or fail with an expired-signature 403) on a later launch.
+    private func staleLabel(dest: URL, bytes: Int64) -> (String, TaskLabel) {
+        let id = "stale-model-\(UUID().uuidString)"
+        return (id, TaskLabel(id: id, title: "Bonsai 27B (1-bit · Metal)",
+                              urlString: "https://example.org/model.gguf",
+                              expectedBytes: bytes, kind: "model",
+                              sha256: nil, destPath: dest.path))
+    }
+
+    @MainActor
+    func testFailedStaleModelTransferIsDroppedWhenWeightsAreCached() throws {
+        let dest = try write("cached.gguf", [1, 2, 3, 4, 5, 6, 7, 8])
+        let (id, label) = staleLabel(dest: dest, bytes: 8)
+        let manager = ZimDownloadManager(restoringDownloads: false)
+        manager.failed(taskID: 9_001, label: label,
+                       message: "Couldn't save model.gguf: The server returned HTTP 403.",
+                       resumeData: nil)
+        XCTAssertFalse(manager.items.contains { $0.id == id },
+                       "a stale transfer for an already-cached model must not show an error row")
+    }
+
+    @MainActor
+    func testFailedModelTransferWithoutCacheKeepsStatusInError() throws {
+        let dest = stagingDir.appendingPathComponent("missing.gguf")
+        let (id, label) = staleLabel(dest: dest, bytes: 8)
+        let manager = ZimDownloadManager(restoringDownloads: false)
+        let message = "Couldn't save model.gguf: "
+            + DownloadHTTPStatusError(statusCode: 403).localizedDescription
+        manager.failed(taskID: 9_002, label: label, message: message, resumeData: nil)
+        let row = manager.items.first { $0.id == id }
+        XCTAssertEqual(row?.state, .failed(message))
+        XCTAssertTrue(message.contains("HTTP 403"), message)
+    }
+
+    @MainActor
+    func testRestoredModelTaskIsNotAdoptedWhenWeightsAreCached() throws {
+        let cached = try write("restored.gguf", [1, 2, 3, 4])
+        let (cachedID, cachedLabel) = staleLabel(dest: cached, bytes: 4)
+        let (missingID, missingLabel) = staleLabel(
+            dest: stagingDir.appendingPathComponent("absent.gguf"), bytes: 4)
+        let manager = ZimDownloadManager(restoringDownloads: false)
+        manager.adoptRestoredTasks([
+            (label: cachedLabel, taskID: 9_003, received: 2, expected: 4, live: true),
+            (label: missingLabel, taskID: 9_004, received: 2, expected: 4, live: true),
+        ])
+        XCTAssertFalse(manager.items.contains { $0.id == cachedID })
+        XCTAssertTrue(manager.items.contains { $0.id == missingID },
+                      "a genuinely missing model must still resume its transfer")
+        // The cancelled task's late callbacks must not resurrect the row.
+        manager.failed(taskID: 9_003, label: cachedLabel, message: "late", resumeData: nil)
+        XCTAssertFalse(manager.items.contains { $0.id == cachedID })
+    }
+
+    @MainActor
+    func testZimRowsAreNeverTreatedAsStaleModels() throws {
+        let file = try write("a.zim", [1, 2, 3, 4])
+        var item = ZimDownloadManager.Item(id: "zim", title: "Z",
+                                           url: URL(string: "https://example.org/a.zim")!,
+                                           expectedBytes: 4)
+        item.destination = file
+        XCTAssertFalse(ZimDownloadManager.cachedModelSatisfies(item))
+        item.kind = .model
+        XCTAssertTrue(ZimDownloadManager.cachedModelSatisfies(item))
     }
 }

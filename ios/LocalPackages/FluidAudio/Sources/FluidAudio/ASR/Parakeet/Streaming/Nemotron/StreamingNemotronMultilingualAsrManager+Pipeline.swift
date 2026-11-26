@@ -144,7 +144,9 @@ extension StreamingNemotronMultilingualAsrManager {
             promptIdArray[0] = NSNumber(value: currentPromptIdValue())
 
             let encoderOutput: MLFeatureProvider
-            if #available(macOS 15, iOS 18, *), let state = encoderState as? MLState {
+            if #available(macOS 15, iOS 18, tvOS 18, *), let state = encoderState as? MLState,
+                let model = encoder.singleModel
+            {
                 let statefulInput = try MLDictionaryFeatureProvider(dictionary: [
                     "mel": MLFeatureValue(multiArray: inputMel),
                     "mel_length": MLFeatureValue(multiArray: melLen),
@@ -152,9 +154,9 @@ extension StreamingNemotronMultilingualAsrManager {
                     "prompt_id": MLFeatureValue(multiArray: promptIdArray),
                 ])
                 if let opts = encoderPredictionOptions {
-                    encoderOutput = try await encoder.prediction(from: statefulInput, using: state, options: opts)
+                    encoderOutput = try await model.prediction(from: statefulInput, using: state, options: opts)
                 } else {
-                    encoderOutput = try await encoder.prediction(from: statefulInput, using: state)
+                    encoderOutput = try await model.prediction(from: statefulInput, using: state)
                 }
                 if let newLen = encoderOutput.featureValue(for: "cache_len_out")?.multiArrayValue {
                     self.cacheLen = newLen
@@ -207,7 +209,7 @@ extension StreamingNemotronMultilingualAsrManager {
         // Stateful (MLState) encoder path is excluded from triple-stage —
         // MLState's session ownership doesn't cross task boundaries cleanly.
         let mlStateActive: Bool
-        if #available(macOS 15, iOS 18, *) {
+        if #available(macOS 15, iOS 18, tvOS 18, *) {
             mlStateActive = (encoderState as? MLState) != nil
         } else {
             mlStateActive = false
@@ -330,9 +332,8 @@ extension StreamingNemotronMultilingualAsrManager {
             self.lastToken = currentToken
             self.hState = currentH
             self.cState = currentC
-            if !newTokens.isEmpty, let callback = partialCallback {
-                let decoded = tokenizer.decode(ids: accumulatedTokenIds)
-                callback(decoded.text)
+            if !newTokens.isEmpty {
+                publishPartialTranscript(using: partialCallback)
             }
             if let nextEnc = try await nextEncFuture {
                 self.prefetchedEncoded = nextEnc.encoded
@@ -423,11 +424,14 @@ extension StreamingNemotronMultilingualAsrManager {
                     else {
                         throw ASRError.processingFailed("B3+B1 fused decoder_joint_noencproj failed")
                     }
-                    predToken = findMaxIndex(fl)
+                    predToken = selectToken(fl)
                     hOut = fh
                     cOut = fc
-                } else if let dja = decoderJointArgmax {
-                    // Triple-fused path: token + h + c + encoder → token_id (int32) + h + c
+                } else if let dja = decoderJointArgmax, !vocabularyBiasPrefersLogits {
+                    // Triple-fused path: token + h + c + encoder → token_id (int32) + h + c.
+                    // Hotword biasing cannot reach this branch — the argmax is
+                    // fused inside the CoreML model and no logits come out —
+                    // so an active vocabulary routes to a logits path instead.
                     let tripleInput = try MLDictionaryFeatureProvider(dictionary: [
                         "token": MLFeatureValue(multiArray: tokenInput),
                         "token_length": MLFeatureValue(multiArray: tokenLen),
@@ -470,7 +474,7 @@ extension StreamingNemotronMultilingualAsrManager {
                     else {
                         throw ASRError.processingFailed("Fused decoder_joint failed")
                     }
-                    predToken = findMaxIndex(fl)
+                    predToken = selectToken(fl)
                     hOut = fh
                     cOut = fc
                 } else if let decoder = self.decoder, let joint = self.joint {
@@ -506,7 +510,7 @@ extension StreamingNemotronMultilingualAsrManager {
                     guard let jl = jointOutput.featureValue(for: "logits")?.multiArrayValue else {
                         throw ASRError.processingFailed("Joint failed")
                     }
-                    predToken = findMaxIndex(jl)
+                    predToken = selectToken(jl)
                     hOut = dh
                     cOut = dc
                 } else {
@@ -548,9 +552,8 @@ extension StreamingNemotronMultilingualAsrManager {
         self.cState = currentC
 
         // Invoke partial callback if new tokens were decoded
-        if !newTokens.isEmpty, let callback = partialCallback {
-            let decoded = tokenizer.decode(ids: accumulatedTokenIds)
-            callback(decoded.text)
+        if !newTokens.isEmpty {
+            publishPartialTranscript(using: partialCallback)
         }
 
         // TRIPLE-STAGE PIPELINE: collect the next chunk's encoder output

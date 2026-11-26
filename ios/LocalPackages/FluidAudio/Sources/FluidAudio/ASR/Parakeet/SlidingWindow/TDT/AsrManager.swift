@@ -7,10 +7,12 @@ public actor AsrManager {
 
     internal let logger = AppLogger(category: "ASR")
     internal let config: ASRConfig
-    private let audioConverter: AudioConverter = AudioConverter()
+    private let audioConverter: AudioConverter
 
     internal var preprocessorModel: MLModel?
     internal var encoderModel: MLModel?
+    /// Shorter-window encoder functions (see `AsrModels.encoderLadder`).
+    internal var encoderLadder: [EncoderLadderFunction] = []
     internal var decoderModel: MLModel?
     internal var jointModel: MLModel?
 
@@ -29,15 +31,28 @@ public actor AsrManager {
         asrModels?.version
     }
 
+    /// Whether windows shorter than 15 s cost less encoder time (a
+    /// multifunction encoder is loaded), which makes cutting a window at a
+    /// pause worth the lost overlap.
+    internal var hasEncoderLadder: Bool {
+        !encoderLadder.isEmpty
+    }
+
+    /// Window lengths of the encoder ladder, ascending (empty without one).
+    internal var encoderLadderSeconds: [Double] {
+        encoderLadder.map(\.seconds)
+    }
+
     internal var parallelChunkConcurrency: Int {
         config.parallelChunkConcurrency
     }
 
-    /// Issue #594: opt-out flag exposed to `ChunkProcessor`. When `false`,
-    /// disables PR #264's 80ms mel-context prepend so v3 multilingual
-    /// long-form audio can use the no-mel boundary warmup path.
+    /// Resolved mel-context flag exposed to `ChunkProcessor`. When `false`,
+    /// disables PR #264's 80ms mel-context prepend so v3 long-form audio
+    /// uses the no-mel boundary warmup path with silence-aligned chunk
+    /// starts (issues #594, #803). Unset config resolves to `false` on v3.
     internal var melChunkContext: Bool {
-        config.melChunkContext
+        config.resolvedMelChunkContext(for: modelVersion)
     }
 
     /// Opt-in dual-decode arbitration flag exposed to `ChunkProcessor`.
@@ -46,12 +61,30 @@ public actor AsrManager {
         config.dualDecodeArbitration
     }
 
+    /// Seam-gap repair flag exposed to `ChunkProcessor` (issue #758).
+    internal var seamGapRepair: Bool {
+        config.seamGapRepair
+    }
+
+    /// Seam timing flag exposed to `ChunkProcessor`.
+    internal var seamTimingRealignment: Bool {
+        config.seamTimingRealignment
+    }
+
+    /// Minimum inter-token gap that triggers a seam-gap repair probe.
+    internal var seamGapRepairMinGapSeconds: Double {
+        config.seamGapRepairMinGapSeconds
+    }
+
     /// Cached vocabulary loaded once during initialization
     internal var vocabulary: [Int: String] = [:]
+    /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
+    internal var punctuationTokenIds: Set<Int> = Set(ASRConstants.punctuationTokens)
     #if DEBUG
     // Test-only setter
     internal func setVocabularyForTesting(_ vocab: [Int: String]) {
         vocabulary = vocab
+        punctuationTokenIds = ASRConstants.punctuationTokenIds(in: vocab)
     }
     #endif
 
@@ -62,14 +95,17 @@ public actor AsrManager {
 
     public init(config: ASRConfig = .default, models: AsrModels? = nil) {
         self.config = config
+        self.audioConverter = AudioConverter(resamplerQuality: config.resamplerQuality)
 
         if let models {
             self.asrModels = models
             self.preprocessorModel = models.preprocessor
             self.encoderModel = models.encoder
+            self.encoderLadder = models.encoderLadder
             self.decoderModel = models.decoder
             self.jointModel = models.joint
             self.vocabulary = models.vocabulary
+            self.punctuationTokenIds = ASRConstants.punctuationTokenIds(in: models.vocabulary)
         }
 
         // Pre-warm caches if possible
@@ -91,6 +127,36 @@ public actor AsrManager {
         Task {
             await emitter.ensureSession()
         }
+    }
+
+    /// One window of a long-form transcription as it finishes decoding, for
+    /// hosts that show text while the file is still being read. Windows can
+    /// finish out of order (they decode on several workers); `index` orders
+    /// them. The text is the window's own decode, before the seam merge and
+    /// repair pass that produce the final `ASRResult`.
+    public struct WindowProgress: Sendable {
+        public let index: Int
+        public let windowCount: Int
+        public let startSeconds: TimeInterval
+        public let endSeconds: TimeInterval
+        public let text: String
+    }
+
+    private var windowHandler: (@Sendable (WindowProgress) -> Void)?
+
+    /// Receive every finished window of a long-form transcription (see
+    /// `WindowProgress`). Single-window audio reports nothing here.
+    public func setWindowHandler(_ handler: (@Sendable (WindowProgress) -> Void)?) {
+        windowHandler = handler
+    }
+
+    internal func reportWindow(index: Int, windowCount: Int, startFrame: Int, endFrame: Int, tokenIds: [Int]) {
+        guard let windowHandler else { return }
+        let frame = ASRConstants.secondsPerEncoderFrame
+        windowHandler(
+            WindowProgress(
+                index: index, windowCount: windowCount, startSeconds: Double(startFrame) * frame,
+                endSeconds: Double(endFrame) * frame, text: convertTokensToText(tokenIds)))
     }
 
     internal func makeWorkerClone() -> AsrManager? {
@@ -127,9 +193,11 @@ public actor AsrManager {
         self.asrModels = models
         self.preprocessorModel = models.preprocessor
         self.encoderModel = models.encoder
+        self.encoderLadder = models.encoderLadder
         self.decoderModel = models.decoder
         self.jointModel = models.joint
         self.vocabulary = models.vocabulary
+        self.punctuationTokenIds = ASRConstants.punctuationTokenIds(in: models.vocabulary)
 
         logger.info("AsrManager loaded successfully with provided models")
     }
@@ -206,6 +274,7 @@ public actor AsrManager {
         asrModels = nil
         preprocessorModel = nil
         encoderModel = nil
+        encoderLadder = []
         decoderModel = nil
         jointModel = nil
         Task { await sharedMLArrayCache.clear() }
@@ -220,6 +289,7 @@ public actor AsrManager {
         decoderState: inout TdtDecoderState,
         contextFrameAdjustment: Int = 0,
         isLastChunk: Bool = false,
+        flushPendingTokens: Bool? = nil,
         globalFrameOffset: Int = 0,
         language: Language? = nil,
         emitTokensAfterGlobalFrame: Int? = nil,
@@ -244,31 +314,13 @@ public actor AsrManager {
                 consecutiveBlankLimit: config.tdtConfig.consecutiveBlankLimit
             )
 
-            workingConfig = ASRConfig(
-                sampleRate: workingConfig.sampleRate,
-                tdtConfig: adaptedTdtConfig,
-                encoderHiddenSize: workingConfig.encoderHiddenSize,
-                parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
-                streamingEnabled: workingConfig.streamingEnabled,
-                streamingThreshold: workingConfig.streamingThreshold,
-                melChunkContext: workingConfig.melChunkContext,
-                dualDecodeArbitration: workingConfig.dualDecodeArbitration
-            )
+            workingConfig = workingConfig.replacing(tdtConfig: adaptedTdtConfig)
         }
 
         // Step 2: Adapt encoderHiddenSize if needed (e.g. default 1024 but tdtCtc110m needs 512)
         let adaptedConfig: ASRConfig
         if workingConfig.encoderHiddenSize != models.version.encoderHiddenSize {
-            adaptedConfig = ASRConfig(
-                sampleRate: workingConfig.sampleRate,
-                tdtConfig: workingConfig.tdtConfig,
-                encoderHiddenSize: models.version.encoderHiddenSize,
-                parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
-                streamingEnabled: workingConfig.streamingEnabled,
-                streamingThreshold: workingConfig.streamingThreshold,
-                melChunkContext: workingConfig.melChunkContext,
-                dualDecodeArbitration: workingConfig.dualDecodeArbitration
-            )
+            adaptedConfig = workingConfig.replacing(encoderHiddenSize: models.version.encoderHiddenSize)
         } else {
             adaptedConfig = workingConfig
         }
@@ -290,9 +342,12 @@ public actor AsrManager {
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
                 isLastChunk: isLastChunk,
-                globalFrameOffset: globalFrameOffset
+                globalFrameOffset: globalFrameOffset,
+                punctuationTokenIds: punctuationTokenIds,
+                emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
+                initialTimeIndexOverride: initialTimeIndexOverride
             )
-        case .v3:
+        case .v3, .redux, .ultra, .phonon2, .phonon25, .bark3, .bark3Clean:
             // Pass `vocabulary` unconditionally. `TdtDecoderV3.tokenLanguageFilter`
             // short-circuits when `language` is nil, so there's no cost to
             // forwarding vocab in the default path.
@@ -306,9 +361,11 @@ public actor AsrManager {
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
                 isLastChunk: isLastChunk,
+                flushPendingTokens: flushPendingTokens,
                 globalFrameOffset: globalFrameOffset,
                 language: language,
                 vocabulary: vocabulary,
+                punctuationTokenIds: punctuationTokenIds,
                 emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
                 initialTimeIndexOverride: initialTimeIndexOverride
             )
@@ -333,7 +390,11 @@ public actor AsrManager {
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
                 isLastChunk: isLastChunk,
-                globalFrameOffset: globalFrameOffset
+                flushPendingTokens: flushPendingTokens,
+                globalFrameOffset: globalFrameOffset,
+                punctuationTokenIds: punctuationTokenIds,
+                emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
+                initialTimeIndexOverride: initialTimeIndexOverride
             )
         }
     }
@@ -418,7 +479,8 @@ public actor AsrManager {
         let factory = AudioSourceFactory()
         let (sampleSource, _) = try factory.makeDiskBackedSource(
             from: url,
-            targetSampleRate: config.sampleRate
+            targetSampleRate: config.sampleRate,
+            resamplerQuality: config.resamplerQuality
         )
 
         let totalSamples = sampleSource.sampleCount
@@ -508,7 +570,9 @@ public actor AsrManager {
     internal func convertTokensToText(_ tokenIds: [Int]) -> String {
         guard !tokenIds.isEmpty else { return "" }
 
-        let tokens = tokenIds.compactMap { vocabulary[$0] }.filter { !$0.isEmpty }
+        let tokens = tokenIds.compactMap { vocabulary[$0] }.filter {
+            !$0.isEmpty && $0 != ASRConstants.sentencePieceUnknownToken
+        }
         return tokens.joined()
             .replacingOccurrences(of: ASRConstants.sentencePieceWordBoundary, with: " ")
             .trimmingCharacters(in: .whitespaces)

@@ -26,18 +26,20 @@ packages:
   # multi-source parallelism, SHA-256 chunk verification, and resume.
   LocalSwarm:
     path: LocalPackages/LocalSwarm
-  # Vendored fork of https://github.com/ml-explore/mlx-swift-lm (pin 3.31.3).
-  # Local patch inserts a `QuantizedKVCacheProtocol` branch into
-  # `Libraries/MLXLLM/Models/Gemma4Text.swift::Gemma4Attention.callAsFunction`
-  # so MLX's 4-bit groupwise `QuantizedKVCache` runs end-to-end —
-  # upstream calls `cache.update(...)` unconditionally and MLX's
-  # quantized cache rejects that with a runtime assertion. The patch
-  # also dequantizes the full-history K/V on the way out so
-  # downstream KV-shared layers (Gemma 4's layers 15..34 donating
-  # from 0..14) still see full history. See `KV_CACHE_COMPRESSION.md`
-  # Option 1 for the rationale and upstream-PR plan.
+  # Vendored copy of https://github.com/ml-explore/mlx-swift-lm 3.33.0 with
+  # one carried patch (bounded NaiveStreamingDetokenizer segment). Gemma 4
+  # 4-bit QuantizedKVCache support (quantized donor K/V for the KV-shared
+  # layers) is upstream since #237/#342. Patch record + rationale:
+  # LocalPackages/mlx-swift-lm/MCPZIM_PATCHES.md.
   mlx-swift-lm:
     path: LocalPackages/mlx-swift-lm
+  # Declared directly only so MCPZimTTSBenchCLI can link MLX/MLXRandom (see
+  # that target). Same identity as mlx-swift-lm's / kokoro-ios's transitive
+  # pin, so SPM resolves ONE mlx-swift; keep this range inside mlx-swift-lm's
+  # `.upToNextMinor` requirement.
+  mlx-swift:
+    url: https://github.com/ml-explore/mlx-swift
+    from: 0.33.0
   # `#huggingFaceLoadModelContainer` / `#hubDownloader` /
   # `#huggingFaceTokenizerLoader` macros live here. Expansions
   # reference `HuggingFace.HubClient` (from swift-huggingface) and
@@ -45,16 +47,16 @@ packages:
   # two deps have to be resolvable from the app module too.
   swift-transformers:
     url: https://github.com/huggingface/swift-transformers.git
-    from: 1.3.0
+    from: 1.4.0
   swift-huggingface:
     url: https://github.com/huggingface/swift-huggingface.git
-    from: 0.9.0
+    from: 1.0.1
   Firebase:
     url: https://github.com/firebase/firebase-ios-sdk.git
-    from: 12.16.0
+    from: 12.19.3
   # High-quality on-device TTS (Kokoro v1.0 via MLX). Vendored as a
   # local path because upstream kokoro-ios pins `mlx-swift` to exact
-  # 0.30.2 which conflicts with Swift-gemma4-core's 0.31+ requirement.
+  # 0.30.2 which conflicts with mlx-swift-lm's mlx-swift requirement.
   # We keep a patched Package.swift under LocalPackages/kokoro-ios
   # that relaxes the constraint (same fix CastCircle applied in its
   # vendored copy). The first launch after install can fetch the
@@ -67,7 +69,7 @@ packages:
   # selected explicitly as the fixed-shape ANE-bucketed variant; the isolated
   # Mac benchmark remains available for repeatable comparisons with Kokoro.
   FluidAudio:
-    # Vendored from 0.15.5. MCPZim carries a measured 96-character Supertonic
+    # Vendored from 0.18.4. MCPZim carries a measured 96-character Supertonic
     # chunk limit; see LocalPackages/FluidAudio/MCPZIM_PATCHES.md.
     path: LocalPackages/FluidAudio
   # MLXUtilsLibrary exposes `NpyzReader` which we use directly to
@@ -79,7 +81,7 @@ packages:
     url: https://github.com/mlalma/MLXUtilsLibrary.git
     from: 0.0.6
   # Wrapper SPM package over the upstream llama.cpp XCFramework
-  # (pinned Prism `prism-b9591` today — bump by replacing the framework
+  # (pinned Prism `prism-b12232-f702476` today — bump by replacing the framework
   # on disk; see LocalPackages/llama.cpp-swift/Package.swift header).
   # Exposes the `llama` C module so LlamaCppProvider.swift can hit
   # the full `llama_context_params` surface (swa_full, type_k/v,
@@ -262,6 +264,7 @@ targets:
           - "GoogleService-Info-Mac.plist"
           - "Info-Mac.plist"
           - "App/**"     # no SwiftUI @main; we supply our own main.swift
+          - "Resources/Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf" # bundled app adapter
           - "Views/**"   # no UI in a CLI
           - "Voice/**"   # no AVFoundation / Kokoro pulls
           - "Sharing/**" # no LocalSwarmEngine / nearby-share machinery
@@ -316,6 +319,16 @@ targets:
         product: KokoroSwift
       - package: MLXUtilsLibrary
         product: MLXUtilsLibrary
+      # KokoroSwift.framework only exports the handful of MLX symbols it
+      # uses itself, so the bench's own `MLXArray`/`Memory`/`MLXRandom`
+      # references (and TTSService.swift's) never linked ("Undefined
+      # symbols … MLX.MLXArray", found 2026-11-26). Link MLX statically
+      # exactly like the apps do (they get it via MLXLMCommon), so the
+      # bench mirrors the shipped link layout.
+      - package: mlx-swift
+        product: MLX
+      - package: mlx-swift
+        product: MLXRandom
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.mcpzim.MCPZimTTSBenchCLI

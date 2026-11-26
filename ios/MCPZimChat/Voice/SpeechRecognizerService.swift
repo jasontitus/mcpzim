@@ -62,6 +62,15 @@ public protocol SpeechRecognizerService: AnyObject, Sendable {
 
     func finish()
     func cancel()
+
+    /// Names the conversation is about (offered titles, the article under
+    /// discussion). Applied to the next `start` so the recognizer prefers
+    /// "Duchy" over "Dutch" when the screen just offered a Duchy.
+    func setContextualHints(_ hints: [String])
+}
+
+public extension SpeechRecognizerService {
+    func setContextualHints(_ hints: [String]) {}
 }
 
 /// Picks the best on-device backend the OS supports. The intent is
@@ -209,8 +218,13 @@ public final class LegacySFSTT: SpeechRecognizerService, @unchecked Sendable {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var continuation: AsyncThrowingStream<SpeechPartial, Error>.Continuation?
+    private var contextualHints: [String] = []
 
     public init() {}
+
+    public func setContextualHints(_ hints: [String]) {
+        contextualHints = hints
+    }
 
     /// Create and retain the lightweight recognizer/service connection without
     /// starting a task or touching audio capture.
@@ -240,6 +254,8 @@ public final class LegacySFSTT: SpeechRecognizerService, @unchecked Sendable {
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.requiresOnDeviceRecognition = true
+        // Bias toward names on screen; empty clears last turn's hints.
+        req.contextualStrings = contextualHints
         if #available(iOS 16.0, macOS 13.0, *) {
             req.addsPunctuation = true
         }

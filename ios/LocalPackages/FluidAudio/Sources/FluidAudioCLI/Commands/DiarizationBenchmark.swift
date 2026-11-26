@@ -69,7 +69,7 @@ enum StreamDiarizationBenchmark {
         var skipSimilarity: Float?
         var minSegmentDuration: Double = 1.0
         var minGapDuration: Double = 0.1
-        var exclusiveSegments = true
+        var exclusiveSegments = false
         var onsetThreshold: Float = 0.5
         var offsetThreshold: Float = 0.5
         var segMinDurationOn: Double = 0.0
@@ -115,7 +115,7 @@ enum StreamDiarizationBenchmark {
                 --min-embed-update <sec>    Min segment duration to update embeddings (default: 2.0)
 
             Offline Mode Options:
-                --threshold <0-√2>          Clustering threshold (default: 0.6)
+                --threshold <0-2>           AHC cut distance, higher = fewer speakers (default: 0.6)
                 --fa <float>                VBx warm-start precision (default: 0.07)
                 --fb <float>                VBx warm-start recall (default: 0.8)
                 --window-duration <sec>     Segmentation window size (default: 10.0)
@@ -126,7 +126,8 @@ enum StreamDiarizationBenchmark {
                 --skip-similarity <0-1>     Skip embedding if mask similarity >= threshold
                 --min-segment-duration <sec> Minimum segment duration (default: 1.0)
                 --min-gap-duration <sec>    Merge segments separated by less than this gap (default: 0.1)
-                --overlapping-segments      Allow speakers to overlap in output
+                --exclusive-segments        One speaker at a time: trim overlapping speech from the output
+                --overlapping-segments      Keep overlapping speech in the output (default)
                 --onset-threshold <0-1>     VAD onset probability (default: 0.5)
                 --offset-threshold <0-1>    VAD offset probability (default: 0.5)
                 --min-duration-on <sec>     Min speech to trigger VAD on (default: 0.0)
@@ -326,6 +327,8 @@ enum StreamDiarizationBenchmark {
                     args.minGapDuration = Double(arguments[i + 1]) ?? 0.1
                     i += 1
                 }
+            case "--exclusive-segments":
+                args.exclusiveSegments = true
             case "--overlapping-segments":
                 args.exclusiveSegments = false
             case "--onset-threshold":
@@ -939,6 +942,18 @@ enum StreamDiarizationBenchmark {
         }
     }
 
+    /// Deterministic winner among per-speaker overlap totals: largest
+    /// overlap, ties broken by smaller speaker id (dictionary iteration
+    /// order is per-instance random; issue #922).
+    static func bestOverlapMatch(
+        _ overlapsBySpeaker: [String: Float]
+    ) -> (speakerId: String, overlap: Float)? {
+        overlapsBySpeaker.max(by: {
+            if $0.value != $1.value { return $0.value < $1.value }
+            return $0.key > $1.key
+        }).map { ($0.key, $0.value) }
+    }
+
     /// Calculate DER metrics with first-occurrence mapping for streaming evaluation
     private static func calculateStreamingMetrics(
         predicted: [TimedSpeakerSegment],
@@ -985,7 +1000,7 @@ enum StreamDiarizationBenchmark {
             }
 
             // Find the GT speaker with most overlap
-            if let (bestMatch, bestOverlap) = overlapsByGtSpeaker.max(by: { $0.value < $1.value }),
+            if let (bestMatch, bestOverlap) = bestOverlapMatch(overlapsByGtSpeaker),
                 bestOverlap > 0.5
             {  // Require at least 0.5s total overlap
                 firstOccurrenceMap[predSegment.speakerId] = bestMatch

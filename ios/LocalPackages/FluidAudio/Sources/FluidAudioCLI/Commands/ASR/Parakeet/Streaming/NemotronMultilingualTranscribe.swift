@@ -22,6 +22,12 @@ public class NemotronMultilingualTranscribe {
         var promptId: Int?
         /// Chunk-size tier in ms (560 / 1120 / 2240 / 4480) for auto-download.
         var chunkMs: Int = 2240
+        /// Custom vocabulary file (JSON config or one-term-per-line text) for
+        /// decode-time hotword biasing.
+        var customVocabPath: String?
+        /// Opt-in split 2240 ms encoder (#1116), for Neural Engines that reject
+        /// the single encoder.
+        var splitEncoder = false
 
         public init() {}
     }
@@ -70,6 +76,13 @@ public class NemotronMultilingualTranscribe {
                 if i < arguments.count, let ms = Int(arguments[i]) {
                     config.chunkMs = ms
                 }
+            case "--split-encoder":
+                config.splitEncoder = true
+            case "--custom-vocab":
+                i += 1
+                if i < arguments.count {
+                    config.customVocabPath = arguments[i]
+                }
             case "--help", "-h":
                 printUsage()
                 return
@@ -85,6 +98,13 @@ public class NemotronMultilingualTranscribe {
             return
         }
 
+        if config.splitEncoder,
+            let problem = splitEncoderTierProblem(modelDir: config.modelDir, chunkMs: config.chunkMs)
+        {
+            logger.error(problem)
+            return
+        }
+
         if config.modelDir == nil {
             // Auto-download the requested <language>/<chunkMs>ms variant
             // (compiled .mlmodelc only) from HuggingFace.
@@ -95,7 +115,8 @@ public class NemotronMultilingualTranscribe {
                 )
                 let dir = try await StreamingNemotronMultilingualAsrManager.downloadVariant(
                     languageCode: config.language ?? "auto",
-                    chunkMs: config.chunkMs
+                    chunkMs: config.chunkMs,
+                    includeEncoder: !config.splitEncoder
                 )
                 config.modelDir = dir
                 logger.info("Downloaded to \(dir.path)")
@@ -107,6 +128,26 @@ public class NemotronMultilingualTranscribe {
 
         let transcriber = NemotronMultilingualTranscribe(config: config)
         await transcriber.run()
+    }
+
+    /// Why `--split-encoder` can't be used with this model directory (or, without one,
+    /// the `--chunk-ms` tier), or nil. Checked before any download: the split exists
+    /// for one tier only (#1116).
+    static func splitEncoderTierProblem(modelDir: URL?, chunkMs: Int) -> String? {
+        let tier: Int
+        if let modelDir {
+            let metadata = modelDir.appendingPathComponent(ModelNames.NemotronMultilingualStreaming.metadata)
+            do {
+                tier = try NemotronMultilingualStreamingConfig(from: metadata).chunkMs
+            } catch {
+                return "Cannot read \(metadata.path): \(error.localizedDescription)"
+            }
+        } else {
+            tier = chunkMs
+        }
+        let splitTier = StreamingNemotronMultilingualAsrManager.splitEncoderChunkMs
+        guard tier != splitTier else { return nil }
+        return "--split-encoder is only available for the \(splitTier) ms tier, not \(tier) ms"
     }
 
     private static func printUsage() {
@@ -125,6 +166,10 @@ public class NemotronMultilingualTranscribe {
                 --chunk-ms <int>          Chunk-size tier for auto-download: 560 / 1120 /
                                           2240 (default, recommended) / 4480.
                 --prompt-id <int>         Raw prompt id (overrides --language)
+                --custom-vocab <path>     Vocabulary file for decode-time hotword biasing
+                                          (JSON config or one-term-per-line text)
+                --split-encoder           Opt-in: run the 2240 ms encoder as three models, for
+                                          Neural Engines that reject the single one (#1116)
                 --help, -h                Show this help
 
             Notes:
@@ -176,7 +221,9 @@ public class NemotronMultilingualTranscribe {
         do {
             logger.info("Loading Nemotron multilingual models from \(modelDir.path)...")
             let manager = StreamingNemotronMultilingualAsrManager()
-            try await manager.loadModels(from: modelDir)
+            let splitDir =
+                config.splitEncoder ? try await StreamingNemotronMultilingualAsrManager.downloadSplitEncoder() : nil
+            try await manager.loadModels(from: modelDir, splitEncoderDirectory: splitDir)
             logger.info("Models loaded successfully")
 
             // Apply language / prompt-id selection (prompt-id wins)
@@ -188,6 +235,13 @@ public class NemotronMultilingualTranscribe {
                 logger.info("Language hint: \(language)")
             } else {
                 logger.info("Using default prompt id (auto)")
+            }
+
+            if let vocabPath = config.customVocabPath {
+                let vocabURL = URL(fileURLWithPath: vocabPath)
+                let vocab = try CustomVocabularyContext.loadVocabularyFile(at: vocabURL)
+                await manager.setCustomVocabulary(vocab.terms)
+                logger.info("Custom vocabulary: \(vocab.terms.count) term(s) from \(vocabPath)")
             }
             logger.info("")
 

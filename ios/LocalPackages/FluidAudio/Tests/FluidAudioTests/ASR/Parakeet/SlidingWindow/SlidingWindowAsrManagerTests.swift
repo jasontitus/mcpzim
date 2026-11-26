@@ -40,6 +40,34 @@ final class SlidingWindowAsrManagerTests: XCTestCase {
 
     // MARK: - Configuration Tests
 
+    func testConfigDefaultsToNilLanguage() {
+        XCTAssertNil(SlidingWindowAsrConfig.default.language)
+        XCTAssertNil(SlidingWindowAsrConfig.streaming.language)
+        XCTAssertNil(SlidingWindowAsrConfig().language)
+    }
+
+    func testConfigCarriesLanguageHint() {
+        let config = SlidingWindowAsrConfig(language: .german)
+        XCTAssertEqual(config.language, .german)
+    }
+
+    func testApplyingLanguageKeepsOtherFields() {
+        let base = SlidingWindowAsrConfig.streaming
+        let localized = base.applying(language: .polish)
+
+        XCTAssertEqual(localized.language, .polish)
+        XCTAssertEqual(localized.chunkSeconds, base.chunkSeconds)
+        XCTAssertEqual(localized.leftContextSeconds, base.leftContextSeconds)
+        XCTAssertEqual(localized.rightContextSeconds, base.rightContextSeconds)
+        XCTAssertEqual(localized.confirmationThreshold, base.confirmationThreshold)
+    }
+
+    func testApplyingTdtConfigKeepsLanguage() {
+        let base = SlidingWindowAsrConfig(language: .german)
+        let adapted = base.applying(tdtConfig: TdtConfig())
+        XCTAssertEqual(adapted.language, .german)
+    }
+
     func testConfigPresets() {
         // Test default config
         let defaultConfig = SlidingWindowAsrConfig.default
@@ -278,5 +306,142 @@ final class SlidingWindowAsrManagerTests: XCTestCase {
                 _ = config.bufferCapacity
             }
         }
+    }
+
+    // MARK: - Volatile text accumulation (#851)
+
+    func testAppendingVolatileExtendsRatherThanReplaces() {
+        XCTAssertEqual(
+            SlidingWindowAsrManager.appendingVolatile("first window", "second window"), "first window second window")
+    }
+
+    func testAppendingVolatileIgnoresEmptyFlushWindow() {
+        XCTAssertEqual(SlidingWindowAsrManager.appendingVolatile("first window", ""), "first window")
+        XCTAssertEqual(SlidingWindowAsrManager.appendingVolatile("", "only"), "only")
+    }
+
+    // MARK: - Mid-word window starts (#912)
+
+    /// The seams of earnings22 `4329526_chunk18` and `4470253_chunk31` (#912): the
+    /// next window opened with punctuation, and with the "y" of "Andre|y". The token
+    /// stream glues both on; the text state joined them with a space.
+    func testMidWordWindowStartJoinsLikeTheTokenStream() {
+        let punctuation = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "that later Andres will detail", windowText: ". As a result,", rawWindowText: ". As a result,",
+            previousRawWord: "detail")
+        XCTAssertEqual(punctuation.previous, "that later Andres will detail.")
+        XCTAssertEqual(punctuation.rest, "As a result,")
+
+        let continuation = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "give the floor to Andre", windowText: "y Kinsborg, who", rawWindowText: "y Kinsborg, who",
+            previousRawWord: "Andre")
+        XCTAssertEqual(continuation.previous, "give the floor to Andrey")
+        XCTAssertEqual(continuation.rest, "Kinsborg, who")
+    }
+
+    /// A vocabulary term that replaced the previous word already spells the
+    /// whole word: the continuation's letters go, its punctuation and an
+    /// apostrophe suffix stay.
+    func testMidWordWindowStartAfterAReplacementKeepsOnlyPunctuationAndPossessive() {
+        let letters = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "give the floor to Andrzej", windowText: "y Kensbok, who", rawWindowText: "y Kinsborg, who",
+            previousRawWord: "Andre")
+        XCTAssertEqual(letters.previous, "give the floor to Andrzej")
+        XCTAssertEqual(letters.rest, "Kensbok, who")
+
+        let lettersAndComma = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "thanks Andrzej", windowText: "y, next", rawWindowText: "y, next",
+            previousRawWord: "Andre")
+        XCTAssertEqual(lettersAndComma.previous, "thanks Andrzej,")
+        XCTAssertEqual(lettersAndComma.rest, "next")
+
+        let possessive = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "about Quilter", windowText: "'s products", rawWindowText: "'s products",
+            previousRawWord: "Quiltor")
+        XCTAssertEqual(possessive.previous, "about Quilter's")
+        XCTAssertEqual(possessive.rest, "products")
+    }
+
+    /// Earnings22 `4329526_chunk132` and `4452058_chunk35`: rescoring rewrote the
+    /// window's opening fragment ("?", "sa") into a vocabulary term, a word of its own.
+    func testMidWordWindowStartRewrittenByRescoringKeepsItsOwnWord() {
+        let punctuation = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "what type of discussion", windowText: "Sabby", rawWindowText: "?",
+            previousRawWord: "discussion")
+        XCTAssertEqual(punctuation.previous, "what type of discussion")
+        XCTAssertEqual(punctuation.rest, "Sabby")
+
+        let continuation = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "Hepsiburada HepsiExpress.", windowText: "HepsiExpress offers both",
+            rawWindowText: "sa Express offers both", previousRawWord: "Express.")
+        XCTAssertEqual(continuation.previous, "Hepsiburada HepsiExpress.")
+        XCTAssertEqual(continuation.rest, "HepsiExpress offers both")
+    }
+
+    func testMidWordWindowStartOfOnlyAFragmentLeavesNoRest() {
+        let joined = SlidingWindowAsrManager.joiningMidWordStart(
+            previous: "we have done so", windowText: ".", rawWindowText: ".",
+            previousRawWord: "so")
+        XCTAssertEqual(joined.previous, "we have done so.")
+        XCTAssertEqual(joined.rest, "")
+    }
+
+    /// Seam retirement removes the previous window's last word from the text
+    /// state; with vocabulary boosting that text may carry a replacement, so
+    /// the rendered form is tracked (#897 review).
+    func testRenderedLastWordUsesVocabularyReplacement() {
+        typealias R = VocabularyRescorer.RescoringResult
+        let hit = R(
+            originalWord: "codecs", originalScore: 0.2, replacementWord: "Codex", replacementScore: 0.9,
+            shouldReplace: true, reason: "test")
+        let miss = R(
+            originalWord: "favor", originalScore: 0.5, replacementWord: "flavor", replacementScore: 0.4,
+            shouldReplace: false, reason: "test")
+        XCTAssertEqual(
+            SlidingWindowAsrManager.renderedLastWord(
+                rawText: "validate with codecs?", renderedText: "validate with Codex?", replacements: [hit, miss]),
+            "Codex")
+        XCTAssertEqual(
+            SlidingWindowAsrManager.renderedLastWord(
+                rawText: "help them out.", renderedText: "help them out.", replacements: [hit]),
+            "out.")
+        XCTAssertNil(SlidingWindowAsrManager.renderedLastWord(rawText: "", renderedText: "", replacements: []))
+        // The retirement path tries the raw text first, then the rendered form.
+        XCTAssertNil(SlidingWindowAsrManager.removingTrailingWord("codecs?", from: "validate with Codex?"))
+        XCTAssertEqual(
+            SlidingWindowAsrManager.removingTrailingWord("Codex?", from: "validate with Codex?"), "validate with")
+    }
+
+    /// The final flush window is end-aligned to a full chunk plus the left
+    /// context (#897): a 2–3 s window decoded from a fresh state emits nothing.
+    func testFinalWindowStartIsEndAligned() {
+        let s = 16_000
+        // 0.9 s of new audio behind center 16 s, chunk 8 s, left 2 s: regular
+        // start would be 14 s; end-aligned start is 16.9 - 10 = 6.9 s.
+        XCTAssertEqual(
+            SlidingWindowAsrManager.finalWindowStart(
+                nextCenterStart: 16 * s, effectiveChunk: Int(0.9 * Double(s)), chunk: 8 * s, left: 2 * s),
+            Int(6.9 * Double(s)))
+        // A full final chunk keeps the regular `center - left` start.
+        XCTAssertEqual(
+            SlidingWindowAsrManager.finalWindowStart(
+                nextCenterStart: 16 * s, effectiveChunk: 8 * s, chunk: 8 * s, left: 2 * s),
+            14 * s)
+        // Never before the start of the stream.
+        XCTAssertEqual(
+            SlidingWindowAsrManager.finalWindowStart(
+                nextCenterStart: 0, effectiveChunk: 3 * s, chunk: 8 * s, left: 2 * s),
+            0)
+        XCTAssertEqual(SlidingWindowAsrManager.appendingVolatile("", ""), "")
+    }
+
+    // MARK: - Trailing-word retirement (#897)
+
+    func testRemovingTrailingWordOnlyMatchesWholeWords() {
+        XCTAssertEqual(
+            SlidingWindowAsrManager.removingTrailingWord("an", from: "the net new code and an"), "the net new code and")
+        XCTAssertEqual(SlidingWindowAsrManager.removingTrailingWord("an", from: "an"), "")
+        XCTAssertNil(SlidingWindowAsrManager.removingTrailingWord("an", from: "we have a plan"), "suffix inside a word")
+        XCTAssertNil(SlidingWindowAsrManager.removingTrailingWord("an", from: "and so"))
     }
 }

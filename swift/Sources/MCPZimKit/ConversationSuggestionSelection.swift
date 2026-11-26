@@ -104,6 +104,112 @@ public enum ConversationSuggestionSelection {
             }
             if selectors.contains(query) { return suggestions[index] }
         }
-        return nil
+        return misheardTitleSelection(query: query, suggestions: suggestions)
+    }
+
+    /// Spoken answers to a "Did you mean …?" offer are often re-misheard:
+    /// device capture 2026-11-26 offered "Great Duchy of Lithuania" and the
+    /// recognizer turned the reply "Duchy of Lithuania" into "Dutch of
+    /// Lithuania", which then fell through to a 53 s model search loop.
+    ///
+    /// Only article-title offers (`.wikilink`) qualify, and the reply must line up
+    /// word-for-word with a contiguous run of one title: every word equal or
+    /// a near-spelling of its counterpart, at most one substituted word, and
+    /// at least two distinctive words that agree. Questions and longer
+    /// sentences never qualify, so a new request is not swallowed.
+    static func misheardTitleSelection(
+        query: String, suggestions: [DiscoveryThread]
+    ) -> DiscoveryThread? {
+        var words = query.split(separator: " ").map(String.init)
+        let fillers: [[String]] = [
+            ["tell", "me", "about"], ["what", "about"], ["how", "about"],
+            ["i", "meant"], ["i", "mean"], ["i", "said"], ["no"], ["yes"],
+            ["the"],
+        ]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for filler in fillers where words.starts(with: filler) && words.count > filler.count {
+                words.removeFirst(filler.count)
+                stripped = true
+            }
+        }
+        let questionWords: Set<String> = [
+            "who", "what", "when", "where", "why", "how", "which", "is", "are",
+            "was", "were", "did", "does", "do", "can", "could", "should",
+        ]
+        guard words.count >= 2, let first = words.first,
+              !questionWords.contains(first) else { return nil }
+
+        var best: (thread: DiscoveryThread, score: Int)?
+        var tied = false
+        for thread in suggestions where thread.source == .wikilink {
+            var label = thread.label.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            if label.first == "the" { label.removeFirst() }
+            guard words.count <= label.count else { continue }
+            let labelContent = label.filter { !stopWords.contains($0) }.count
+            for start in 0...(label.count - words.count) {
+                let window = Array(label[start..<(start + words.count)])
+                var substitutions = 0
+                var agreeingContent = 0
+                var exact = 0
+                for (said, title) in zip(words, window) {
+                    if said == title {
+                        exact += 1
+                        if !stopWords.contains(title) { agreeingContent += 1 }
+                    } else if nearSpelling(said, title) {
+                        if !stopWords.contains(title) { agreeingContent += 1 }
+                    } else {
+                        substitutions += 1
+                    }
+                }
+                guard substitutions <= 1, agreeingContent >= 2,
+                      agreeingContent * 5 >= labelContent * 3 else { continue }
+                let score = exact * 2 + agreeingContent
+                if let current = best {
+                    if score > current.score {
+                        best = (thread, score); tied = false
+                    } else if score == current.score, current.thread.label != thread.label {
+                        tied = true
+                    }
+                } else {
+                    best = (thread, score)
+                }
+            }
+        }
+        return tied ? nil : best?.thread
+    }
+
+    private static let stopWords: Set<String> = [
+        "of", "the", "and", "in", "on", "a", "an", "for", "to", "de", "la",
+        "von", "van", "der", "du", "le",
+    ]
+
+    /// Same first letter and a small edit distance relative to word length
+    /// ("dutch" ↔ "duchy", "lithuana" ↔ "lithuania"). Short words must match
+    /// exactly so "war" never stands in for "was".
+    static func nearSpelling(_ a: String, _ b: String) -> Bool {
+        guard a.first == b.first else { return false }
+        let shorter = min(a.count, b.count)
+        guard shorter >= 4 else { return false }
+        let allowed = shorter >= 5 ? 2 : 1
+        return editDistance(a, b, limit: allowed) <= allowed
+    }
+
+    static func editDistance(_ a: String, _ b: String, limit: Int) -> Int {
+        let x = Array(a), y = Array(b)
+        if abs(x.count - y.count) > limit { return limit + 1 }
+        var previous = Array(0...y.count)
+        for i in 1...max(x.count, 1) where !x.isEmpty {
+            var current = [i] + Array(repeating: 0, count: y.count)
+            for j in 1...max(y.count, 1) where !y.isEmpty {
+                current[j] = min(previous[j] + 1, current[j - 1] + 1,
+                                 previous[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+            }
+            previous = current
+        }
+        return previous[y.count]
     }
 }

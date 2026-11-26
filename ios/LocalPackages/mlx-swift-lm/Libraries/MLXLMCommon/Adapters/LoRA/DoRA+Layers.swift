@@ -11,16 +11,16 @@ import MLXNN
 
 /// Performs the forward pass for a DoRA linear layer.
 private func forward(
-    x: MLXArray, y: MLXArray,
+    x: MLXArray, loraInput: MLXArray, y: MLXArray,
     weight: MLXArray, bias: MLXArray?,
     loraA: MLXArray, loraB: MLXArray,
     scale: Float, magnitude: MLXArray
 ) -> MLXArray {
-    let z = matmul(matmul(x, loraA), loraB)
+    let z = matmul(matmul(loraInput, loraA), loraB)
     var out = y + (scale * z).asType(x.dtype)
 
     let adapted = weight + matmul(scale * loraB.T, loraA.T)
-    let denom = norm(adapted, axis: 1)
+    let denom = stopGradient(norm(adapted, axis: 1))
     out *= (magnitude / denom).asType(x.dtype)
 
     return if let bias {
@@ -64,16 +64,25 @@ private func filterFreezeKeys(from module: Module, keys: [String]?) -> [String] 
 public class DoRALinear: Linear, LoRALayer {
 
     let scale: Float
+    let dropout: Dropout
+    public var loraEnabled: Bool = true
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
     @ParameterInfo(key: "m") var magnitude: MLXArray
 
-    required public init(linear: Linear, rank: Int = 8, scale: Float = 20.0) {
+    required public convenience init(linear: Linear, rank: Int = 8, scale: Float = 20.0) {
+        self.init(linear: linear, rank: rank, scale: scale, dropout: 0.0)
+    }
+
+    public init(linear: Linear, rank: Int = 8, scale: Float = 20.0, dropout: Float) {
+        precondition(type(of: linear) == Linear.self, "DoRALinear cannot adapt \(type(of: linear))")
+
         let (outputDimensions, inputDimensions) = linear.shape
         let loraScale = 1 / sqrt(Float(inputDimensions))
 
         self.scale = scale
+        self.dropout = Dropout(p: dropout)
         self._loraA.wrappedValue = MLXRandom.uniform(
             low: -loraScale, high: loraScale, [inputDimensions, rank])
         self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions])
@@ -84,12 +93,36 @@ public class DoRALinear: Linear, LoRALayer {
         freeze()
     }
 
-    public static func from(linear: Linear, rank: Int = 8, scale: Float = 20.0) -> LoRALayer {
-        if let linear = linear as? QuantizedLinear {
-            QDoRALinear(linear: linear, rank: rank, scale: scale)
-        } else {
-            DoRALinear(linear: linear, rank: rank, scale: scale)
+    /// Convert a `Linear` or `QuantizedLinear` layer into a DoRA adapter layer.
+    ///
+    /// An existing adapter layer is replaced: the new adapter wraps its base layer.
+    ///
+    /// - Precondition: the base layer is exactly `Linear` or `QuantizedLinear`. Subclasses such
+    ///   as `HadamardQuantizedLinear` can carry state the adapter would drop.
+    public static func from(
+        linear: Linear, rank: Int = 8, scale: Float = 20.0, dropout: Float = 0.0
+    ) -> LoRALayer {
+        guard let result = adapter(for: linear, rank: rank, scale: scale, dropout: dropout) else {
+            preconditionFailure("DoRA cannot adapt \(type(of: linear))")
         }
+        return result
+    }
+
+    /// A DoRA adapter for `linear` in its training mode, or `nil` if ``LoRABase`` rejects it.
+    static func adapter(
+        for linear: Linear, rank: Int, scale: Float, dropout: Float
+    ) -> LoRALayer? {
+        let result: LoRALayer
+        switch LoRABase(linear) {
+        case .linear(let base):
+            result = DoRALinear(linear: base, rank: rank, scale: scale, dropout: dropout)
+        case .quantized(let base):
+            result = QDoRALinear(linear: base, rank: rank, scale: scale, dropout: dropout)
+        case nil:
+            return nil
+        }
+        result.train(linear.training)
+        return result
     }
 
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false)
@@ -108,9 +141,12 @@ public class DoRALinear: Linear, LoRALayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if !loraEnabled {
+            return super.callAsFunction(x)
+        }
         let y = matmul(x, weight.T)
         return forward(
-            x: x, y: y,
+            x: x, loraInput: dropout(x), y: y,
             weight: weight, bias: bias,
             loraA: loraA, loraB: loraB,
             scale: scale, magnitude: magnitude
@@ -127,26 +163,41 @@ public class DoRALinear: Linear, LoRALayer {
 public class QDoRALinear: QuantizedLinear, LoRALayer {
 
     let scale: Float
+    let dropout: Dropout
+    public var loraEnabled: Bool = true
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
     @ParameterInfo(key: "m") var magnitude: MLXArray
 
-    required public init(linear: QuantizedLinear, rank: Int = 8, scale: Float = 20.0) {
+    required public convenience init(
+        linear: QuantizedLinear, rank: Int = 8, scale: Float = 20.0
+    ) {
+        self.init(linear: linear, rank: rank, scale: scale, dropout: 0.0)
+    }
+
+    public init(
+        linear: QuantizedLinear, rank: Int = 8, scale: Float = 20.0, dropout: Float
+    ) {
+        precondition(
+            type(of: linear) == QuantizedLinear.self,
+            "QDoRALinear cannot adapt \(type(of: linear))")
+
         let (outputDimensions, inputDimensions) = linear.shape
         let loraScale = 1 / sqrt(Float(inputDimensions))
 
         self.scale = scale
+        self.dropout = Dropout(p: dropout)
         self._loraA.wrappedValue = MLXRandom.uniform(
             low: -loraScale, high: loraScale, [inputDimensions, rank])
         self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions])
-        self._magnitude.wrappedValue = MLXLinalg.norm(linear.dequantizedWeight, axis: 1)
+        self._magnitude.wrappedValue = MLXLinalg.norm(linear.dequantizedWeight(), axis: 1)
 
         super.init(
             weight: linear.weight, bias: linear.bias,
             scales: linear.scales, biases: linear.biases,
             groupSize: linear.groupSize, bits: linear.bits,
-            mode: linear.mode
+            mode: linear.mode, globalScale: linear.globalScale
         )
 
         freeze()
@@ -162,19 +213,21 @@ public class QDoRALinear: QuantizedLinear, LoRALayer {
     public func fused() -> Module {
         QuantizedLinear(
             weight: fuse(
-                weight: dequantizedWeight, loraA: loraA, loraB: loraB, scale: scale,
+                weight: dequantizedWeight(), loraA: loraA, loraB: loraB, scale: scale,
                 magnitude: magnitude),
-            bias: bias, groupSize: groupSize, bits: bits
+            bias: bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale
         )
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let y = quantizedMM(
-            x, weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits,
-            mode: mode)
+        if !loraEnabled {
+            return super.callAsFunction(x)
+        }
+        // `quantizedMM` cannot apply a global scale, so use the dequantized weight.
+        let y = matmul(x, dequantizedWeight(dtype: x.dtype).T)
         return forward(
-            x: x, y: y,
-            weight: dequantizedWeight, bias: bias,
+            x: x, loraInput: dropout(x), y: y,
+            weight: dequantizedWeight(), bias: bias,
             loraA: loraA, loraB: loraB,
             scale: scale, magnitude: magnitude
         )

@@ -23,43 +23,52 @@ public struct ASRConfig: Sendable {
     /// Default: 480,000 samples (~30 seconds at 16kHz)
     public let streamingThreshold: Int
 
-    /// Enable the 80ms (1 encoder frame) mel-context prepend on non-first
-    /// chunks in the long-form batch path. Added in PR #264 to fix
-    /// all-blank predictions at chunk boundaries on long English audio.
-    ///
-    /// Issue #594 root cause: on `parakeet-tdt-0.6b-v3-coreml` multilingual
-    /// long-form audio, the 80ms prepend can shift the FastConformer encoder's
-    /// first-frame distribution enough that the SOS-primed TDT decoder drifts
-    /// back to its English-biased prior. Disabling this flag (`false`) lets
-    /// the v3 batch path use acoustic warmup plus silence-aligned starts while
-    /// keeping parallel chunk processing.
-    ///
-    /// Default `true` preserves PR #264's blank-prediction fix on English.
-    /// Set to `false` for v3 multilingual long-form batch transcription.
-    public let melChunkContext: Bool
+    /// 80ms mel-context prepend on non-first long-form chunks (PR #264
+    /// blank-boundary fix). `nil` (default) resolves per model version:
+    /// `false` on v3 — the no-mel path's silence-aligned chunk starts avoid
+    /// both the multilingual drift (issue #594) and quiet-speech drops near
+    /// long silence runs (issue #803) — and on tdtJa, where the mel-context
+    /// path loses text at Japanese long-form seams (issue #1031); `true`
+    /// elsewhere. Set via the `melChunkContext:` init parameter. See
+    /// "Current Paths" in Documentation/ASR/LongTranscription.md.
+    public let melChunkContextOverride: Bool?
 
-    /// Opt-in dual-decode arbitration for the v3 + no-mel batch path.
-    /// When `true`, the first non-trivial chunks of each file are probed
-    /// with three strategies: silence-aligned without warmup, silence-
-    /// aligned with a 7-frame warmup prefix, and regular fixed-stride
-    /// chunking. The file then commits to the winning path and decodes the
-    /// remaining chunks single-path with that choice. Probe ties go to the
-    /// warmup-free path (the content-safer default).
-    ///
-    /// Per-file commitment (rather than per-chunk arbitration) eliminates
-    /// the inter-path stitching artifacts the LCS+midpoint merger produces
-    /// when adjacent chunks are decoded under different warmup conditions
-    /// — observed as mid-word duplicates and dropped clauses on
-    /// heterogeneous-confidence files like long Spanish narration.
-    ///
-    /// Mechanism is language-agnostic (confidence-based; no text inspection,
-    /// no vocabulary/script/token filtering, no language hints).
-    ///
-    /// Default `false`. Off-by-default because the wins are quality-tier
-    /// rather than correctness-tier, and the probe adds a modest constant
-    /// overhead (≈1.1–1.5× depending on file length) over the regular
-    /// `melChunkContext = false` path.
+    /// Legacy Boolean view of `melChunkContextOverride`. Reports the explicit
+    /// setting, or the non-v3 default (`true`) when unset — it cannot see the
+    /// version-aware resolution applied at model load (v3 resolves to `false`).
+    @available(*, deprecated, renamed: "melChunkContextOverride")
+    public var melChunkContext: Bool { melChunkContextOverride ?? true }
+
+    /// Opt-in probe-then-commit chunking arbitration for the v3 + no-mel
+    /// batch path (default `false`) — strategies, commitment rationale, and
+    /// cost in "Current Paths" (Documentation/ASR/LongTranscription.md).
     public let dualDecodeArbitration: Bool
+
+    /// Post-merge repair pass for chunk-seam content drops in long-form
+    /// batch transcription (issue #758, default `true`) — mechanics, cost,
+    /// and limitations in "Post-Merge Repair Pass"
+    /// (Documentation/ASR/LongTranscription.md).
+    public let seamGapRepair: Bool
+
+    /// Minimum inter-word gap, in seconds, that triggers a seam-gap repair
+    /// probe when `seamGapRepair` is enabled (default 0.5, the floor): the
+    /// dropped phrases measured on non-English oral history sit in 0.5–1.4 s
+    /// gaps, which the earlier 1.5 s default never probed. A vocabulary
+    /// without word boundaries (tdtJa) probes only gaps of 1.5 s or more
+    /// (issue #1031).
+    public let seamGapRepairMinGapSeconds: Double
+
+    /// Take seam-token timing from the window that decoded the token away
+    /// from its own edge (default `true`) — see "Seam Timing"
+    /// (Documentation/ASR/LongTranscription.md). Text is unaffected by the
+    /// rule itself; set `false` to reproduce pre-change timings.
+    public let seamTimingRealignment: Bool
+
+    /// Resampler for audio that is not already at `sampleRate` (default
+    /// `.balanced`). `transcribe(url)` uses it on every path; a host that
+    /// converts audio itself and calls `transcribe(samples)` gets the same
+    /// transcript by passing the same quality to its `AudioConverter`.
+    public let resamplerQuality: AudioConverter.ResamplerQuality
 
     public static let `default` = ASRConfig()
 
@@ -70,8 +79,12 @@ public struct ASRConfig: Sendable {
         parallelChunkConcurrency: Int = 4,
         streamingEnabled: Bool = true,
         streamingThreshold: Int = 480_000,
-        melChunkContext: Bool = true,
-        dualDecodeArbitration: Bool = false
+        melChunkContext: Bool? = nil,
+        dualDecodeArbitration: Bool = false,
+        seamGapRepair: Bool = true,
+        seamGapRepairMinGapSeconds: Double = 0.5,
+        seamTimingRealignment: Bool = true,
+        resamplerQuality: AudioConverter.ResamplerQuality = .balanced
     ) {
         self.sampleRate = sampleRate
         self.tdtConfig = tdtConfig
@@ -79,8 +92,38 @@ public struct ASRConfig: Sendable {
         self.parallelChunkConcurrency = max(1, parallelChunkConcurrency)
         self.streamingEnabled = streamingEnabled
         self.streamingThreshold = streamingThreshold
-        self.melChunkContext = melChunkContext
+        self.melChunkContextOverride = melChunkContext
         self.dualDecodeArbitration = dualDecodeArbitration
+        self.seamGapRepair = seamGapRepair
+        self.seamGapRepairMinGapSeconds = max(0.5, seamGapRepairMinGapSeconds)
+        self.seamTimingRealignment = seamTimingRealignment
+        self.resamplerQuality = resamplerQuality
+    }
+
+    /// Resolve the mel-context tri-state against the loaded model version.
+    func resolvedMelChunkContext(for modelVersion: AsrModelVersion?) -> Bool {
+        melChunkContextOverride ?? !(modelVersion?.isV3Family == true || modelVersion == .tdtJa)
+    }
+
+    /// A copy with the decoder-shape fields replaced and every other setting
+    /// carried over. Adapting a config to a loaded model goes through here so
+    /// that a flag added to `ASRConfig` cannot be dropped by a rebuild that
+    /// lists the fields by hand.
+    func replacing(tdtConfig: TdtConfig? = nil, encoderHiddenSize: Int? = nil) -> ASRConfig {
+        ASRConfig(
+            sampleRate: sampleRate,
+            tdtConfig: tdtConfig ?? self.tdtConfig,
+            encoderHiddenSize: encoderHiddenSize ?? self.encoderHiddenSize,
+            parallelChunkConcurrency: parallelChunkConcurrency,
+            streamingEnabled: streamingEnabled,
+            streamingThreshold: streamingThreshold,
+            melChunkContext: melChunkContextOverride,
+            dualDecodeArbitration: dualDecodeArbitration,
+            seamGapRepair: seamGapRepair,
+            seamGapRepairMinGapSeconds: seamGapRepairMinGapSeconds,
+            seamTimingRealignment: seamTimingRealignment,
+            resamplerQuality: resamplerQuality
+        )
     }
 }
 
@@ -95,13 +138,19 @@ public struct ASRResult: Codable, Sendable {
     public let performanceMetrics: ASRPerformanceMetrics?
     public let ctcDetectedTerms: [String]?
     public let ctcAppliedTerms: [String]?
+    /// The rescoring decision behind each applied replacement, aligned 1:1 with
+    /// `ctcAppliedTerms`. Carries the decoded word each term displaced and the
+    /// scores the decision was made on, so callers can tell a recognizer error
+    /// from a bad vocabulary replacement. `nil` when boosting is not configured.
+    public let ctcReplacements: [VocabularyRescorer.RescoringResult]?
 
     public init(
         text: String, confidence: Float, duration: TimeInterval, processingTime: TimeInterval,
         tokenTimings: [TokenTiming]? = nil,
         performanceMetrics: ASRPerformanceMetrics? = nil,
         ctcDetectedTerms: [String]? = nil,
-        ctcAppliedTerms: [String]? = nil
+        ctcAppliedTerms: [String]? = nil,
+        ctcReplacements: [VocabularyRescorer.RescoringResult]? = nil
     ) {
         self.text = text
         self.confidence = confidence
@@ -111,6 +160,7 @@ public struct ASRResult: Codable, Sendable {
         self.performanceMetrics = performanceMetrics
         self.ctcDetectedTerms = ctcDetectedTerms
         self.ctcAppliedTerms = ctcAppliedTerms
+        self.ctcReplacements = ctcReplacements
     }
 
     /// Real-time factor (RTFx) - how many times faster than real-time
@@ -124,8 +174,12 @@ public struct ASRResult: Codable, Sendable {
     ///   - text: The rescored transcript text
     ///   - detected: Vocabulary terms detected by CTC (candidates considered for replacement)
     ///   - applied: Vocabulary terms actually applied as replacements
+    ///   - replacements: The rescoring decision behind each applied term
     /// - Returns: A new ASRResult with updated text and CTC metadata
-    public func withRescoring(text: String, detected: [String]?, applied: [String]?) -> ASRResult {
+    public func withRescoring(
+        text: String, detected: [String]?, applied: [String]?,
+        replacements: [VocabularyRescorer.RescoringResult]? = nil
+    ) -> ASRResult {
         ASRResult(
             text: text,
             confidence: confidence,
@@ -134,7 +188,8 @@ public struct ASRResult: Codable, Sendable {
             tokenTimings: tokenTimings,
             performanceMetrics: performanceMetrics,
             ctcDetectedTerms: detected,
-            ctcAppliedTerms: applied
+            ctcAppliedTerms: applied,
+            ctcReplacements: replacements
         )
     }
 }

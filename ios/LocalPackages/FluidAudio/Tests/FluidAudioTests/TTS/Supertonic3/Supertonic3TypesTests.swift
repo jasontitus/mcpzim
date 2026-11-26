@@ -135,8 +135,4 @@ final class Supertonic3TypesTests: XCTestCase {
             Supertonic3Constants.maxChunkLengthCJK,
             Supertonic3Constants.maxChunkLengthLatin)
     }
-
-    func testMCPZimLatinChunkCompromise() {
-        XCTAssertEqual(Supertonic3Constants.maxChunkLengthLatin, 96)
-    }
 }

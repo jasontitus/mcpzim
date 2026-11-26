@@ -1,0 +1,105 @@
+[
+  {
+    "cases" : [
+      {
+        "decodeTokensPerSecond" : 23.897400434978906,
+        "name" : "capital",
+        "output" : "The capital of Lithuania is Vilnius. It is situated on the Vilnia River, which flows through the city and into the Baltic Sea.",
+        "outputTokens" : 28,
+        "prefillSeconds" : 1.6724659204483032,
+        "promptTokens" : 47,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 1.92752206325531
+      },
+      {
+        "decodeTokensPerSecond" : 26.578107468635817,
+        "name" : "photosynthesis",
+        "output" : "Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Inside their leaves, they use a special green pigment called chlorophyll to capture light energy, which helps them turn water and air into sugar for growth. This process also releases oxygen as a helpful side effect that we breathe.",
+        "outputTokens" : 63,
+        "prefillSeconds" : 0.2883729934692383,
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5269540548324585
+      },
+      {
+        "decodeTokensPerSecond" : 28.02881532948034,
+        "name" : "punctuation",
+        "output" : "Why don't you like the weather?",
+        "outputTokens" : 8,
+        "prefillSeconds" : 0.3162029981613159,
+        "promptTokens" : 54,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5465699434280396
+      },
+      {
+        "decodeTokensPerSecond" : 20.80667147068159,
+        "name" : "long_list",
+        "output" : "Hydrogen (H), Helium (He), Lithium (Li), Beryllium (Be), Boron (B), Carbon (C), Nitrogen (N), Oxygen (O), Fluorine (F), Neon (Ne), Sodium (Na), and Magnesium (Mg).",
+        "outputTokens" : 62,
+        "prefillSeconds" : 0.293612003326416,
+        "promptTokens" : 50,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5466490983963013
+      },
+      {
+        "decodeTokensPerSecond" : 25.36922855506787,
+        "name" : "multiturn_1",
+        "output" : "Vilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1991, marking the end of over 120 years of foreign rule.",
+        "outputTokens" : 91,
+        "prefillSeconds" : 0.3270139694213867,
+        "promptTokens" : 42,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5912280082702637
+      },
+      {
+        "decodeTokensPerSecond" : 25.925436231532583,
+        "name" : "multiturn_2",
+        "output" : "Vilnius became the capital of the Grand Duchy of Lithuania in 1323. It officially served as the capital of the Polish-Lithuanian Commonwealth from 1569 until the partitions of Poland in 1795.",
+        "outputTokens" : 52,
+        "prefillSeconds" : 0.22388100624084473,
+        "promptTokens" : 154,
+        "reusedTokens" : 133,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.4062199592590332
+      },
+      {
+        "decodeTokensPerSecond" : 26.779850702780525,
+        "name" : "raw_thinking",
+        "output" : "<think>\nThinking Process:\n\n1.  **Analyze the Request:**\n    *   Question: \"Is 91 prime?\"\n    *   Constraint: Answer in two or three sentences.\n    *   Style: Concise, factual.\n\n2.  **Determine the Fact:**\n   ",
+        "outputTokens" : 64,
+        "prefillSeconds" : 0.3204319477081299,
+        "promptTokens" : 34,
+        "reusedTokens" : 0,
+        "stopReason" : "eos_or_max",
+        "ttftSeconds" : 0.5461429357528687
+      }
+    ],
+    "quantizedKV" : false,
+    "roundTrips" : [
+      {
+        "decoded" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "input" : "Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .",
+        "lossless" : true,
+        "tokenCount" : 23
+      },
+      {
+        "decoded" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "input" : "{\"name\": \"search\", \"arguments\": {\"query\": \"Vilnius , Lithuania\"}}",
+        "lossless" : true,
+        "tokenCount" : 19
+      },
+      {
+        "decoded" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "input" : "Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.",
+        "lossless" : true,
+        "tokenCount" : 25
+      }
+    ],
+    "variant" : "qwen35-4b-4bit"
+  }
+]

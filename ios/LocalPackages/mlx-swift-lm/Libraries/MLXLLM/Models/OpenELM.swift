@@ -78,8 +78,9 @@ class MultiHeadCausalAttention: Module {
             keys = kNorm(keys)
         }
 
-        queries = applyRotaryPosition(rope, to: queries, cache: cache)
-        keys = applyRotaryPosition(rope, to: keys, cache: cache)
+        let offset = cache?.ropeOffset
+        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+        keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -191,11 +192,8 @@ public class OpenELMModel: Module, LLMModel, KVCacheDimensionProvider {
 
         self.transformer = OpenELMModelInner(args)
         if !args.shareInputOutputLayers {
-            // The untied head maps the final hidden state (modelDim) to vocab;
-            // it was sized with numTransformerLayers, mismatching the
-            // checkpoint's [vocab, modelDim] weight (DS4 2026-08-03).
             self._lmHead.wrappedValue = Linear(
-                args.modelDim, args.vocabularySize, bias: false)
+                args.numTransformerLayers, args.vocabularySize, bias: false)
         }
     }
 

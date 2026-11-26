@@ -1,3 +1,4 @@
+#if Diarizer
 @preconcurrency import CoreML
 import Foundation
 import OSLog
@@ -71,10 +72,6 @@ public struct OfflineDiarizerModels: Sendable {
         MLModelConfigurationUtils.defaultModelsDirectory()
     }
 
-    private static func defaultConfiguration() -> MLModelConfiguration {
-        MLModelConfigurationUtils.defaultConfiguration(computeUnits: .all)
-    }
-
     public static func load(
         from directory: URL? = nil,
         configuration: MLModelConfiguration? = nil,
@@ -85,6 +82,9 @@ public struct OfflineDiarizerModels: Sendable {
         logger.info("Loading offline diarization models from \(modelsDirectory.path)")
 
         let loadStart = Date()
+        // Honor the caller's requested compute units for the segmentation/embedding/PLDA
+        // models; default to `.all` when no configuration is supplied. The fbank model
+        // stays `.cpuOnly` regardless (below) since it runs faster on CPU.
         let inferenceComputeUnits: MLComputeUnits = configuration?.computeUnits ?? .all
 
         let segmentationAndEmbeddingNames: [String] = [
@@ -112,6 +112,10 @@ public struct OfflineDiarizerModels: Sendable {
             throw OfflineDiarizationError.modelNotLoaded(ModelNames.OfflineDiarizer.pldaRho)
         }
 
+        // CPU is fastest for FBank. On macOS 14 this is the crash-prone BNNS
+        // path (#878); whether FBank is the faulting prediction is unconfirmed —
+        // the #878 harness reports no crash under GPU-enabled routing even though
+        // FBank stays pinned here.
         let fbankComputeUnits: MLComputeUnits = .cpuOnly
         let fbankModels = try await ModelHub.loadModels(
             .diarizer,
@@ -159,3 +163,4 @@ extension MLComputeUnits {
         }
     }
 }
+#endif

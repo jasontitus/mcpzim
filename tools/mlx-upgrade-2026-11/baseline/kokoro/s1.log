@@ -1,0 +1,34 @@
+[TTSBench] backend=Kokoro v1.0 (MLX, on-device) voice=af_heart mode=cold init=3.497s mem=84.5MB delta=+80.7MB
+[TTSBench] MLX active=559400808 cache=0 peak-active=1351370768
+[TTSBench] phase=first-synthesis elapsed=15.477s audio=8.425s rtfx=0.54x start-mem=84.6MB end-mem=664.2MB peak-mem=1518.8MB peak-delta=+1434.2MB output=/Users/jasontitus/experiments/mcpzim-wt-mlx/tools/mlx-upgrade-2026-11/baseline/kokoro/s1.wav.first.wav
+[TTSBench] MLX active=559400812 cache=0 peak-active=1367449204
+[TTSBench] phase=warm-synthesis elapsed=2.323s audio=8.425s rtfx=3.63x start-mem=664.2MB end-mem=877.4MB peak-mem=1467.8MB peak-delta=+803.6MB output=/Users/jasontitus/experiments/mcpzim-wt-mlx/tools/mlx-upgrade-2026-11/baseline/kokoro/s1.wav
+[TTSBench] render-settled-after-1s mem=620.5MB
+af_heart.npy: Array shaped [510, 1, 256]
+am_liam.npy: Array shaped [510, 1, 256]
+bm_daniel.npy: Array shaped [510, 1, 256]
+bf_alice.npy: Array shaped [510, 1, 256]
+am_fenrir.npy: Array shaped [510, 1, 256]
+bf_lily.npy: Array shaped [510, 1, 256]
+af_river.npy: Array shaped [510, 1, 256]
+am_puck.npy: Array shaped [510, 1, 256]
+am_echo.npy: Array shaped [510, 1, 256]
+af_jessica.npy: Array shaped [510, 1, 256]
+bm_fable.npy: Array shaped [510, 1, 256]
+bm_lewis.npy: Array shaped [510, 1, 256]
+af_nova.npy: Array shaped [510, 1, 256]
+af_bella.npy: Array shaped [510, 1, 256]
+af_alloy.npy: Array shaped [510, 1, 256]
+af_aoede.npy: Array shaped [510, 1, 256]
+af_sky.npy: Array shaped [510, 1, 256]
+af_sarah.npy: Array shaped [510, 1, 256]
+bf_isabella.npy: Array shaped [510, 1, 256]
+am_michael.npy: Array shaped [510, 1, 256]
+am_santa.npy: Array shaped [510, 1, 256]
+am_adam.npy: Array shaped [510, 1, 256]
+af_nicole.npy: Array shaped [510, 1, 256]
+am_eric.npy: Array shaped [510, 1, 256]
+bm_george.npy: Array shaped [510, 1, 256]
+bf_emma.npy: Array shaped [510, 1, 256]
+af_kore.npy: Array shaped [510, 1, 256]
+am_onyx.npy: Array shaped [510, 1, 256]

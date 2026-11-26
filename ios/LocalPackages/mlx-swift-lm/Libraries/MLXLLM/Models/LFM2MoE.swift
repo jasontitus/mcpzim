@@ -31,6 +31,7 @@ public struct LFM2MoEConfiguration: Codable, Sendable {
     public let convBias: Bool
     public let convLCache: Int
     public let ropeTheta: Float
+    public let routedScalingFactor: Float
 
     private let _fullAttnIdxs: [Int]?
     private let layerTypes: [String]?
@@ -67,6 +68,7 @@ public struct LFM2MoEConfiguration: Codable, Sendable {
         case convBias = "conv_bias"
         case convLCache = "conv_L_cache"
         case ropeTheta = "rope_theta"
+        case routedScalingFactor = "routed_scaling_factor"
         case ropeParameters = "rope_parameters"
         case _fullAttnIdxs = "full_attn_idxs"
         case layerTypes = "layer_types"
@@ -92,6 +94,8 @@ public struct LFM2MoEConfiguration: Codable, Sendable {
         self.normEps = try container.decode(Float.self, forKey: .normEps)
         self.convBias = try container.decode(Bool.self, forKey: .convBias)
         self.convLCache = try container.decode(Int.self, forKey: .convLCache)
+        self.routedScalingFactor =
+            try container.decodeIfPresent(Float.self, forKey: .routedScalingFactor) ?? 1.0
         self.ropeParameters = try container.decodeIfPresent(
             [String: StringOrNumber].self, forKey: .ropeParameters)
 
@@ -99,6 +103,71 @@ public struct LFM2MoEConfiguration: Codable, Sendable {
         self.ropeTheta = ropeParameters?["rope_theta"]?.asFloat() ?? ropeTheta
         self._fullAttnIdxs = try container.decodeIfPresent([Int].self, forKey: ._fullAttnIdxs)
         self.layerTypes = try container.decodeIfPresent([String].self, forKey: .layerTypes)
+    }
+}
+
+extension LFM2MoEConfiguration: ModelConfigurationValidating {
+    public func validateModelConfiguration() throws {
+        guard modelType == "lfm2_moe" else {
+            throw ModelFactoryError.invalidConfiguration(
+                "LFM2MoEConfiguration requires model_type 'lfm2_moe', received '\(modelType)'.")
+        }
+        guard vocabularySize > 0, hiddenSize > 0, hiddenLayers > 0,
+            intermediateSize > 0, moeIntermediateSize > 0,
+            maxPositionEmbeddings > 0
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "LFM2 MoE dimensions, layer count, context length, and vocabulary size must be positive."
+            )
+        }
+        guard attentionHeads > 0, kvHeads > 0,
+            hiddenSize.isMultiple(of: attentionHeads),
+            attentionHeads.isMultiple(of: kvHeads)
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "hidden_size must be divisible by num_attention_heads, which must be divisible by num_key_value_heads."
+            )
+        }
+        guard numExperts > 0, (1 ... numExperts).contains(numExpertsPerToken) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "num_experts must be positive and num_experts_per_tok must be between 1 and num_experts."
+            )
+        }
+        guard (0 ... hiddenLayers).contains(numDenseLayers), convLCache > 1 else {
+            throw ModelFactoryError.invalidConfiguration(
+                "num_dense_layers must be within the model and conv_L_cache must be at least 2.")
+        }
+        guard normEps > 0, ropeTheta > 0, routedScalingFactor > 0 else {
+            throw ModelFactoryError.invalidConfiguration(
+                "norm_eps, rope_theta, and routed_scaling_factor must be positive.")
+        }
+        if let layerTypes {
+            guard layerTypes.count == hiddenLayers else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "layer_types contains \(layerTypes.count) entries for \(hiddenLayers) layers.")
+            }
+            let supportedTypes = Set(["conv", "full_attention"])
+            guard layerTypes.allSatisfy(supportedTypes.contains) else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "layer_types may contain only 'conv' and 'full_attention'.")
+            }
+            if let explicit = _fullAttnIdxs {
+                let derived = layerTypes.enumerated().compactMap { index, layerType in
+                    layerType == "full_attention" ? index : nil
+                }
+                guard explicit == derived else {
+                    throw ModelFactoryError.invalidConfiguration(
+                        "full_attn_idxs and layer_types describe different layer layouts.")
+                }
+            }
+        }
+        let attentionLayers = fullAttnIdxs
+        guard Set(attentionLayers).count == attentionLayers.count,
+            attentionLayers.allSatisfy({ (0 ..< hiddenLayers).contains($0) })
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "full_attn_idxs must contain unique layer indices in range.")
+        }
     }
 }
 
@@ -154,8 +223,9 @@ class LFM2MoEAttention: Module {
         keys = kLayerNorm(keys.reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
         values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
 
-        queries = applyRotaryPosition(rope, to: queries, cache: cache)
-        keys = applyRotaryPosition(rope, to: keys, cache: cache)
+        let offset = cache?.ropeOffset
+        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+        keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -213,21 +283,15 @@ class LFM2MoEShortConv: Module {
         var Bx = B * xComp
 
         if let mask {
-            let expandedMask = mask[.ellipsis, .newAxis]
-            let zeros = MLXArray.zeros(Bx.shape, dtype: Bx.dtype)
-            Bx = MLX.where(expandedMask, Bx, zeros)
+            Bx = MLX.where(
+                mask.asType(.bool)[.ellipsis, .newAxis], Bx, MLXArray.zeros(like: Bx))
         }
 
-        var state = cache?[0]
-        if state == nil {
-            state = MLXArray.zeros([Bx.dim(0), lCache - 1, args.hiddenSize], dtype: Bx.dtype)
-        }
-
-        Bx = concatenated([state!, Bx], axis: -2)
-        if let cache {
-            let start = Bx.dim(1) - (lCache - 1)
-            cache[0] = Bx[0..., start..., 0...]
-        }
+        Bx = LFM2RuntimeSupport.convolutionTimeline(
+            input: Bx,
+            stateLength: lCache - 1,
+            hiddenSize: args.hiddenSize,
+            cache: cache)
 
         let convOut = conv(Bx)
         let y = C * convOut
@@ -250,7 +314,7 @@ class LFM2MoEMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
     }
 }
 
@@ -285,26 +349,32 @@ class Lfm2MoeSparseMoeBlock: Module, UnaryLayer {
         }
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var gates = gate(x).asType(.float32)
-        gates = MLX.softmax(gates, axis: -1)
-
-        if useExpertBias, let expertBias {
-            gates = gates + expertBias
-        }
+    /// Returns top-k experts and unbiased sigmoid routing weights.
+    /// `expert_bias` affects selection only.
+    func route(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+        let routingWeights = MLX.sigmoid(gate(x).asType(.float32))
 
         let k = topK
-        let indices = argPartition(-gates, kth: k - 1, axis: -1)[.ellipsis, ..<k]
-        var scores = takeAlong(gates, indices, axis: -1)
-        if normTopKProb {
-            let denom = scores.sum(axis: -1, keepDims: true) + 1e-20
-            scores = scores / denom
+        let indices: MLXArray
+        if useExpertBias, let expertBias {
+            let selection = routingWeights + expertBias.asType(.float32)
+            indices = argPartition(-selection, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+        } else {
+            indices = argPartition(-routingWeights, kth: k - 1, axis: -1)[.ellipsis, ..<k]
         }
-        scores = scores.asType(x.dtype)
 
+        var weights = takeAlong(routingWeights, indices, axis: -1)
+        if normTopKProb {
+            weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-6)
+        }
+        weights = weights * args.routedScalingFactor
+        return (indices, weights)
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let (indices, weights) = route(x)
         let expertOutputs = switchMLP(x, indices)
-        let weighted = expertOutputs * scores[.ellipsis, .newAxis]
-        return weighted.sum(axis: -2)
+        return weightedExpertSum(expertOutputs, weights.asType(x.dtype))
     }
 }
 
@@ -385,39 +455,71 @@ public class LFM2MoEModelInner: Module {
 
     func callAsFunction(
         _ inputs: MLXArray,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+        ssmMask: MLXArray? = nil,
         cache: [KVCache]? = nil,
         inputEmbeddings: MLXArray? = nil
     ) -> MLXArray {
+        forward(
+            inputs,
+            attentionMask: attentionMask,
+            ssmMask: ssmMask,
+            cache: cache,
+            inputEmbeddings: inputEmbeddings,
+            captureLayerIds: []
+        ).hidden
+    }
+
+    /// Runs the target and optionally captures the output of selected decoder layers.
+    /// DSpark checkpoints train against these exact pre-final-norm features.
+    func forward(
+        _ inputs: MLXArray,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+        ssmMask: MLXArray? = nil,
+        cache: [KVCache]? = nil,
+        inputEmbeddings: MLXArray? = nil,
+        captureLayerIds: Set<Int>
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
         var hidden = inputEmbeddings ?? embedTokens(inputs)
+        var captured = [MLXArray]()
 
-        let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode = {
-            guard let index = firstAttentionIndex,
-                let cache,
-                index < cache.count
-            else { return .none }
-            return createAttentionMask(h: hidden, cache: cache[index])
-        }()
+        let attentionMask =
+            attentionMask
+            ?? {
+                guard let firstAttentionIndex, let cache, firstAttentionIndex < cache.count else {
+                    return createAttentionMask(h: hidden, cache: nil, windowSize: nil)
+                }
+                return createAttentionMask(h: hidden, cache: cache[firstAttentionIndex])
+            }()
 
-        let ssmMask: MLXArray? = {
-            guard let index = firstConvIndex,
-                let cache,
-                index < cache.count
-            else { return nil }
-            return createSSMMask(h: hidden, cache: cache[index] as? MambaCache)
-        }()
+        let ssmMask =
+            ssmMask
+            ?? {
+                guard let firstConvIndex, let cache, firstConvIndex < cache.count else {
+                    return nil
+                }
+                return createSSMMask(h: hidden, cache: cache[firstConvIndex] as? MambaCache)
+            }()
 
         for (i, layer) in layers.enumerated() {
             hidden = layer(hidden, attentionMask: attentionMask, ssmMask: ssmMask, cache: cache?[i])
+            if captureLayerIds.contains(i) {
+                captured.append(hidden)
+            }
         }
 
-        return embeddingNorm(hidden)
+        return (embeddingNorm(hidden), captured)
     }
 }
 
-public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
+public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider,
+    SpeculativeCacheRewindModel
+{
     public let vocabularySize: Int
     public let kvHeads: [Int]
-    let configuration: LFM2MoEConfiguration
+    public let configuration: LFM2MoEConfiguration
+    public let maximumNativeTargetCacheRewind =
+        LFM2RuntimeSupport.speculativeRollbackCapacity
 
     public let model: LFM2MoEModelInner
 
@@ -435,10 +537,52 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
         return model.embedTokens.asLinear(out)
     }
 
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let emitDrafterState = state?[mtpEmitFlagKey] ?? false
+        let targetLayerIds = emitDrafterState ? (state?[mtpTargetLayerIdsKey] ?? []) : []
+        precondition(
+            Set(targetLayerIds).count == targetLayerIds.count
+                && targetLayerIds.allSatisfy { (0 ..< configuration.hiddenLayers).contains($0) },
+            "LFM2 MoE drafter target layer ids must be unique and in range")
+
+        let output = model.forward(
+            input.tokens,
+            ssmMask: input.mask,
+            cache: cache,
+            captureLayerIds: Set(targetLayerIds))
+        let logits = model.embedTokens.asLinear(output.hidden)
+
+        guard emitDrafterState else { return LMOutput(logits: logits) }
+
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] =
+            output.captured.isEmpty
+            ? output.hidden : concatenated(output.captured, axis: -1)
+        outState[mtpSharedKVStatesKey] = [:]
+        outState[mtpSharedKVOffsetsKey] = [:]
+        outState[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: outState)
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = try LFM2RuntimeSupport.removingLanguageModelScope(from: checkpoint)
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized: [String: MLXArray] = [:]
+        let shouldStripLanguageModelPrefix =
+            weights.keys.contains(where: { $0.hasPrefix("language_model.model.") })
+            && !weights.keys.contains(where: { $0.hasPrefix("model.") })
 
         for (name, param) in weights {
+            let name =
+                shouldStripLanguageModelPrefix && name.hasPrefix("language_model.")
+                ? String(name.dropFirst("language_model.".count))
+                : name
             var tensor = param
             if name.contains("conv.weight") {
                 if tensor.dim(-1) > tensor.dim(1) {
@@ -468,11 +612,11 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
             }
 
             for name in ["gate_proj", "down_proj", "up_proj"] {
-                let key = "\(expertPrefix).0.\(name).weight"
-                guard sanitized[key] != nil else { continue }
-                let stacked = (0 ..< configuration.numExperts).map { expert -> MLXArray in
-                    sanitized.removeValue(forKey: "\(expertPrefix).\(expert).\(name).weight")!
+                let keys = (0 ..< configuration.numExperts).map {
+                    "\(expertPrefix).\($0).\(name).weight"
                 }
+                guard keys.allSatisfy({ sanitized[$0] != nil }) else { continue }
+                let stacked = keys.compactMap { sanitized.removeValue(forKey: $0) }
                 sanitized["\(prefix).feed_forward.switch_mlp.\(name).weight"] = MLX.stacked(stacked)
             }
         }
@@ -480,14 +624,12 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
         return sanitized
     }
 
-    public func newCache(parameters: GenerateParameters?) -> [KVCache] {
-        (0 ..< configuration.hiddenLayers).map { layerIdx in
-            if configuration.fullAttnIdxs.contains(layerIdx) {
-                KVCacheSimple()
-            } else {
-                MambaCache()
-            }
-        }
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try LFM2RuntimeSupport.makeHybridCache(
+            hiddenLayers: configuration.hiddenLayers,
+            fullAttentionIndices: Set(configuration.fullAttnIdxs),
+            convolutionStateLength: configuration.convLCache - 1,
+            parameters: parameters)
     }
 }
 
@@ -495,4 +637,10 @@ extension LFM2MoEModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
     }
+}
+
+// MARK: - Chat conventions
+
+extension LFM2MoEModel {
+    public var toolCallFormat: ToolCallFormat? { .lfm2 }
 }

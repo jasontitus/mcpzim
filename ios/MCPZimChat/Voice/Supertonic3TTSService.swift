@@ -88,7 +88,7 @@ public final class Supertonic3TTSService: NSObject, TTSService, @unchecked Senda
     /// Exercise the production synthesizer without starting an audio engine
     /// or scheduling any buffer. Used by the opt-in silent device probe.
     func synthesizeWithoutPlayback(_ text: String) async throws -> (sampleCount: Int, audioSeconds: Double) {
-        let result = try await runtime.synthesize(text: text, voice: voiceName)
+        let result = try await runtime.synthesize(text: Self.spokenText(text), voice: voiceName)
         return (result.samples.count, Double(result.samples.count) / format.sampleRate)
     }
     #endif
@@ -102,8 +102,15 @@ public final class Supertonic3TTSService: NSObject, TTSService, @unchecked Senda
         try await speakChunk(text, boundary: .final)
     }
 
+    /// Supertonic is a character model with no G2P: markdown, `km²`,
+    /// "Henry VIII" or "c. 1500" reach it as literal characters. Digits are
+    /// left as digits (see SpeechTextNormalizer for why).
+    static func spokenText(_ text: String) -> String {
+        SpeechTextNormalizer.normalize(text, for: .supertonic)
+    }
+
     public func speakChunk(_ text: String, boundary: TTSChunkBoundary) async throws {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = Self.spokenText(text)
         guard !raw.isEmpty else { return }
 
         if let failure = playbackFailure { throw TTSError.synthesisFailed(failure) }

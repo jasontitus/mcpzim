@@ -37,30 +37,15 @@ public struct Qwen35Configuration: Codable, Sendable {
 
 public class Qwen35MoEModel: Qwen35Model {
 
-    override public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var newWeights = [String: MLXArray]()
-        for (key, value) in weights {
-            if key.hasPrefix("vision_tower") || key.hasPrefix("model.visual") {
-                continue
-            }
-            var key = key
-            if key.hasPrefix("model.language_model") {
-                key = key.replacingOccurrences(
-                    of: "model.language_model", with: "language_model.model")
-            } else if !key.hasPrefix("language_model.") {
-                key = "language_model." + key
-            }
-            newWeights[key] = value
-        }
+    override public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+        let checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
+            .init(weights: weights), layout: .wrappedText,
+            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings)
+        var newWeights = checkpoint.weights
 
         for l in 0 ..< languageModel.configuration.hiddenLayers {
             let prefix = "language_model.model.layers.\(l).mlp"
-            // Checkpoints store params under <name>.weight; the lookups
-            // omitted the suffix so the whole expert rewrite silently no-op'd
-            // on a real Qwen3.5-MoE checkpoint (DS4 2026-08-03; matches the
-            // Python qwen3_5_moe.py sanitizer and the sibling Qwen3MoE.swift).
-            let gateUpKey = "\(prefix).experts.gate_up_proj.weight"
-            let downKey = "\(prefix).experts.down_proj.weight"
+            let gateUpKey = "\(prefix).experts.gate_up_proj"
             if let gateUp = newWeights[gateUpKey] {
                 newWeights[gateUpKey] = nil
                 let mid = gateUp.dim(-2) / 2
@@ -68,8 +53,8 @@ public class Qwen35MoEModel: Qwen35Model {
                     gateUp[.ellipsis, ..<mid, 0...]
                 newWeights["\(prefix).switch_mlp.up_proj.weight"] =
                     gateUp[.ellipsis, mid..., 0...]
-                if let downProj = newWeights[downKey] {
-                    newWeights[downKey] = nil
+                if let downProj = newWeights["\(prefix).experts.down_proj"] {
+                    newWeights["\(prefix).experts.down_proj"] = nil
                     newWeights["\(prefix).switch_mlp.down_proj.weight"] = downProj
                 }
             }

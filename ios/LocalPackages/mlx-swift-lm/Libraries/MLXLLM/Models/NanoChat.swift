@@ -15,10 +15,8 @@ import MLXNN
 // MARK: - Helpers
 
 private func functionalRMSNorm(_ x: MLXArray, eps: Float) -> MLXArray {
-    // Fused kernel (weight-less — this norm applies no learned scale):
-    // the hand-composed square→mean→rsqrt→multiply chain ran two
-    // reduction/elementwise passes per norm per layer per decode token.
-    MLXFast.rmsNorm(x, weight: MLXArray.mlxNone, eps: eps)
+    let meanSquares = mean(x.square(), axis: -1, keepDims: true)
+    return x * (meanSquares + eps).rsqrt()
 }
 
 private func applySoftcap(_ logits: MLXArray, cap: Float) -> MLXArray {
@@ -114,8 +112,9 @@ final class NanoChatAttention: Module {
         keys = keys.reshaped(batchSize, sequenceLength, numKVHeads, -1).transposed(0, 2, 1, 3)
         values = values.reshaped(batchSize, sequenceLength, numKVHeads, -1).transposed(0, 2, 1, 3)
 
-        queries = applyRotaryPosition(rope, to: queries, cache: cache)
-        keys = applyRotaryPosition(rope, to: keys, cache: cache)
+        let offset = cache?.ropeOffset
+        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+        keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
         queries = functionalRMSNorm(queries, eps: config.rmsNormEps)
         keys = functionalRMSNorm(keys, eps: config.rmsNormEps)

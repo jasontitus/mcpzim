@@ -1,0 +1,961 @@
+--- a/Libraries/MLXLLM/LoraTrain.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/LoraTrain.swift	2026-11-26 09:37:35
+@@ -17,6 +17,12 @@
+ 
+     var indices: [Int]
+     var index = 0
++    /// Lazily-filled token cache parallel to `dataset`. Shuffling only
++    /// reorders indices, so without this every epoch re-tokenized the
++    /// same strings — tokenization being the dominant CPU cost of LoRA
++    /// training, that was O(datasetSize × epochs) work for O(datasetSize)
++    /// distinct inputs.
++    var tokenCache: [[Int]?]
+ 
+     public init(dataset: [String], tokenizer: Tokenizer, batchSize: Int, train: Bool) {
+         self.dataset = dataset
+@@ -25,11 +31,21 @@
+         self.train = train
+ 
+         self.indices = Array(0 ..< dataset.count)
++        self.tokenCache = Array(repeating: nil, count: dataset.count)
+         if train {
+             indices.shuffle()
+         }
+     }
+ 
++    private mutating func tokens(at datasetIndex: Int) -> [Int] {
++        if let cached = tokenCache[datasetIndex] {
++            return cached
++        }
++        let encoded = tokenizer.encode(text: dataset[datasetIndex])
++        tokenCache[datasetIndex] = encoded
++        return encoded
++    }
++
+     mutating public func next() -> (MLXArray, MLXArray, MLXArray)? {
+         if index >= indices.count {
+             if !train {
+@@ -42,8 +58,11 @@
+ 
+         let endIndex = Swift.min(index + batchSize, indices.count)
+ 
+-        let batch = (index ..< endIndex)
+-            .map { tokenizer.encode(text: dataset[indices[$0]]) }
++        var batch: [[Int]] = []
++        batch.reserveCapacity(endIndex - index)
++        for i in index ..< endIndex {
++            batch.append(tokens(at: indices[i]))
++        }
+         let lengths = batch.map { $0.count }
+         let maxLength = lengths.max() ?? 0
+ 
+--- a/Libraries/MLXLLM/Models/FalconH1.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/FalconH1.swift	2026-11-26 09:37:35
+@@ -655,8 +655,11 @@
+         let cache: [CacheList?] = cache ?? Array(repeating: nil, count: layers.count)
+ 
+         let mambaMask = createSSMMask(h: h, cache: cache[0]?[0] as? MambaCache)
+-        let attnMask: MLXArray? = createAttentionMask(
+-            h: h, cache: cache[0]?[1] != nil ? [cache[0]![1]] : nil)
++        // createAttentionMask unconditionally returns nil (SDPA handles the
++        // causal mask internally) — the old call built a one-element
++        // [KVCache] array per forward pass, i.e. per generated token, for
++        // an argument the function ignores.
++        let attnMask: MLXArray? = createAttentionMask(h: h, cache: nil)
+ 
+         for (layer, c) in zip(layers, cache) {
+             h = layer(
+--- a/Libraries/MLXLLM/Models/GLM4MOELite.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/GLM4MOELite.swift	2026-11-26 09:37:35
+@@ -408,7 +408,12 @@
+     func callAsFunction(_ x: MLXArray) -> MLXArray {
+         let (inds, scores) = gate(x)
+         var y = switchMLP(x, inds)
+-        y = (y * scores[.ellipsis, .newAxis]).sum(axis: -2).asType(y.dtype)
++        // Cast the small scores vector down BEFORE the broadcast multiply:
++        // fp32 scores silently promoted the whole [B, L, K, hidden]
++        // combination tensor to fp32 (2× bandwidth per MoE layer per
++        // token), with the trailing asType only converting the result
++        // back after the damage was done.
++        y = (y * scores.asType(y.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+         if let sharedExperts {
+             y = y + sharedExperts(x)
+         }
+--- a/Libraries/MLXLLM/Models/Gemma3Text.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/Gemma3Text.swift	2026-11-26 09:37:35
+@@ -320,10 +320,16 @@
+             layerCache = Array(repeating: nil as KVCache?, count: layers.count)
+         }
+ 
+-        let globalMask = createAttentionMask(h: h, cache: cache?[config.slidingWindowPattern - 1])
++        func cacheEntry(_ index: Int) -> KVCache? {
++            guard let cache, cache.indices.contains(index) else { return nil }
++            return cache[index]
++        }
++
++        let globalMask = createAttentionMask(
++            h: h, cache: cacheEntry(config.slidingWindowPattern - 1))
+         let slidingWindowMask =
+             if config.slidingWindowPattern > 1 {
+-                createAttentionMask(h: h, cache: cache?[0], windowSize: config.slidingWindow)
++                createAttentionMask(h: h, cache: cacheEntry(0), windowSize: config.slidingWindow)
+             } else {
+                 MLXFast.ScaledDotProductAttentionMaskMode.none
+             }
+--- a/Libraries/MLXLLM/Models/Gemma4Text.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/Gemma4Text.swift	2026-11-26 09:37:35
+@@ -202,6 +202,32 @@
+     }
+ }
+ 
++/// KV cache state handed from a non-shared "donor" layer to the
++/// downstream KV-shared consumer layer of the same attention type.
++///
++/// Carries *either* the FP16 post-update tensors (when the donor
++/// layer's cache is a regular `KVCacheSimple` / `RotatingKVCache`)
++/// or the 4-bit quantized triples plus their dequant params (when
++/// the donor's cache is a `QuantizedKVCache`). Consumers branch on
++/// the case and call the matching form of
++/// `scaledDotProductAttention` directly, so the quantized path
++/// never has to dequantize a full-history K/V tensor back to FP16
++/// just to satisfy the shared-KV hand-off. That used to cost us
++/// ~40–60 MB of transient FP16 per donor layer per decode step —
++/// enough to push a concurrent Kokoro-TTS session over the iPhone
++/// jetsam cap. See `ios/KV_CACHE_COMPRESSION.md`.
++enum Gemma4SharedKV {
++    case fp16(keys: MLXArray, values: MLXArray)
++    case quantized(
++        keys: (MLXArray, MLXArray, MLXArray?),
++        values: (MLXArray, MLXArray, MLXArray?),
++        groupSize: Int,
++        bits: Int,
++        mode: QuantizationMode,
++        seqLen: Int
++    )
++}
++
+ // MARK: - Attention
+ 
+ private class Gemma4Attention: Module {
+@@ -213,24 +239,35 @@
+     let nHeads: Int
+     let nKvHeads: Int
+     let useKeqV: Bool
++    let isKvSharedConsumer: Bool
+     let scale: Float
+ 
+     @ModuleInfo(key: "q_proj") var qProj: Linear
+-    @ModuleInfo(key: "k_proj") var kProj: Linear
++    @ModuleInfo(key: "k_proj") var kProj: Linear?
+     @ModuleInfo(key: "v_proj") var vProj: Linear?
+     @ModuleInfo(key: "o_proj") var oProj: Linear
+ 
+     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+-    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+-    @ModuleInfo(key: "v_norm") var vNorm: RMSNormNoScale
++    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm?
++    @ModuleInfo(key: "v_norm") var vNorm: RMSNormNoScale?
+ 
+     @ModuleInfo var rope: RoPELayer
+ 
+     init(_ config: Gemma4TextConfiguration, layerIdx: Int) {
+         self.config = config
+         self.layerIdx = layerIdx
+-        self.layerType = config.layerTypes[layerIdx]
++        let layerType = config.layerTypes[layerIdx]
++        self.layerType = layerType
+         self.isSliding = layerType == "sliding_attention"
++        let firstKvSharedLayerIdx = config.numHiddenLayers - config.numKvSharedLayers
++        let donorRange = 0 ..< max(0, firstKvSharedLayerIdx)
++        let hasEarlierDonor = donorRange.contains {
++            config.layerTypes[$0] == layerType
++        }
++        self.isKvSharedConsumer =
++            firstKvSharedLayerIdx > 0
++            && layerIdx >= firstKvSharedLayerIdx
++            && hasEarlierDonor
+ 
+         // Full attention uses globalHeadDim, sliding uses headDim
+         self.effectiveHeadDim =
+@@ -250,15 +287,19 @@
+         self.scale = 1.0
+ 
+         self._qProj.wrappedValue = Linear(dim, nHeads * effectiveHeadDim, bias: false)
+-        self._kProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
+-        if !useKeqV {
+-            self._vProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
++        if !isKvSharedConsumer {
++            self._kProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
++            if !useKeqV {
++                self._vProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
++            }
+         }
+         self._oProj.wrappedValue = Linear(nHeads * effectiveHeadDim, dim, bias: false)
+ 
+         self._qNorm.wrappedValue = RMSNorm(dimensions: effectiveHeadDim, eps: config.rmsNormEps)
+-        self._kNorm.wrappedValue = RMSNorm(dimensions: effectiveHeadDim, eps: config.rmsNormEps)
+-        self._vNorm.wrappedValue = RMSNormNoScale(eps: config.rmsNormEps)
++        if !isKvSharedConsumer {
++            self._kNorm.wrappedValue = RMSNorm(dimensions: effectiveHeadDim, eps: config.rmsNormEps)
++            self._vNorm.wrappedValue = RMSNormNoScale(eps: config.rmsNormEps)
++        }
+ 
+         // RoPE: sliding uses default, full uses proportional with partial rotation
+         if isSliding {
+@@ -282,51 +323,140 @@
+         _ x: MLXArray,
+         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+         cache: KVCache? = nil,
+-        sharedKV: (MLXArray, MLXArray)? = nil,
++        sharedKV: Gemma4SharedKV? = nil,
+         positionOffset: Gemma4PositionOffset? = nil
+-    ) -> (MLXArray, (MLXArray, MLXArray), Gemma4PositionOffset) {
++    ) -> (MLXArray, Gemma4SharedKV, Gemma4PositionOffset) {
+         let (B, L, _) = (x.dim(0), x.dim(1), x.dim(2))
+ 
+         var queries = qProj(x).reshaped(B, L, nHeads, effectiveHeadDim)
+         queries = qNorm(queries)
+ 
+-        let keys: MLXArray
+-        let values: MLXArray
+         let activePositionOffset = positionOffset ?? gemma4CapturePositionOffset(from: cache)
+ 
+-        if let (sharedK, sharedV) = sharedKV {
+-            // KV-shared layers use pre-computed KV from an earlier layer
+-            keys = sharedK
+-            values = sharedV
+-        } else {
+-            var k = kProj(x).reshaped(B, L, nKvHeads, effectiveHeadDim)
+-            k = kNorm(k)
+-            k = k.transposed(0, 2, 1, 3)
+-            k = gemma4ApplyRotaryPosition(rope, to: k, offset: activePositionOffset)
++        // Queries are always rope'd the same way regardless of which
++        // K/V source we're attending over; factor that out.
++        queries = queries.transposed(0, 2, 1, 3)
++        queries = gemma4ApplyRotaryPosition(rope, to: queries, offset: activePositionOffset)
+ 
+-            var v: MLXArray
+-            if let vProj {
+-                v = vProj(x).reshaped(B, L, nKvHeads, effectiveHeadDim)
+-            } else {
+-                v = k
++        // 1) KV-shared layers (consumers) — branch on whether the donor
++        //    handed us FP16 or quantized K/V and use the matching form
++        //    of scaledDotProductAttention. No full-precision tensor is
++        //    materialised on the quantized hot path.
++        if let sharedKV {
++            let output: MLXArray
++            switch sharedKV {
++            case .fp16(let sharedK, let sharedV):
++                var adjustedMask = mask
++                if case .array(let maskArray) = mask {
++                    let keysSeqLen = sharedK.dim(2)
++                    if maskArray.dim(-1) != keysSeqLen {
++                        adjustedMask = .array(maskArray[.ellipsis, 0 ..< keysSeqLen])
++                    }
++                }
++                output = MLXFast.scaledDotProductAttention(
++                    queries: queries,
++                    keys: sharedK,
++                    values: sharedV,
++                    scale: scale,
++                    mask: adjustedMask ?? .none
++                )
++                .transposed(0, 2, 1, 3)
++                .reshaped(B, L, -1)
++            case let .quantized(qK, qV, groupSize, bits, mode, seqLen):
++                var adjustedMask = mask
++                if case .array(let maskArray) = mask {
++                    if maskArray.dim(-1) != seqLen {
++                        adjustedMask = .array(maskArray[.ellipsis, 0 ..< seqLen])
++                    }
++                }
++                output = quantizedScaledDotProductAttention(
++                    queries: queries,
++                    quantizedKeys: qK,
++                    quantizedValues: qV,
++                    scale: scale,
++                    mask: adjustedMask ?? .none,
++                    groupSize: groupSize,
++                    bits: bits,
++                    mode: mode
++                )
++                .transposed(0, 2, 1, 3)
++                .reshaped(B, L, -1)
+             }
+-            v = vNorm(v)
+-            v = v.transposed(0, 2, 1, 3)
++            // Hand the donor KV back unchanged — the inner model's
++            // `kvDonors` table keeps using the donor layer's form.
++            return (oProj(output), sharedKV, activePositionOffset)
++        }
+ 
+-            if let cache {
+-                let (updatedK, updatedV) = cache.update(keys: k, values: v)
+-                keys = updatedK
+-                values = updatedV
+-            } else {
+-                keys = k
+-                values = v
++        // 2) Non-shared "donor" layers — compute K/V, update the cache,
++        //    and emit the donor tuple that downstream shared layers will
++        //    consume. Quantized caches emit `.quantized(...)`;
++        //    unquantized caches (or the no-cache case) emit `.fp16(...)`.
++        guard let kProj, let kNorm, let vNorm else {
++            preconditionFailure("KV-shared Gemma 4 layer was called without donor K/V")
++        }
++        var k = kProj(x).reshaped(B, L, nKvHeads, effectiveHeadDim)
++        k = kNorm(k)
++        k = k.transposed(0, 2, 1, 3)
++        k = gemma4ApplyRotaryPosition(rope, to: k, offset: activePositionOffset)
++
++        var v: MLXArray
++        if let vProj {
++            v = vProj(x).reshaped(B, L, nKvHeads, effectiveHeadDim)
++        } else {
++            v = k
++        }
++        v = vNorm(v)
++        v = v.transposed(0, 2, 1, 3)
++
++        if let qCache = cache as? QuantizedKVCacheProtocol {
++            // Quantized KV-cache fast path (MLX `QuantizedKVCache`).
++            // `updateQuantized` stores K/V in 4-bit groupwise form and
++            // returns quantized tuples `(weight, scales, biases)`,
++            // which feed straight into
++            // `quantizedScaledDotProductAttention` — we never
++            // materialise a full-precision K/V tensor in the cache,
++            // AND (since 2026-04-21) we don't materialise one on the
++            // donor hand-off either: the downstream shared layer
++            // consumes the quantized triple directly.
++            let (qK, qV) = qCache.updateQuantized(keys: k, values: v)
++            let seqLen = qCache.offset
++            var adjustedMask = mask
++            if case .array(let maskArray) = mask {
++                if maskArray.dim(-1) != seqLen {
++                    adjustedMask = .array(maskArray[.ellipsis, 0 ..< seqLen])
++                }
+             }
++            let attnOut = quantizedScaledDotProductAttention(
++                queries: queries,
++                quantizedKeys: qK,
++                quantizedValues: qV,
++                scale: scale,
++                mask: adjustedMask ?? .none,
++                groupSize: qCache.groupSize,
++                bits: qCache.bits,
++                mode: qCache.mode
++            )
++            .transposed(0, 2, 1, 3)
++            .reshaped(B, L, -1)
++            let donor: Gemma4SharedKV = .quantized(
++                keys: qK, values: qV,
++                groupSize: qCache.groupSize, bits: qCache.bits,
++                mode: qCache.mode, seqLen: seqLen
++            )
++            return (oProj(attnOut), donor, activePositionOffset)
+         }
+ 
+-        queries = queries.transposed(0, 2, 1, 3)
+-        queries = gemma4ApplyRotaryPosition(rope, to: queries, offset: activePositionOffset)
++        let keys: MLXArray
++        let values: MLXArray
++        if let cache {
++            let (updatedK, updatedV) = cache.update(keys: k, values: v)
++            keys = updatedK
++            values = updatedV
++        } else {
++            keys = k
++            values = v
++        }
+ 
+-        // Adjust mask if cache size differs from mask size
+         var adjustedMask = mask
+         if case .array(let maskArray) = mask {
+             let keysSeqLen = keys.dim(2)
+@@ -345,7 +475,7 @@
+         .transposed(0, 2, 1, 3)
+         .reshaped(B, L, -1)
+ 
+-        return (oProj(output), (keys, values), activePositionOffset)
++        return (oProj(output), .fp16(keys: keys, values: values), activePositionOffset)
+     }
+ }
+ 
+@@ -434,9 +564,9 @@
+         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+         cache: KVCache? = nil,
+         perLayerInput: MLXArray? = nil,
+-        sharedKV: (MLXArray, MLXArray)? = nil,
++        sharedKV: Gemma4SharedKV? = nil,
+         positionOffset: Gemma4PositionOffset? = nil
+-    ) -> (MLXArray, (MLXArray, MLXArray), Gemma4PositionOffset) {
++    ) -> (MLXArray, Gemma4SharedKV, Gemma4PositionOffset) {
+         let residual = x
+ 
+         let h = inputLayernorm(x)
+@@ -604,8 +734,12 @@
+             }
+         }
+ 
+-        // Forward through layers, tracking intermediate KV pairs for sharing
+-        var intermediates = [(kv: (MLXArray, MLXArray)?, positionOffset: Gemma4PositionOffset?)](
++        // Forward through layers, tracking intermediate KV pairs for
++        // sharing. `intermediates[i].kv` may be FP16 or quantized (see
++        // `Gemma4SharedKV` — the latter lets us skip a full-precision
++        // K/V materialisation for KV-shared consumers when the donor
++        // layer is a QuantizedKVCache).
++        var intermediates = [(kv: Gemma4SharedKV?, positionOffset: Gemma4PositionOffset?)](
+             repeating: (nil, nil), count: config.numHiddenLayers)
+ 
+         for (idx, layer) in layers.enumerated() {
+--- a/Libraries/MLXLLM/Models/NanoChat.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/NanoChat.swift	2026-11-26 09:37:35
+@@ -15,8 +15,10 @@
+ // MARK: - Helpers
+ 
+ private func functionalRMSNorm(_ x: MLXArray, eps: Float) -> MLXArray {
+-    let meanSquares = mean(x.square(), axis: -1, keepDims: true)
+-    return x * (meanSquares + eps).rsqrt()
++    // Fused kernel (weight-less — this norm applies no learned scale):
++    // the hand-composed square→mean→rsqrt→multiply chain ran two
++    // reduction/elementwise passes per norm per layer per decode token.
++    MLXFast.rmsNorm(x, weight: MLXArray.mlxNone, eps: eps)
+ }
+ 
+ private func applySoftcap(_ logits: MLXArray, cap: Float) -> MLXArray {
+--- a/Libraries/MLXLLM/Models/OpenELM.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/OpenELM.swift	2026-11-26 09:37:35
+@@ -191,8 +191,11 @@
+ 
+         self.transformer = OpenELMModelInner(args)
+         if !args.shareInputOutputLayers {
++            // The untied head maps the final hidden state (modelDim) to vocab;
++            // it was sized with numTransformerLayers, mismatching the
++            // checkpoint's [vocab, modelDim] weight (DS4 2026-08-03).
+             self._lmHead.wrappedValue = Linear(
+-                args.numTransformerLayers, args.vocabularySize, bias: false)
++                args.modelDim, args.vocabularySize, bias: false)
+         }
+     }
+ 
+--- a/Libraries/MLXLLM/Models/Qwen35.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/Qwen35.swift	2026-11-26 09:37:35
+@@ -587,13 +587,37 @@
+     }
+ 
+     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
++        // Some text-only Qwen 3.5 checkpoints (e.g.
++        // `principled-intelligence/Qwen3.5-*-text-only`) keep the
++        // `model.language_model.*` key prefix inherited from the
++        // vision-capable parent even though there's no vision tower.
++        // The outer `Qwen35Model` already handles that rewrite, but
++        // when `qwen3_5_text` is registered straight to this text-only
++        // class via `LLMModelFactory`, we land here with unsanitized
++        // keys. Normalize them here so both the vision-wrapped and
++        // flat layouts load.
++        var weights = weights
++        if weights.keys.contains(where: { $0.hasPrefix("model.language_model.") }) {
++            var rewritten: [String: MLXArray] = [:]
++            for (k, v) in weights {
++                if k.hasPrefix("vision_tower") || k.hasPrefix("model.visual") {
++                    continue
++                }
++                var key = k
++                if key.hasPrefix("model.language_model.") {
++                    key = "model." + key.dropFirst("model.language_model.".count)
++                }
++                rewritten[key] = v
++            }
++            weights = rewritten
++        }
+         let hasMTPWeights = weights.keys.contains { $0.contains("mtp.") }
+         let hasUnsanitizedConv1d = weights.contains { key, value in
+             key.contains("conv1d.weight") && value.dim(-1) != 1
+         }
+         let shouldShiftNormWeights = hasMTPWeights || hasUnsanitizedConv1d
+ 
+-        var weights = weights.filter { !$0.key.contains("mtp.") }
++        weights = weights.filter { !$0.key.contains("mtp.") }
+ 
+         if configuration.tieWordEmbeddings {
+             weights["lm_head.weight"] = nil
+--- a/Libraries/MLXLLM/Models/Qwen35MoE.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/Qwen35MoE.swift	2026-11-26 09:37:35
+@@ -55,7 +55,12 @@
+ 
+         for l in 0 ..< languageModel.configuration.hiddenLayers {
+             let prefix = "language_model.model.layers.\(l).mlp"
+-            let gateUpKey = "\(prefix).experts.gate_up_proj"
++            // Checkpoints store params under <name>.weight; the lookups
++            // omitted the suffix so the whole expert rewrite silently no-op'd
++            // on a real Qwen3.5-MoE checkpoint (DS4 2026-08-03; matches the
++            // Python qwen3_5_moe.py sanitizer and the sibling Qwen3MoE.swift).
++            let gateUpKey = "\(prefix).experts.gate_up_proj.weight"
++            let downKey = "\(prefix).experts.down_proj.weight"
+             if let gateUp = newWeights[gateUpKey] {
+                 newWeights[gateUpKey] = nil
+                 let mid = gateUp.dim(-2) / 2
+@@ -63,8 +68,8 @@
+                     gateUp[.ellipsis, ..<mid, 0...]
+                 newWeights["\(prefix).switch_mlp.up_proj.weight"] =
+                     gateUp[.ellipsis, mid..., 0...]
+-                if let downProj = newWeights["\(prefix).experts.down_proj"] {
+-                    newWeights["\(prefix).experts.down_proj"] = nil
++                if let downProj = newWeights[downKey] {
++                    newWeights[downKey] = nil
+                     newWeights["\(prefix).switch_mlp.down_proj.weight"] = downProj
+                 }
+             }
+--- a/Libraries/MLXLLM/Models/SmolLM3.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLLM/Models/SmolLM3.swift	2026-11-26 09:37:35
+@@ -190,7 +190,10 @@
+ 
+         let identityRope = NoPE()
+         for (idx, useRope) in args.noRopeLayers.enumerated() {
+-            if useRope == 0 && idx < model.layers.count {
++            // noRopeLayers marks a NO-rope layer with 1 (config builds it as
++            // `(i+1) % interval != 0 ? 1 : 0`); NoPE must replace RoPE on those,
++            // not on the rope layers marked 0 (DS4 2026-08-03, was inverted).
++            if useRope == 1 && idx < model.layers.count {
+                 model.layers[idx].attention.rope = identityRope
+             }
+         }
+--- a/Libraries/MLXLMCommon/Evaluate.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLMCommon/Evaluate.swift	2026-11-26 09:37:35
+@@ -1887,7 +1887,12 @@
+     /// Reducer that can be used with `throttle()` to gather elements into a batch
+     @Sendable
+     public static func collect(_ batch: [Generation]?, _ element: Generation) -> [Generation] {
+-        (batch ?? []) + [element]
++        // In-place append: `(batch ?? []) + [element]` copied the whole
++        // running batch per element — O(n²) assembly for large throttled
++        // batches.
++        var batch = batch ?? []
++        batch.append(element)
++        return batch
+     }
+ }
+ 
+@@ -1922,7 +1927,10 @@
+     public static func collect(_ batch: [TokenGeneration]?, _ element: TokenGeneration)
+         -> [TokenGeneration]
+     {
+-        (batch ?? []) + [element]
++        // In-place append — see `Generation.collect`.
++        var batch = batch ?? []
++        batch.append(element)
++        return batch
+     }
+ }
+ 
+--- a/Libraries/MLXLMCommon/KVCache.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLMCommon/KVCache.swift	2026-11-26 09:37:35
+@@ -729,8 +729,8 @@
+     private var keys: (MLXArray, MLXArray, MLXArray?)?
+     private var values: (MLXArray, MLXArray, MLXArray?)?
+     private let step: Int
+-    public let groupSize: Int
+-    public let bits: Int
++    public private(set) var groupSize: Int
++    public private(set) var bits: Int
+     public let mode: QuantizationMode
+ 
+     public init(groupSize: Int = 64, bits: Int = 8, mode: QuantizationMode = .affine) {
+@@ -847,7 +847,7 @@
+             } else {
+                 // Initialize new quantized cache
+                 self.keys = initQuant(dim: kHeadDim, shape: shape, dtype: keys.dtype)
+-                self.values = initQuant(dim: vHeadDim, shape: shape, dtype: keys.dtype)
++                self.values = initQuant(dim: vHeadDim, shape: shape, dtype: values.dtype)
+             }
+         }
+ 
+@@ -940,6 +940,12 @@
+             }
+ 
+             self.offset = Int(newValue[1]) ?? 0
++            if let savedGroupSize = Int(newValue[2]), savedGroupSize > 0 {
++                self.groupSize = savedGroupSize
++            }
++            if let savedBits = Int(newValue[3]), savedBits > 0 {
++                self.bits = savedBits
++            }
+         }
+     }
+ 
+@@ -1279,9 +1285,10 @@
+ 
+     @discardableResult
+     public override func trim(_ n: Int) -> Int {
+-        var result = 0
++        guard !caches.isEmpty else { return 0 }
++        var result = Int.max
+         for cache in caches {
+-            result = cache.trim(n)
++            result = min(result, cache.trim(n))
+         }
+         return result
+     }
+@@ -1500,7 +1507,14 @@
+         return cache
+ 
+     case "QuantizedKVCache":
+-        let cache = QuantizedKVCache()
++        guard metaState.count == 4,
++            let groupSize = Int(metaState[2]), groupSize > 0,
++            let bits = Int(metaState[3]), bits > 0
++        else {
++            throw KVCacheError(
++                message: "Invalid QuantizedKVCache metaState - expected positive group size and bit count")
++        }
++        let cache = QuantizedKVCache(groupSize: groupSize, bits: bits)
+         cache.state = state
+         cache.metaState = metaState
+         return cache
+--- a/Libraries/MLXLMCommon/Load.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLMCommon/Load.swift	2026-11-26 09:37:35
+@@ -4,6 +4,17 @@
+ import MLX
+ import MLXNN
+ 
++public enum WeightLoadingError: LocalizedError {
++    case unreadableDirectory(URL)
++
++    public var errorDescription: String? {
++        switch self {
++        case .unreadableDirectory(let url):
++            return "Could not enumerate model weights in \(url.path)."
++        }
++    }
++}
++
+ /// Load model weights.
+ ///
+ /// This is typically called via ``GenericModelFactory/load(from:using:configuration:useLatest:progressHandler:)``.
+@@ -19,8 +30,11 @@
+     // load the weights and collect metadata from the first safetensor file
+     var weights = [String: MLXArray]()
+     var metadata = [String: String]()
+-    let enumerator = FileManager.default.enumerator(
+-        at: modelDirectory, includingPropertiesForKeys: nil)!
++    guard let enumerator = FileManager.default.enumerator(
++        at: modelDirectory, includingPropertiesForKeys: nil)
++    else {
++        throw WeightLoadingError.unreadableDirectory(modelDirectory)
++    }
+     for case let url as URL in enumerator {
+         if url.pathExtension == "safetensors" {
+             let (w, m) = try loadArraysAndMetadata(url: url)
+--- a/Libraries/MLXLMCommon/Tokenizer.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLMCommon/Tokenizer.swift	2026-11-26 09:37:35
+@@ -69,6 +69,12 @@
+ }
+ 
+ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
++    /// Retaining the entire paragraph makes decode work grow quadratically.
++    /// One previous token is enough to preserve the tokenizer's boundary
++    /// context when starting a fresh segment (the same strategy already used
++    /// at newlines), so periodically roll the segment forward.
++    private static let maxSegmentTokens = 32
++
+     let tokenizer: any Tokenizer
+ 
+     var segmentTokens = [Int]()
+@@ -103,7 +109,7 @@
+             return nil
+         }
+ 
+-        if new.hasSuffix("\n") {
++        if new.hasSuffix("\n") || segmentTokens.count >= Self.maxSegmentTokens {
+             startNewSegment()
+         } else {
+             self.segment = newSegment
+--- a/Libraries/MLXLMCommon/WiredMemoryUtils.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXLMCommon/WiredMemoryUtils.swift	2026-11-26 09:37:35
+@@ -39,29 +39,24 @@
+         guard count > 0 else { return [] }
+ 
+         let pad = tokenizer.eosTokenId ?? tokenizer.unknownTokenId ?? 0
+-        var tokens: [Int] = []
+ 
+-        var chunk = seedText
+-        while tokens.count < count {
+-            let newTokens = tokenizer.encode(text: chunk)
+-            if newTokens.isEmpty {
+-                tokens.append(pad)
+-            } else {
+-                tokens.append(contentsOf: newTokens)
+-            }
+-            if tokens.count < count {
+-                chunk += seedText
+-            }
++        // Encode the seed ONCE and tile the resulting ids — the old loop
++        // re-encoded an ever-growing repeated-seed string per iteration,
++        // spending tokenizer work proportional to the full requested
++        // length on filler whose only requirement is being valid tokens.
++        let seedTokens = tokenizer.encode(text: seedText)
++        guard !seedTokens.isEmpty else {
++            return Array(repeating: pad, count: count)
+         }
+ 
++        var tokens: [Int] = []
++        tokens.reserveCapacity(count + seedTokens.count)
++        while tokens.count < count {
++            tokens.append(contentsOf: seedTokens)
++        }
+         if tokens.count > count {
+             tokens = Array(tokens.prefix(count))
+         }
+-
+-        if tokens.count < count {
+-            tokens.append(contentsOf: repeatElement(pad, count: count - tokens.count))
+-        }
+-
+         return tokens
+     }
+ 
+--- a/Libraries/MLXVLM/MediaProcessing.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXVLM/MediaProcessing.swift	2026-11-26 09:37:35
+@@ -155,8 +155,14 @@
+     /// - Parameters:
+     ///   - image: The image to convert
+     ///   - colorSpace: Optional color space for rendering
++    ///   - clearCache: Whether to clear the shared CIContext caches after
++    ///     rendering. Video paths pass `false` per frame (clearing per
++    ///     frame defeats GPU/texture cache reuse across a sequence) and
++    ///     clear once when the whole sequence is done.
+     /// - Returns: The MLXArray representation of the image
+-    public static func asMLXArray(_ image: CIImage, colorSpace: CGColorSpace? = nil) -> MLXArray {
++    public static func asMLXArray(
++        _ image: CIImage, colorSpace: CGColorSpace? = nil, clearCache: Bool = true
++    ) -> MLXArray {
+         let size = image.extent.size
+         let w = Int(size.width.rounded())
+         let h = Int(size.height.rounded())
+@@ -173,7 +179,9 @@
+             context.render(
+                 image, toBitmap: ptr.baseAddress!, rowBytes: bytesPerRow, bounds: image.extent,
+                 format: format, colorSpace: colorSpace)
+-            context.clearCaches()
++            if clearCache {
++                context.clearCaches()
++            }
+         }
+ 
+         var array = MLXArray(data, [h, w, 4], type: Float32.self)
+@@ -446,7 +454,10 @@
+             }
+         }
+ 
+-        let framesAsArrays = ciImages.map { $0.asMLXArray() }
++        // Per-frame renders keep the CIContext caches warm; clear once for
++        // the whole sequence instead of after every frame.
++        let framesAsArrays = ciImages.map { $0.asMLXArray(clearCache: false) }
++        context.clearCaches()
+         return ProcessedFrames(
+             frames: framesAsArrays,
+             timestamps: timestamps,
+@@ -512,7 +523,10 @@
+             }
+         }
+ 
+-        let framesAsArrays = ciImages.map { $0.asMLXArray() }
++        // Per-frame renders keep the CIContext caches warm; clear once for
++        // the whole sequence instead of after every frame.
++        let framesAsArrays = ciImages.map { $0.asMLXArray(clearCache: false) }
++        context.clearCaches()
+         return ProcessedFrames(
+             frames: framesAsArrays,
+             timestamps: timestamps,
+@@ -556,7 +570,7 @@
+         MediaProcessing.padToSquare(self, backgroundColor: color)
+     }
+ 
+-    public func asMLXArray(colorSpace: CGColorSpace? = nil) -> MLXArray {
+-        return MediaProcessing.asMLXArray(self, colorSpace: colorSpace)
++    public func asMLXArray(colorSpace: CGColorSpace? = nil, clearCache: Bool = true) -> MLXArray {
++        return MediaProcessing.asMLXArray(self, colorSpace: colorSpace, clearCache: clearCache)
+     }
+ }
+--- a/Libraries/MLXVLM/Models/Idefics3.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXVLM/Models/Idefics3.swift	2026-11-26 09:37:35
+@@ -661,9 +661,12 @@
+         }
+ 
+         let inputs_embeds = languageModel.getEmbeddings(for: inputIds)
++        // false: only the pooler output is consumed — `true` made the
++        // encoder collect all ~13 per-layer hidden states per image
++        // prefill just to drop them here.
+         let (pooler_output, _, _) = visionModel(
+             pixelValues,
+-            outputHiddenStates: true
++            outputHiddenStates: false
+         )
+         // Match dtype with inputs_embeds
+         let image_features = connector(
+--- a/Libraries/MLXVLM/Models/Paligemma.swift	2026-04-15 07:29:04
++++ b/Libraries/MLXVLM/Models/Paligemma.swift	2026-11-26 09:37:35
+@@ -549,9 +549,13 @@
+         }
+ 
+         let inputEmbedding = languageModel.model.embedTokens(inputIds)
++        // false: only the first returned value is consumed (it comes from
++        // the last layer directly, not from the collected states) — `true`
++        // made the encoder append every one of its ~27 per-layer outputs
++        // per image forward just to drop them here.
+         let (hiddenState, _, _) = self.visionModel(
+             pixelValues.transposed(0, 2, 3, 1).asType(inputEmbedding.dtype),
+-            outputHiddenStates: true
++            outputHiddenStates: false
+         )
+ 
+         var imageFeatures = hiddenState[.newAxis, .ellipsis].asType(inputEmbedding.dtype)
+--- a/Package.resolved	1969-12-31 16:00:00
++++ b/Package.resolved	2026-08-03 18:42:30
+@@ -0,0 +1,42 @@
++{
++  "originHash" : "ecc95c5e7ca7e17dd3b715c1682aa1efc5316eefd62c884cd6d84d482cb58e6b",
++  "pins" : [
++    {
++      "identity" : "mlx-swift",
++      "kind" : "remoteSourceControl",
++      "location" : "https://github.com/ml-explore/mlx-swift",
++      "state" : {
++        "revision" : "0bb916c67f4b9e5c682cbe02a42c701c93ab5021",
++        "version" : "0.31.6"
++      }
++    },
++    {
++      "identity" : "swift-argument-parser",
++      "kind" : "remoteSourceControl",
++      "location" : "https://github.com/apple/swift-argument-parser",
++      "state" : {
++        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
++        "version" : "1.8.2"
++      }
++    },
++    {
++      "identity" : "swift-numerics",
++      "kind" : "remoteSourceControl",
++      "location" : "https://github.com/apple/swift-numerics",
++      "state" : {
++        "revision" : "0c0290ff6b24942dadb83a929ffaaa1481df04a2",
++        "version" : "1.1.1"
++      }
++    },
++    {
++      "identity" : "swift-syntax",
++      "kind" : "remoteSourceControl",
++      "location" : "https://github.com/swiftlang/swift-syntax.git",
++      "state" : {
++        "revision" : "0687f71944021d616d34d922343dcef086855920",
++        "version" : "600.0.1"
++      }
++    }
++  ],
++  "version" : 3
++}
+--- a/Package.swift	2026-04-15 07:29:04
++++ b/Package.swift	2026-11-26 09:37:35
+@@ -36,6 +36,11 @@
+             targets: ["IntegrationTestHelpers"]),
+     ],
+     dependencies: [
++        // Upstream. The 2026-07-19 Bonsai-MLX experiment temporarily pinned
++        // PrismML-Eng/mlx-swift @ e40e0a57a (1-bit affine kernels; upstream
++        // rejects bits=1) — retired after the A/B settled on llama.cpp
++        // (docs/BONSAI_MLX_VS_LLAMACPP.md). If the fork ever returns, pin by
++        // REVISION and change kokoro-ios in lockstep (same-identity rule).
+         .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.31.3")),
+         .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "600.0.0-latest"),
+     ],
+--- a/Tests/MLXLMTests/KVCacheTests.swift	2026-04-15 07:29:04
++++ b/Tests/MLXLMTests/KVCacheTests.swift	2026-11-26 09:37:35
+@@ -153,6 +153,39 @@
+     #expect(child1.metaState == rotating.metaState)
+ }
+ 
++@Test(.serialized)
++func testQuantizedCacheRoundTripPreservesQuantizationParameters() throws {
++    let cache = QuantizedKVCache(groupSize: 32, bits: 4)
++    let keys = MLXArray.ones([1, 4, 8, 64], dtype: .bfloat16)
++    let values = MLXArray.ones([1, 4, 8, 64], dtype: .float32)
++    _ = cache.updateQuantized(keys: keys, values: values)
++
++    let url = tempURL()
++    try savePromptCache(url: url, cache: [cache], metadata: [:])
++    let (loaded, _) = try loadPromptCache(url: url)
++
++    let restored = try #require(loaded.first as? QuantizedKVCache)
++    #expect(restored.groupSize == 32)
++    #expect(restored.bits == 4)
++    #expect(restored.metaState == cache.metaState)
++    assertArraysClose(restored.state, cache.state)
++}
++
++@Test(.serialized)
++func testCacheListTrimReturnsSmallestActualTrim() {
++    let short = KVCacheSimple()
++    let long = KVCacheSimple()
++    let shortKeys = MLXArray.ones([1, 1, 2, 8], dtype: .float32)
++    let longKeys = MLXArray.ones([1, 1, 5, 8], dtype: .float32)
++    _ = short.update(keys: shortKeys, values: shortKeys)
++    _ = long.update(keys: longKeys, values: longKeys)
++
++    let cache = CacheList(short, long)
++    #expect(cache.trim(4) == 2)
++    #expect(short.offset == 0)
++    #expect(long.offset == 1)
++}
++
+ // MARK: - CacheList with hybrid (MambaCache + KVCacheSimple)
+ 
+ @Test func testCacheListHybrid() throws {
+--- a/Tests/MLXLMTests/StreamingDetokenizerTests.swift	1969-12-31 16:00:00
++++ b/Tests/MLXLMTests/StreamingDetokenizerTests.swift	2026-11-26 09:37:35
+@@ -0,0 +1,44 @@
++import Foundation
++import Testing
++@testable import MLXLMCommon
++
++private final class CountingTokenizer: Tokenizer, @unchecked Sendable {
++    private(set) var largestDecode = 0
++
++    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++
++    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++        largestDecode = max(largestDecode, tokenIds.count)
++        return String(repeating: "a", count: tokenIds.count)
++    }
++
++    func convertTokenToId(_ token: String) -> Int? { 1 }
++    func convertIdToToken(_ id: Int) -> String? { "a" }
++    var bosToken: String? { nil }
++    var eosToken: String? { nil }
++    var unknownToken: String? { nil }
++
++    func applyChatTemplate(
++        messages: [[String: any Sendable]],
++        tools: [[String: any Sendable]]?,
++        additionalContext: [String: any Sendable]?
++    ) throws -> [Int] { [] }
++}
++
++@Suite("Streaming detokenizer")
++struct StreamingDetokenizerTests {
++    @Test("long streams retain output while bounding decode history")
++    func boundsDecodeHistory() {
++        let tokenizer = CountingTokenizer()
++        var detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
++        var output = ""
++
++        for _ in 0..<100 {
++            detokenizer.append(token: 1)
++            output += detokenizer.next() ?? ""
++        }
++
++        #expect(output == String(repeating: "a", count: 100))
++        #expect(tokenizer.largestDecode <= 32)
++    }
++}

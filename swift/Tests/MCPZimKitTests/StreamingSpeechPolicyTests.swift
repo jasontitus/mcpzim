@@ -4,6 +4,40 @@ import XCTest
 @testable import MCPZimKit
 
 final class StreamingSpeechPolicyTests: XCTestCase {
+    func testAppendedReplyContinuesAfterSpokenText() {
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "", current: "Anything."), 0)
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "Paris is the capital. ",
+            current: "Paris is the capital. It sits on the Seine."), 22)
+    }
+
+    func testReplacedPreambleRestartsAtTheNewText() {
+        // Narrate pass-through: the spoken preamble is swapped for the article.
+        let article = "La Révolution française est une période de bouleversements."
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "Let me read that.", current: article), 0)
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "Let me read the article about the Revolution for you. ",
+            current: article), 0)
+        // A replacement that keeps the spoken opening resumes after it.
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "Here it is. Let me check the archive first, one moment please.",
+            current: "Here it is. The Revolution began in 1789."), 12)
+    }
+
+    func testSmallRewritesOfSpokenTextDoNotRepeatIt() {
+        // Markdown closing or a scrub rewrites a few spoken characters.
+        let spoken = "The Grand Duchy of Lithuania was a sovereign state in northeastern Europe **that"
+        let rewritten = "The Grand Duchy of Lithuania was a sovereign state in northeastern Europe that existed."
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(dispatched: spoken, current: rewritten),
+                       spoken.count)
+        // Never past the end of a shorter current text.
+        XCTAssertEqual(StreamingSpeechPolicy.resumeOffset(
+            dispatched: "The war ended in 1945 after six long years.",
+            current: "The war ended in 1945 after six long"), 36)
+    }
+
     func testLongParagraphCannotBypassSupertonicCap() {
         let paragraph = String(repeating: "historical detail ", count: 39)
         let text = paragraph + "\n\nHe ruled the empire.\n\nYou can ask a follow-up."
@@ -259,4 +293,30 @@ final class StreamingSpeechPolicyTests: XCTestCase {
         XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines).count, 94)
     }
 
+    func testListMarkersAndDateAbbreviationsAreNotSentences() {
+        // "Options:\n1." used to be emitted as a sentence on its own.
+        let list = StreamingSpeechPolicy.takeSpeakablePrefix(
+            "Options:\n1. Paris is the capital and largest city of France by far",
+            generating: true, allowEarlyClause: false)
+        XCTAssertNil(list)
+        for text in [
+            "The bridge (c. 1500 or later) was rebuilt",
+            "The bridge was built ca. 1500 and later rebuilt",
+            "Sappho (fl. 600) wrote lyric poetry",
+            "Rome fell in 476 A.D. and the west fragmented",
+        ] {
+            XCTAssertNil(StreamingSpeechPolicy.takeSpeakablePrefix(
+                text, generating: true, allowEarlyClause: false), text)
+        }
+        // A real sentence ending in a number still ends the sentence.
+        let year = StreamingSpeechPolicy.takeSpeakablePrefix(
+            "He died in 1821. Later historians disagreed",
+            generating: true, allowEarlyClause: false)
+        XCTAssertEqual(year?.text, "He died in 1821.")
+        // A two-digit number ending a mid-line sentence is not a list marker.
+        let count = StreamingSpeechPolicy.takeSpeakablePrefix(
+            "The team scored 12. Then the season ended",
+            generating: true, allowEarlyClause: false)
+        XCTAssertEqual(count?.text, "The team scored 12.")
+    }
 }

@@ -64,6 +64,12 @@ public final class VoiceChatController {
     /// started but silent for several seconds. Keep TTS genuinely lazy and
     /// construct it only after the user's utterance has been submitted.
     @ObservationIgnored private var ttsStorage: TTSService?
+    /// Set once per voice session when Kokoro's model warm-up was started
+    /// during capture (see `beginEarlyKokoroWarmupIfUseful`).
+    @ObservationIgnored private var earlyKokoroWarmupStarted = false
+    /// System voice for narrated archive text in a language the English-only
+    /// neural voices cannot speak. Cached per language for the session.
+    @ObservationIgnored private var contentLanguageTTS: SystemTTSService?
     public private(set) var activeVoiceName = "Selecting voice…"
     public private(set) var voiceFallbackReason: String? {
         didSet {
@@ -77,6 +83,9 @@ public final class VoiceChatController {
         let service = TTSFactory.makeBest(
             voice: KokoroVoicePreference.current)
         ttsStorage = service
+        #if canImport(KokoroSwift)
+        if !(service is KokoroTTSService) { releaseSharedKokoroModel() }
+        #endif
         voiceFallbackReason = nil
         activeVoiceName = service.displayName
         if TTSBackendPreference.current == .kokoro && !(service is KokoroTTSService) {
@@ -125,6 +134,7 @@ public final class VoiceChatController {
             ? "Using a lighter voice while the device is hot."
             : "Using a lighter voice because memory headroom is low."
         current.stop()
+        releaseSharedKokoroModel()
         #if canImport(FluidAudio)
         ttsStorage = Supertonic3TTSService(voice: SupertonicVoicePreference.current)
         log("Memory fallback selected Supertonic 3; preferred engine remains unchanged")
@@ -132,6 +142,27 @@ public final class VoiceChatController {
         ttsStorage = SystemTTSService(languageCode: "en-US")
         #endif
         activeVoiceName = ttsStorage?.displayName ?? "Voice unavailable"
+    }
+
+    /// The voice for one assistant message. Kokoro and Supertonic are
+    /// English-only, so verbatim text from a non-English archive goes to a
+    /// system voice in that language (SpeechLanguagePolicy).
+    private func speaker(forMessageAt index: Int) -> TTSService {
+        let language = index < session.messages.count
+            ? session.messages[index].speechLanguage : nil
+        switch SpeechLanguagePolicy.route(contentLanguage: language) {
+        case .neural:
+            return tts
+        case .system(let code):
+            if let cached = contentLanguageTTS, cached.languageCode == code {
+                return cached
+            }
+            contentLanguageTTS?.stop()
+            let voice = SystemTTSService(languageCode: code)
+            contentLanguageTTS = voice
+            log("Content language \(code) — using the system voice (neural voices are English-only)")
+            return voice
+        }
     }
 
     public let session: ChatSession
@@ -300,6 +331,9 @@ public final class VoiceChatController {
         stt.cancel()
         ttsStorage?.stop()
         ttsStorage = nil
+        releaseSharedKokoroModel()
+        contentLanguageTTS?.stop()
+        contentLanguageTTS = nil
         ttsPreparation?.cancel()
         ttsPreparation = nil
         activeVoiceName = "Selecting voice…"
@@ -321,6 +355,7 @@ public final class VoiceChatController {
         guard state == .thinking || state == .speaking else { return }
         log("barge-in requested")
         ttsStorage?.stop()
+        contentLanguageTTS?.stop()
         generationWatcher?.cancel()
         pendingAssistantIndex = nil
         if session.isGenerating { session.stopGeneration() }
@@ -337,6 +372,17 @@ public final class VoiceChatController {
 
     // MARK: - Listening
 
+    /// Every recognizer task starts with the conversation's current names
+    /// (offered titles, the article under discussion) as contextual hints.
+    private func startRecognizerWithHints() throws -> AsyncThrowingStream<SpeechPartial, Error> {
+        let hints = session.speechRecognitionHints()
+        stt.setContextualHints(hints)
+        if !hints.isEmpty {
+            log("recognizer hints · \(hints.count) · \(hints.prefix(4).joined(separator: " | "))")
+        }
+        return try stt.start(locale: .current)
+    }
+
     private func beginListening() throws {
         log("beginListening (silence=\(endOfUtteranceSilence)s, floor=\(silenceThreshold))")
         listeningCycleStartedAt = ProcessInfo.processInfo.systemUptime
@@ -348,7 +394,7 @@ public final class VoiceChatController {
         lastSubmittedTranscript = ""
         lastNonSilentAt = Date()
         weRequestedFinish = false
-        let stream = try stt.start(locale: .current)
+        let stream = try startRecognizerWithHints()
         sttStream = stream
         receivedMicrophoneBuffer = false
         microphoneRecoveryAttempts = 0
@@ -598,6 +644,7 @@ public final class VoiceChatController {
                 if !partial.text.isEmpty {
                     if !loggedFirstTranscript {
                         loggedFirstTranscript = true
+                        beginEarlyKokoroWarmupIfUseful()
                         log(String(format:
                             "recognizer first transcript · cycle=%.3fs · after-speech=%.3fs · text=\"%@\"",
                             ProcessInfo.processInfo.systemUptime
@@ -708,7 +755,7 @@ public final class VoiceChatController {
     private func restartRecognizer() throws {
         sttTask?.cancel()
         stt.cancel()
-        let stream = try stt.start(locale: .current)
+        let stream = try startRecognizerWithHints()
         sttStream = stream
         sttTask = Task { [weak self] in
             await self?.consume(stream: stream)
@@ -777,6 +824,58 @@ public final class VoiceChatController {
             guard let self else { return }
             await self.streamAssistantReply()
         }
+    }
+
+    /// The first spoken reply of a voice session used to wait ~6–11 s for
+    /// Kokoro's cold load + first graph run (device capture 2026-11-26:
+    /// text ready in 0.2 s, first audio at 11.8 s). Start that model work at
+    /// the user's first recognized words instead, off the main actor (mic
+    /// buffers are processed there). Only the model is touched — no
+    /// AVAudioEngine, which is what silenced capture before — and only
+    /// once per session, on the cold path, under the same memory/thermal
+    /// gate `TTSFactory.makeBest` applies to Kokoro.
+    private func beginEarlyKokoroWarmupIfUseful() {
+        #if canImport(KokoroSwift)
+        guard ttsStorage == nil, !earlyKokoroWarmupStarted,
+              TTSBackendPreference.current != .supertonic,
+              TTSBackendPreference.current != .system
+        else { return }
+        let thermal = ProcessInfo.processInfo.thermalState
+        let available = Self.availableMemoryMB()
+        guard TTSFactory.prefersKokoroAutomatically(
+            assetsInstalled: KokoroAssets.isDownloaded,
+            availableMemoryMB: available,
+            thermallyConstrained: thermal == .serious || thermal == .critical)
+        else { return }
+        earlyKokoroWarmupStarted = true
+        let voice = KokoroVoicePreference.current
+        log(String(format: "Kokoro early warm-up started during capture · %.0f MB available", available))
+        Task.detached(priority: .utility) { [weak self] in
+            let started = ProcessInfo.processInfo.systemUptime
+            let failure: String?
+            do {
+                try await KokoroTTSService.warmSharedModelForUpcomingReply(voice: voice)
+                failure = nil
+            } catch {
+                failure = error.localizedDescription
+            }
+            let seconds = ProcessInfo.processInfo.systemUptime - started
+            await MainActor.run { [weak self] in
+                if let failure {
+                    self?.log(String(format: "Kokoro early warm-up failed after %.2fs — %@", seconds, failure))
+                } else {
+                    self?.log(String(format: "Kokoro early warm-up ready in %.2fs", seconds))
+                }
+            }
+        }
+        #endif
+    }
+
+    private func releaseSharedKokoroModel() {
+        earlyKokoroWarmupStarted = false
+        #if canImport(KokoroSwift)
+        KokoroTTSService.releaseSharedModel()
+        #endif
     }
 
     /// Hide the first TTS graph/G2P execution under retrieval/model work,
@@ -879,6 +978,9 @@ public final class VoiceChatController {
         state = .thinking
 
         var spokenUpTo = 0   // characters already dispatched to TTS
+        // The sanitized text those characters came from, to detect a reply
+        // whose text was replaced rather than appended (narrate pass-through).
+        var dispatchedText = ""
         var sawAnyText = false
         var firstTextAt: Date?
         var queuedFirstChunk = false
@@ -899,6 +1001,9 @@ public final class VoiceChatController {
         // the length too.
         var lastRawCount = -1
         var lastSanitized = ""
+        // Chosen at the first chunk and re-checked on every later chunk:
+        // a narrated article's language can arrive after a spoken preamble.
+        var speaker: TTSService = tts
 
         while !Task.isCancelled {
             guard idx < session.messages.count else { break }
@@ -911,6 +1016,15 @@ public final class VoiceChatController {
             if raw.count != lastRawCount {
                 lastSanitized = Self.sanitizeForSpeech(raw)
                 lastRawCount = raw.count
+                if spokenUpTo > 0 {
+                    let resume = StreamingSpeechPolicy.resumeOffset(
+                        dispatched: dispatchedText, current: lastSanitized)
+                    if resume != spokenUpTo {
+                        log("reply text replaced after \(spokenUpTo) spoken chars — continuing at \(resume)")
+                        spokenUpTo = resume
+                        dispatchedText = String(lastSanitized.prefix(resume))
+                    }
+                }
             }
             let full = lastSanitized
             if full.count > spokenUpTo {
@@ -960,7 +1074,18 @@ public final class VoiceChatController {
                             toSpeak += ","
                         }
                         if !toSpeak.isEmpty {
+                            // Re-check per chunk: a narrated article's
+                            // language can be recorded after a preamble was
+                            // already spoken in the neural (English) voice.
+                            let wanted = self.speaker(forMessageAt: idx)
                             if !queuedFirstChunk {
+                                speaker = wanted
+                                await awaitTTSPreparationIfNeeded()
+                            } else if wanted !== speaker {
+                                log("speech language changed mid-reply — \(speaker.displayName) → \(wanted.displayName)")
+                                await speaker.awaitPlayback()
+                                guard !Task.isCancelled else { return }
+                                speaker = wanted
                                 await awaitTTSPreparationIfNeeded()
                             }
                             state = .speaking
@@ -973,15 +1098,15 @@ public final class VoiceChatController {
                                 case .softWrap: ttsBoundary = .softWrap
                                 case .final: ttsBoundary = .final
                                 }
-                                try await tts.speakChunk(
+                                try await speaker.speakChunk(
                                     toSpeak, boundary: ttsBoundary)
                             } catch {
                                 log("TTS chunk failed: \(error.localizedDescription)")
                                 guard !Task.isCancelled else { return }
                                 // Repeating an audio failure every 75 ms can
                                 // hang forever or repeat partially heard audio.
-                                let failure = tts.playbackFailure ?? error.localizedDescription
-                                tts.stop()
+                                let failure = speaker.playbackFailure ?? error.localizedDescription
+                                speaker.stop()
                                 state = .error(failure)
                                 return
                             }
@@ -997,7 +1122,7 @@ public final class VoiceChatController {
                                 } ?? 0
                                 log(String(format:
                                     "TTS first audio ready · backend=%@ · boundary=%@ · chars=%d · text-wait=%.2fs · synthesis=%.2fs · turn=%.2fs · available=%.0f MB",
-                                    tts.displayName, String(describing: prefix.boundary),
+                                    speaker.displayName, String(describing: prefix.boundary),
                                     prefix.consumedCharacters, textWait,
                                     audioReady.timeIntervalSince(synthesisStarted),
                                     audioReady.timeIntervalSince(t0), availableMB))
@@ -1007,7 +1132,7 @@ public final class VoiceChatController {
                             // `ahead` is queued audio still unplayed when
                             // this chunk was scheduled. Proves whether long
                             // voice turns are silence or real audio length.
-                            if let metrics = tts.takeStreamingChunkMetrics() {
+                            if let metrics = speaker.takeStreamingChunkMetrics() {
                                 totalAudioSeconds += metrics.audioSeconds
                                 totalGapSeconds += metrics.gapSeconds
                                 log(String(format:
@@ -1026,6 +1151,7 @@ public final class VoiceChatController {
                             // Advance by source characters, not the optional
                             // comma added only for soft-wrap prosody.
                             spokenUpTo += prefix.consumedCharacters
+                            dispatchedText = String(full.prefix(spokenUpTo))
                             advancedThisPass = true
                         }
                     }
@@ -1052,13 +1178,13 @@ public final class VoiceChatController {
             resumeListeningAfterCycle()
             return
         }
-        await tts.awaitPlayback()
+        await speaker.awaitPlayback()
         // Interrupt/stop can resume the playback waiter. Its new listening
         // cycle owns capture; the cancelled reply must not rearm it again.
         guard !Task.isCancelled else { return }
-        if let failure = tts.playbackFailure {
-            log("TTS playback failed — \(tts.displayName): \(failure)")
-            tts.stop()
+        if let failure = speaker.playbackFailure {
+            log("TTS playback failed — \(speaker.displayName): \(failure)")
+            speaker.stop()
             state = .error(failure)
             return
         }
@@ -1265,7 +1391,7 @@ public final class VoiceChatController {
         guard state == .starting, !receivedMicrophoneBuffer else { return }
 
         do {
-            let stream = try stt.start(locale: .current)
+            let stream = try startRecognizerWithHints()
             sttStream = stream
             try installMicTap()
             sttTask = Task { [weak self] in

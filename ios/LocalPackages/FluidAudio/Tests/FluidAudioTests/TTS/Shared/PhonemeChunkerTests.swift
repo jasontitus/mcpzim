@@ -19,9 +19,23 @@ final class PhonemeChunkerTests: XCTestCase {
         XCTAssertEqual(chunk("  hello world  ", 100), ["hello world"])
     }
 
+    /// Each chunk keeps its first and last word; only the whitespace around them goes. Release builds
+    /// once trimmed every chunk back to its outer spaces ("saves one life, saves the world").
+    func testChunksKeepTheirFirstAndLastWords() {
+        let chunks = chunk("whoever saves one life, saves the world entire.", 24)
+        XCTAssertGreaterThan(chunks.count, 1)
+        XCTAssertEqual(chunks.joined(separator: " "), "whoever saves one life, saves the world entire.")
+        XCTAssertTrue(chunks.allSatisfy { $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+    }
+
     func testBlankInputReturnsEmpty() {
         XCTAssertEqual(chunk("", 100), [])
         XCTAssertEqual(chunk("   ", 100), [])
+    }
+
+    func testBreaksAtKokoroMandarinWordSeparator() {
+        // Mandarin phonemes carry `/` between words, not spaces.
+        XCTAssertEqual(chunk("ㄋㄧ2/ㄏㄠ3/ㄕ十4", 8), ["ㄋㄧ2/ㄏㄠ3/", "ㄕ十4"])
     }
 
     func testExactlyAtCapIsNotSplit() {
@@ -79,5 +93,21 @@ final class PhonemeChunkerTests: XCTestCase {
         let original = text.split(separator: " ").joined()
         let roundTrip = chunks.joined().replacingOccurrences(of: " ", with: "")
         XCTAssertEqual(roundTrip, original)
+    }
+
+    // MARK: - Unicode-scalar counting
+
+    func testScalarCountingKeepsCombiningMarksUnderTheCap() {
+        // "ɑ̃" is one Character but two scalars (U+0251 U+0303): 4 words of
+        // 6 scalars + spaces = 27 scalars, 15 Characters.
+        let word = String(repeating: "ɑ̃", count: 3)
+        let text = [word, word, word, word].joined(separator: " ")
+        XCTAssertEqual(PhonemeChunker.chunk(text, maxLength: 15), [text])
+
+        let chunks = PhonemeChunker.chunk(text, maxLength: 14, countsUnicodeScalars: true)
+        XCTAssertEqual(chunks, ["\(word) \(word)", "\(word) \(word)"])
+        for piece in chunks {
+            XCTAssertLessThanOrEqual(piece.unicodeScalars.count, 14)
+        }
     }
 }

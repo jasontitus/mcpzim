@@ -65,6 +65,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// sentence is not an exact source excerpt; lexical similarity alone
     /// does not establish that a claim follows from the source.
     public var sentenceAttributions: [SentenceAttribution] = []
+    /// BCP-47 language of verbatim archive text in this message (set when a
+    /// non-English ZIM's article is narrated). nil means assistant prose in
+    /// English. Voice mode uses it to avoid reading foreign text with an
+    /// English-only neural voice (SpeechLanguagePolicy).
+    public var speechLanguage: String?
 
     public init(id: UUID = UUID(), role: Role, text: String = "",
                 toolCalls: [ToolCallTrace] = [],

@@ -2,7 +2,7 @@
 
 This SPM package wraps a `llama.xcframework` built from the
 [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp), release
-tag `prism-b12220-41c86f7` (2026-11-25). This exact provenance is important:
+tag `prism-b12232-f702476` (2026-11-25). This exact provenance is important:
 the Mac model (Ternary Bonsai 2.5 27B, `PQ2_0`) needs Prism's PQ2_0 kernels
 and the Hadamard activation runtime. Older engines load 2.5 weights silently
 and produce garbage; this engine in turn rejects the legacy Prism `Q2_0`
@@ -15,7 +15,7 @@ git** — restore it from the pinned Prism build or rebuild that exact commit.
 
 ## Restore after a fresh clone
 
-Check out Prism tag `prism-b12220-41c86f7`, run its `build-xcframework.sh`, and copy
+Check out Prism tag `prism-b12232-f702476`, run its `build-xcframework.sh`, and copy
 `build-apple/llama.xcframework` into this directory. Do not substitute a stock
 release archive: it will not load the current ternary Bonsai GGUF.
 

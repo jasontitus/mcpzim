@@ -1,0 +1,348 @@
+Command line invocation:
+    /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -project MCPZimChat.xcodeproj -scheme MCPZimTTSBenchCLI -destination platform=macOS,arch=arm64 -configuration Debug -derivedDataPath build -skipMacroValidation build
+
+Resolve Package Graph
+
+
+Resolved source packages:
+  nanopb: https://github.com/firebase/nanopb.git @ 2.30910.1
+  swift-syntax: https://github.com/swiftlang/swift-syntax.git @ 600.0.1
+  swift-crypto: https://github.com/apple/swift-crypto.git @ 4.4.0
+  EventSource: https://github.com/mattt/EventSource.git @ 1.4.1
+  MisakiSwift: https://github.com/mlalma/MisakiSwift @ 1.0.5
+  swift-transformers: https://github.com/huggingface/swift-transformers @ 1.3.0
+  abseil: https://github.com/google/abseil-cpp-binary.git @ 1.2024072200.0
+  GTMSessionFetcher: https://github.com/google/gtm-session-fetcher.git @ 5.3.0
+  KokoroSwift: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+  swift-asn1: https://github.com/apple/swift-asn1.git @ 1.7.0
+  MLXUtilsLibrary: https://github.com/mlalma/MLXUtilsLibrary.git @ 0.0.7
+  mlx-swift-lm: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/mlx-swift-lm
+  gRPC: https://github.com/google/grpc-binary.git @ 1.69.1
+  GoogleDataTransport: https://github.com/google/GoogleDataTransport.git @ 10.1.0
+  leveldb: https://github.com/firebase/leveldb.git @ 1.22.5
+  MCPZimKit: /Users/jasontitus/experiments/mcpzim-wt-mlx/swift
+  swift-system: https://github.com/apple/swift-system.git @ 1.6.4
+  GoogleAdsOnDeviceConversion: https://github.com/googleads/google-ads-on-device-conversion-ios-sdk @ 3.6.1
+  FluidAudio: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/FluidAudio
+  LlamaCppSwift: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/llama.cpp-swift
+  ZIPFoundation: https://github.com/weichsel/ZIPFoundation.git @ 0.9.20
+  mlx-swift: https://github.com/ml-explore/mlx-swift.git @ 0.31.3
+  swift-atomics: https://github.com/apple/swift-atomics.git @ 1.3.0
+  Jinja: https://github.com/huggingface/swift-jinja.git @ 2.3.5
+  swift-collections: https://github.com/apple/swift-collections.git @ 1.4.1
+  AppCheck: https://github.com/google/app-check.git @ 11.3.1
+  Firebase: https://github.com/firebase/firebase-ios-sdk.git @ 12.16.0
+  swift-huggingface: https://github.com/huggingface/swift-huggingface.git @ 0.9.0
+  yyjson: https://github.com/ibireme/yyjson.git @ 0.12.0
+  InteropForGoogle: https://github.com/google/interop-ios-for-google-sdks.git @ 101.0.0
+  swift-nio: https://github.com/apple/swift-nio.git @ 2.98.0
+  LocalSwarmEngine: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/LocalSwarm
+  GoogleUtilities: https://github.com/google/GoogleUtilities.git @ 8.1.2
+  GoogleAppMeasurement: https://github.com/google/GoogleAppMeasurement.git @ 12.16.0
+  Promises: https://github.com/google/promises.git @ 2.4.1
+  swift-numerics: https://github.com/apple/swift-numerics @ 1.1.1
+
+ComputePackagePrebuildTargetDependencyGraph
+
+Prepare packages
+
+CreateBuildRequest
+
+SendProjectDescription
+
+CreateBuildOperation
+
+ComputeTargetDependencyGraph
+note: Building targets in dependency order
+note: Target dependency graph (27 targets)
+    Target 'MCPZimTTSBenchCLI' in project 'MCPZimChat'
+        ➜ Explicit dependency on target 'KokoroSwift-product' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXRandom-product' in project 'mlx-swift'
+    Target 'KokoroSwift-product' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'KokoroSwift' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'KokoroSwift_KokoroSwift' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'MisakiSwift-product' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXNN-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXRandom-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXFFT-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+    Target 'KokoroSwift' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'KokoroSwift_KokoroSwift' in project 'KokoroSwift'
+        ➜ Explicit dependency on target 'MisakiSwift-product' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXNN-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXRandom-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXFFT-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+    Target 'MLXFFT-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXFFT' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLXFFT' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLXRandom-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXRandom' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLXRandom' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MisakiSwift-product' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MisakiSwift' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MisakiSwift_MisakiSwift' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXNN-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+    Target 'MisakiSwift' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MisakiSwift_MisakiSwift' in project 'MisakiSwift'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXNN-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+    Target 'MLXUtilsLibrary-product' in project 'MLXUtilsLibrary'
+        ➜ Explicit dependency on target 'MLXUtilsLibrary' in project 'MLXUtilsLibrary'
+        ➜ Explicit dependency on target 'ZIPFoundation-product' in project 'ZIPFoundation'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+    Target 'MLXUtilsLibrary' in project 'MLXUtilsLibrary'
+        ➜ Explicit dependency on target 'ZIPFoundation-product' in project 'ZIPFoundation'
+        ➜ Explicit dependency on target 'MLX-product' in project 'mlx-swift'
+    Target 'ZIPFoundation-product' in project 'ZIPFoundation'
+        ➜ Explicit dependency on target 'ZIPFoundation' in project 'ZIPFoundation'
+        ➜ Explicit dependency on target 'ZIPFoundation_ZIPFoundation' in project 'ZIPFoundation'
+    Target 'ZIPFoundation' in project 'ZIPFoundation'
+        ➜ Explicit dependency on target 'ZIPFoundation_ZIPFoundation' in project 'ZIPFoundation'
+    Target 'ZIPFoundation_ZIPFoundation' in project 'ZIPFoundation' (no dependencies)
+    Target 'MLXNN-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLXNN' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLXNN' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLX-product' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'MLX' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'Numerics-product' in project 'swift-numerics'
+    Target 'Numerics-product' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'Numerics' in project 'swift-numerics'
+        ➜ Explicit dependency on target '_NumericsShims' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'RealModule' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'ComplexModule' in project 'swift-numerics'
+    Target 'Numerics' in project 'swift-numerics'
+        ➜ Explicit dependency on target '_NumericsShims' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'RealModule' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'ComplexModule' in project 'swift-numerics'
+    Target 'ComplexModule' in project 'swift-numerics'
+        ➜ Explicit dependency on target '_NumericsShims' in project 'swift-numerics'
+        ➜ Explicit dependency on target 'RealModule' in project 'swift-numerics'
+    Target 'RealModule' in project 'swift-numerics'
+        ➜ Explicit dependency on target '_NumericsShims' in project 'swift-numerics'
+    Target '_NumericsShims' in project 'swift-numerics' (no dependencies)
+    Target 'Cmlx' in project 'mlx-swift'
+        ➜ Explicit dependency on target 'mlx-swift_Cmlx' in project 'mlx-swift'
+    Target 'mlx-swift_Cmlx' in project 'mlx-swift' (no dependencies)
+    Target 'MisakiSwift_MisakiSwift' in project 'MisakiSwift' (no dependencies)
+    Target 'KokoroSwift_KokoroSwift' in project 'KokoroSwift' (no dependencies)
+
+GatherProvisioningInputs
+
+CreateBuildDescription
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -x c -c /dev/null
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc --version
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -x c -c /dev/null
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -x objective-c -c /dev/null
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld -version_details
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -x c++ -c /dev/null
+
+ReadFileContents /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/share/docc/features.json
+
+Build description signature: 608ea488d35c5f514a8f651dee8bb886
+Build description path: /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/XCBuildData/608ea488d35c5f514a8f651dee8bb886.xcbuilddata
+ClangStatCache /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang-stat-cache /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SDKStatCaches.noindex/macosx27.2-26B118-9aa026f88bf9ed31cff8761912ac5bd1a7ff82d74745d5ef33555b35c4238456.sdkstatcache
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/MCPZimChat.xcodeproj
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang-stat-cache /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SDKStatCaches.noindex/macosx27.2-26B118-9aa026f88bf9ed31cff8761912ac5bd1a7ff82d74745d5ef33555b35c4238456.sdkstatcache
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/Objects-normal/arm64/KokoroSwift.LinkFileList (in target 'KokoroSwift-product' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/Objects-normal/arm64/KokoroSwift.LinkFileList
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/MCPZimTTSBenchCLI.DependencyMetadataFileList (in target 'MCPZimTTSBenchCLI' from project 'MCPZimChat')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/MCPZimTTSBenchCLI.DependencyMetadataFileList
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/mlx-swift_Cmlx.bundle/Contents/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/mlx-swift_Cmlx-b.build/empty-mlx-swift_Cmlx.plist (in target 'mlx-swift_Cmlx' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/mlx-swift_Cmlx-b.build/empty-mlx-swift_Cmlx.plist -producttype com.apple.product-type.bundle -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/mlx-swift_Cmlx.bundle/Contents/Info.plist
+
+MkDir /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/mkdir -p /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/ZIPFoundation_ZIPFoundation.bundle/Contents/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/ZIPFoundation.build/Debug/ZIPFoundation_ZIPFoundation-b.build/empty-ZIPFoundation_ZIPFoundation.plist (in target 'ZIPFoundation_ZIPFoundation' from project 'ZIPFoundation')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/ZIPFoundation
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/ZIPFoundation.build/Debug/ZIPFoundation_ZIPFoundation-b.build/empty-ZIPFoundation_ZIPFoundation.plist -producttype com.apple.product-type.bundle -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/ZIPFoundation_ZIPFoundation.bundle/Contents/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/KokoroSwift_KokoroSwift.bundle/Contents/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift_KokoroSwift-b.build/empty-KokoroSwift_KokoroSwift.plist (in target 'KokoroSwift_KokoroSwift' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift_KokoroSwift-b.build/empty-KokoroSwift_KokoroSwift.plist -producttype com.apple.product-type.bundle -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/KokoroSwift_KokoroSwift.bundle/Contents/Info.plist
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/MLXRandom_1F5C4A7CE347355B_PackageProduct.DependencyMetadataFileList (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/MLXRandom_1F5C4A7CE347355B_PackageProduct.DependencyMetadataFileList
+
+SymLink /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Resources Versions/Current/Resources (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/ln -sfh Versions/Current/Resources /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Resources
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/empty-MLXRandom_1F5C4A7CE347355B_PackageProduct.plist (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/empty-MLXRandom_1F5C4A7CE347355B_PackageProduct.plist
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/MLXRandom_1F5C4A7CE347355B_PackageProduct.DependencyStaticMetadataFileList (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/MLXRandom_1F5C4A7CE347355B_PackageProduct.DependencyStaticMetadataFileList
+
+MkDir /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/mkdir -p /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions
+
+SymLink /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/MLXRandom_1F5C4A7CE347355B_PackageProduct Versions/Current/MLXRandom_1F5C4A7CE347355B_PackageProduct (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/ln -sfh Versions/Current/MLXRandom_1F5C4A7CE347355B_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/MLXRandom_1F5C4A7CE347355B_PackageProduct
+
+SymLink /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/Current A (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/ln -sfh A /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/Current
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/Objects-normal/arm64/MLXRandom_1F5C4A7CE347355B_PackageProduct.LinkFileList (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/Objects-normal/arm64/MLXRandom_1F5C4A7CE347355B_PackageProduct.LinkFileList
+
+MkDir /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/mkdir -p /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A
+
+MkDir /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/Resources (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/mkdir -p /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/Resources
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/swift-numerics.build/Debug/Numerics-product-t.build/empty-Numerics_-3D5A696188114EB2_PackageProduct.plist (in target 'Numericsdynamic-product' from project 'swift-numerics')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/swift-numerics
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/swift-numerics.build/Debug/Numerics-product-t.build/empty-Numerics_-3D5A696188114EB2_PackageProduct.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/ZIPFoundation_-14A6248D789D2CE9_PackageProduct.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/ZIPFoundation.build/Debug/ZIPFoundation-product-t.build/empty-ZIPFoundation_-14A6248D789D2CE9_PackageProduct.plist (in target 'ZIPFoundationdynamic-product' from project 'ZIPFoundation')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/ZIPFoundation
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/ZIPFoundation.build/Debug/ZIPFoundation-product-t.build/empty-ZIPFoundation_-14A6248D789D2CE9_PackageProduct.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/ZIPFoundation_-14A6248D789D2CE9_PackageProduct.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MisakiSwift_MisakiSwift.bundle/Contents/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MisakiSwift.build/Debug/MisakiSwift_MisakiSwift-b.build/empty-MisakiSwift_MisakiSwift.plist (in target 'MisakiSwift_MisakiSwift' from project 'MisakiSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/MisakiSwift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MisakiSwift.build/Debug/MisakiSwift_MisakiSwift-b.build/empty-MisakiSwift_MisakiSwift.plist -producttype com.apple.product-type.bundle -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MisakiSwift_MisakiSwift.bundle/Contents/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Cmlx.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/Cmlx-t.build/empty-Cmlx.plist (in target 'Cmlx' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/Cmlx-t.build/empty-Cmlx.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Cmlx.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLX.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLX-t.build/empty-MLX.plist (in target 'MLX' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLX-t.build/empty-MLX.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLX.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXNN_CB95D2542D2_PackageProduct.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXNN-product-t.build/empty-MLXNN_CB95D2542D2_PackageProduct.plist (in target 'MLXNNdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXNN-product-t.build/empty-MLXNN_CB95D2542D2_PackageProduct.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXNN_CB95D2542D2_PackageProduct.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MLXUtilsLibrary.build/Debug/MLXUtilsLibrary-product-t.build/empty-MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.plist (in target 'MLXUtilsLibrarydynamic-product' from project 'MLXUtilsLibrary')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/MLXUtilsLibrary
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MLXUtilsLibrary.build/Debug/MLXUtilsLibrary-product-t.build/empty-MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.framework/Versions/A/Resources/Info.plist
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/empty-MLXRandom_1F5C4A7CE347355B_PackageProduct.plist (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/empty-MLXRandom_1F5C4A7CE347355B_PackageProduct.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/Resources/Info.plist
+
+Ld /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct normal (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -Xlinker -reproducible -target arm64-apple-macos14.0 -emit-library -sdk /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -suppress-warnings -Xlinker -no_warn_duplicate_libraries -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -Fsystem /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks @/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/Objects-normal/arm64/MLXRandom_1F5C4A7CE347355B_PackageProduct.LinkFileList -Xclang-linker -install_name -Xclang-linker @rpath/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @loader_path -Xlinker -rpath -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -Xlinker -object_path_lto -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/Objects-normal/arm64/MLXRandom_1F5C4A7CE347355B_PackageProduct_lto.o -Xclang-linker -rdynamic -Xlinker -no_deduplicate -Xlinker -dependency_info -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/mlx-swift.build/Debug/MLXRandom-product-t.build/Objects-normal/arm64/MLXRandom_1F5C4A7CE347355B_PackageProduct_dependency_info.dat -link-objc-runtime -L/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx -L/usr/lib/swift -lc++ -framework Foundation -framework Metal -framework Accelerate -framework Cmlx /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Numerics_-3D5A696188114EB2_PackageProduct -framework MLX -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct -no-stdlib-rpath
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MisakiSwift.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MisakiSwift.build/Debug/MisakiSwift-product-t.build/empty-MisakiSwift.plist (in target 'MisakiSwift-product' from project 'MisakiSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/MisakiSwift
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MisakiSwift.build/Debug/MisakiSwift-product-t.build/empty-MisakiSwift.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MisakiSwift.framework/Versions/A/Resources/Info.plist
+
+GenerateTAPI /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/tapi stubify -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -iframework /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd
+
+RegisterExecutionPolicyException /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    builtin-RegisterExecutionPolicyException /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework
+
+Touch /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /usr/bin/touch -c /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework
+
+SymLink /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd (in target 'MLXRandomdynamic-product' from project 'mlx-swift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift
+    /bin/ln -sfh /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/MLXRandom_1F5C4A7CE347355B_PackageProduct.tbd
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/KokoroSwift.DependencyMetadataFileList (in target 'KokoroSwift' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/KokoroSwift.DependencyMetadataFileList
+
+ExtractAppIntentsMetadata (in target 'KokoroSwift' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.O9sDM0/Metal.xctoolchain --module-name KokoroSwift --sdk-root /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk --xcode-version 27B52 --platform-family macOS --deployment-target 15.0 --bundle-identifier kokoro-ios.KokoroSwift --output /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/KokoroSwift.appintents --target-triple arm64-apple-macos15.0 --binary-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/KokoroSwift.o --dependency-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/Objects-normal/arm64/KokoroSwift_dependency_info.dat --stringsdata-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/Objects-normal/arm64/KokoroSwift.SwiftFileList --metadata-file-list /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/KokoroSwift.DependencyMetadataFileList --static-metadata-file-list /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/KokoroSwift.DependencyStaticMetadataFileList --swift-const-vals-list /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-t.build/Objects-normal/arm64/KokoroSwift.SwiftConstValuesFileList --force --compile-time-extraction --deployment-aware-processing --no-app-shortcuts-localization
+2026-11-26 09:59:08.867 appintentsmetadataprocessor[6665:37392136] Starting App Intents metadata extraction
+2026-11-26 09:59:09.034 appintentsmetadataprocessor[6665:37392136] Extracted no relevant App Intents symbols, skipping writing output
+
+Ld /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/KokoroSwift.framework/Versions/A/KokoroSwift normal (in target 'KokoroSwift-product' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -Xlinker -reproducible -target arm64-apple-macos15.0 -emit-library -sdk /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Xlinker -no_warn_duplicate_libraries -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -Fsystem /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks @/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/Objects-normal/arm64/KokoroSwift.LinkFileList -Xclang-linker -install_name -Xclang-linker @rpath/KokoroSwift.framework/Versions/A/KokoroSwift -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @loader_path -Xlinker -rpath -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -Xlinker -object_path_lto -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/Objects-normal/arm64/KokoroSwift_lto.o -Xclang-linker -rdynamic -Xlinker -no_deduplicate -Xlinker -dependency_info -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/Objects-normal/arm64/KokoroSwift_dependency_info.dat -link-objc-runtime -L/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx -L/usr/lib/swift -lc++ -framework Foundation -framework Metal -framework Accelerate /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLX.framework/Versions/A/MLX /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Cmlx.framework/Versions/A/Cmlx /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Numerics_-3D5A696188114EB2_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXNN_CB95D2542D2_PackageProduct.framework/Versions/A/MLXNN_CB95D2542D2_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Numerics_-3D5A696188114EB2_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MisakiSwift.framework/Versions/A/MisakiSwift /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.framework/Versions/A/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/KokoroSwift.framework/Versions/A/KokoroSwift -no-stdlib-rpath
+
+ProcessInfoPlistFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/KokoroSwift.framework/Versions/A/Resources/Info.plist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/empty-KokoroSwift.plist (in target 'KokoroSwift-product' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    builtin-infoPlistUtility /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/empty-KokoroSwift.plist -producttype com.apple.product-type.framework -expandbuildsettings -platform macosx -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/KokoroSwift.framework/Versions/A/Resources/Info.plist
+
+WriteAuxiliaryFile /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/KokoroSwift.DependencyMetadataFileList (in target 'KokoroSwift-product' from project 'KokoroSwift')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/LocalPackages/kokoro-ios
+    write-file /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/KokoroSwift.build/Debug/KokoroSwift-product-t.build/KokoroSwift.DependencyMetadataFileList
+
+Ld /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI normal (in target 'MCPZimTTSBenchCLI' from project 'MCPZimChat')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -Xlinker -reproducible -target arm64-apple-macos15.0 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -O0 -Xlinker -no_warn_duplicate_libraries -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -L/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/EagerLinkingTBDs/Debug -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -F/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug -filelist /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/Objects-normal/arm64/MCPZimTTSBenchCLI.LinkFileList -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @loader_path -Xlinker -rpath -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks -Xlinker -rpath -Xlinker @executable_path/../Frameworks -Xlinker -object_path_lto -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/Objects-normal/arm64/MCPZimTTSBenchCLI_lto.o -rdynamic -Xlinker -no_deduplicate -Xlinker -dependency_info -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/Objects-normal/arm64/MCPZimTTSBenchCLI_dependency_info.dat -fobjc-link-runtime -L/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx -L/usr/lib/swift -Xlinker -add_ast_path -Xlinker /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/Objects-normal/arm64/MCPZimTTSBenchCLI.swiftmodule -lc++ -framework Foundation -framework Metal -framework Accelerate /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/KokoroSwift.framework/Versions/A/KokoroSwift /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct.framework/Versions/A/MLXUtilsLibrary_-6CA173A07FCC9B1A_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLX.framework/Versions/A/MLX /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Cmlx.framework/Versions/A/Cmlx /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/Numerics_-3D5A696188114EB2_PackageProduct.framework/Versions/A/Numerics_-3D5A696188114EB2_PackageProduct /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/PackageFrameworks/MLXRandom_1F5C4A7CE347355B_PackageProduct.framework/Versions/A/MLXRandom_1F5C4A7CE347355B_PackageProduct -Xlinker -no_adhoc_codesign -o /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI
+
+CodeSign /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI (in target 'MCPZimTTSBenchCLI' from project 'MCPZimChat')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios
+    
+    Signing Identity:     "Sign to Run Locally"
+    
+    /usr/bin/codesign --force --sign - --entitlements /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/MCPZimChat.build/Debug/MCPZimTTSBenchCLI.build/MCPZimTTSBenchCLI.xcent --timestamp\=none --generate-entitlement-der --strip-disallowed-xattrs /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI
+
+RegisterExecutionPolicyException /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI (in target 'MCPZimTTSBenchCLI' from project 'MCPZimChat')
+    cd /Users/jasontitus/experiments/mcpzim-wt-mlx/ios
+    builtin-RegisterExecutionPolicyException /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Products/Debug/MCPZimTTSBenchCLI
+
+PruneExplicitPrecompiledModules /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/ExplicitPrecompiledModules
+
+PruneExplicitPrecompiledModules /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules
+
+PruneExplicitPrecompiledModules /Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SDKExplicitPrecompiledModules
+
+/Users/jasontitus/experiments/mcpzim-wt-mlx/ios/build/SourcePackages/checkouts/mlx-swift/Package.swift: warning: DEFINES_MODULE was set, but no umbrella header could be found to generate the module map (in target 'Cmlx' from project 'mlx-swift')
+** BUILD SUCCEEDED **
+

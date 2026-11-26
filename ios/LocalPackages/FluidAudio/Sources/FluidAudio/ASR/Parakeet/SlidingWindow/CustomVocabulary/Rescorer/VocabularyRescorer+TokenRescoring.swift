@@ -68,12 +68,15 @@ extension VocabularyRescorer {
 
     /// Parameters for evaluating a CTC match candidate.
     struct CTCMatchCandidate {
+        let origin: CandidateOrigin
         let originalPhrase: String
         let vocabTerm: String
+        let matchedAlias: String?
         let vocabTokens: [Int]
         let similarity: Float
         let spanLength: Int
         let spanIndices: [Int]
+        let tokenRange: Range<Int>?
         let spanStartTime: Double
         let spanEndTime: Double
     }
@@ -81,18 +84,110 @@ extension VocabularyRescorer {
     /// Result of CTC match evaluation.
     struct CTCMatchResult {
         let shouldReplace: Bool
+        let comparisonWasPerformed: Bool
         let originalScore: Float
         let boostedVocabScore: Float
+        let rawVocabularyCTCScore: Float?
+        let rawOriginalCTCScore: Float?
+        let effectiveBoost: Float?
         let replacement: String
         let reason: String
+        // Retain the winning tokenization's alignment so two source spans
+        // cannot spend the same acoustic occurrence on duplicate corrections.
+        var acousticFrameRange: Range<Int>? = nil
+        var sourceFrameRange: Range<Int>? = nil
     }
 
     /// Pending replacement candidate for two-pass selection.
     /// Stores all info needed to apply the replacement later.
     struct PendingReplacement {
+        let candidateID: Int?
         let candidate: CTCMatchCandidate
         let result: CTCMatchResult
         let similarity: Float  // String similarity for sorting
+    }
+
+    /// Evidence-only state. Legacy rescoring keeps this optional `nil` and allocates none of its arrays.
+    struct CandidateEvidenceCollector {
+        var baseText: String = ""
+        var baseWords: [String] = []
+        var alignedWordRanges: [Range<Int>?] = []
+        var candidates: [CandidateEvidence] = []
+    }
+
+    /// Result of the legacy greedy overlap pass before text mutation is applied.
+    struct PendingReplacementArbitration {
+        let applied: [PendingReplacement]
+        let supersededCandidateIDs: Set<Int>
+    }
+
+    /// Return a half-open token range when the word span has contiguous token provenance.
+    static func tokenRange(
+        for spanIndices: [Int],
+        in wordTimings: [WordTiming]
+    ) -> Range<Int>? {
+        guard let firstIndex = spanIndices.first,
+            spanIndices.allSatisfy({ wordTimings.indices.contains($0) })
+        else {
+            return nil
+        }
+
+        guard let firstRange = wordTimings[firstIndex].tokenRange else { return nil }
+        var tokenEnd = firstRange.upperBound
+        for (leftIndex, rightIndex) in zip(spanIndices, spanIndices.dropFirst()) {
+            guard rightIndex == leftIndex + 1 else { return nil }
+            guard let rightRange = wordTimings[rightIndex].tokenRange,
+                rightRange.lowerBound == tokenEnd
+            else {
+                return nil
+            }
+            tokenEnd = rightRange.upperBound
+        }
+
+        return firstRange.lowerBound..<tokenEnd
+    }
+
+    /// Append one evidence row only when the caller requested evidence collection.
+    @discardableResult
+    static func recordCandidateEvidence(
+        candidate: CTCMatchCandidate,
+        result: CTCMatchResult,
+        candidateEvidence: inout CandidateEvidenceCollector?
+    ) -> Int? {
+        guard let candidateID = candidateEvidence?.candidates.count else { return nil }
+
+        let wordRange: Range<Int>
+        if let firstIndex = candidate.spanIndices.first,
+            let lastIndex = candidate.spanIndices.last,
+            candidate.spanIndices == Array(firstIndex...lastIndex)
+        {
+            wordRange = firstIndex..<(lastIndex + 1)
+        } else {
+            wordRange = 0..<0
+        }
+
+        let textRange: Range<Int>?
+        if let collector = candidateEvidence {
+            textRange = candidateBaseTextUTF8Range(
+                wordRange: wordRange,
+                alignedWordRanges: collector.alignedWordRanges,
+                baseText: collector.baseText,
+                basePhrase: candidate.originalPhrase
+            )
+        } else {
+            textRange = nil
+        }
+
+        candidateEvidence?.candidates.append(
+            makeCandidateEvidence(
+                candidateID: candidateID,
+                candidate: candidate,
+                result: result,
+                wordRange: wordRange,
+                baseTextUTF8Range: textRange
+            )
+        )
+        return candidateID
     }
 
     // MARK: - Shared Finalization
@@ -104,7 +199,8 @@ extension VocabularyRescorer {
         pendingReplacements: [PendingReplacement],
         modifiedWords: inout [(word: String, startTime: Double, endTime: Double)],
         replacedIndices: inout Set<Int>,
-        replacements: inout [RescoringResult]
+        replacements: inout [RescoringResult],
+        candidateEvidence: inout CandidateEvidenceCollector?
     ) -> RescoreOutput {
         // PASS 2: Sort by similarity (descending), with span length used
         // only as a tiebreak.
@@ -132,26 +228,14 @@ extension VocabularyRescorer {
         // non-transitive: e.g. for similarities 0.70/0.66/0.62 across span
         // lengths 3/2/1, A vs B and B vs C dispatch to the span tiebreaker
         // while A vs C dispatches to similarity, producing a cycle.
-        let quantized: (Float) -> Int = { Int(($0 / 0.05).rounded()) }
-        let sortedReplacements = pendingReplacements.sorted { a, b in
-            let aBucket = quantized(a.similarity)
-            let bBucket = quantized(b.similarity)
-            if aBucket != bBucket {
-                return aBucket > bBucket  // Prefer higher similarity bucket
-            }
-            if a.candidate.spanLength != b.candidate.spanLength {
-                return a.candidate.spanLength < b.candidate.spanLength  // Prefer shorter spans within a bucket
-            }
-            return a.similarity > b.similarity
-        }
+        let arbitration = Self.arbitratePendingReplacements(
+            pendingReplacements,
+            occupiedIndices: replacedIndices
+        )
 
         // PASS 3: Greedily apply non-overlapping replacements
-        for pending in sortedReplacements {
-            // Check if any index in this span is already replaced
-            guard pending.candidate.spanIndices.allSatisfy({ !replacedIndices.contains($0) }) else {
-                continue  // Skip - overlaps with already-accepted replacement
-            }
-
+        var appliedCandidateIDs = Set<Int>()
+        for pending in arbitration.applied {
             applyReplacement(
                 result: pending.result,
                 candidate: pending.candidate,
@@ -159,6 +243,17 @@ extension VocabularyRescorer {
                 replacedIndices: &replacedIndices,
                 replacements: &replacements
             )
+            if let candidateID = pending.candidateID {
+                appliedCandidateIDs.insert(candidateID)
+            }
+        }
+
+        if var collector = candidateEvidence {
+            Self.reconcileLegacyOutcomes(
+                candidates: &collector.candidates,
+                appliedCandidateIDs: appliedCandidateIDs
+            )
+            candidateEvidence = collector
         }
 
         // Reconstruct transcript from modified words (filter empty strings from multi-word replacements)
@@ -175,6 +270,94 @@ extension VocabularyRescorer {
             replacements: replacements,
             wasModified: wasModified
         )
+    }
+
+    /// Run the legacy similarity ordering and greedy overlap selection without mutating text.
+    static func arbitratePendingReplacements(
+        _ pendingReplacements: [PendingReplacement],
+        occupiedIndices: Set<Int> = []
+    ) -> PendingReplacementArbitration {
+        let quantized: (Float) -> Int = { Int(($0 / 0.05).rounded()) }
+        let sortedReplacements = pendingReplacements.sorted { a, b in
+            let aBucket = quantized(a.similarity)
+            let bBucket = quantized(b.similarity)
+            if aBucket != bBucket {
+                return aBucket > bBucket
+            }
+            if a.candidate.spanLength != b.candidate.spanLength {
+                return a.candidate.spanLength < b.candidate.spanLength
+            }
+            return a.similarity > b.similarity
+        }
+
+        // A candidate whose CTC alignment lies outside its own words borrows another occurrence's audio when
+        // that alignment is already used for the same term: it is vetoed. Coarse source timings can give two
+        // genuine repetitions the same strongest path, so a candidate whose alignment lies inside its own
+        // words is never vetoed; instead it evicts an earlier applied borrower of that alignment, so the
+        // outcome does not depend on which of the two is considered first.
+        func contains(_ pending: PendingReplacement) -> Bool {
+            guard let acoustic = pending.result.acousticFrameRange, let source = pending.result.sourceFrameRange
+            else { return false }
+            return source.lowerBound <= acoustic.lowerBound && source.upperBound >= acoustic.upperBound
+        }
+
+        var occupiedIndices = occupiedIndices
+        var applied: [PendingReplacement] = []
+        var supersededCandidateIDs = Set<Int>()
+        for pending in sortedReplacements {
+            let term = normalizedLexical(pending.candidate.vocabTerm)
+            let acoustic = pending.result.acousticFrameRange
+            func borrows(from other: PendingReplacement) -> Bool {
+                guard let acoustic, let used = other.result.acousticFrameRange else { return false }
+                return normalizedLexical(other.candidate.vocabTerm) == term && used.overlaps(acoustic)
+            }
+
+            // Only a borrower of a different occurrence is evicted. An alternative span over the same words
+            // (a wider "Barron will" for an applied "Barron") stays subject to word-overlap arbitration.
+            var evicted: [Int] = []
+            if acoustic != nil, contains(pending) {
+                let words = Set(pending.candidate.spanIndices)
+                evicted = applied.indices.filter {
+                    !contains(applied[$0]) && borrows(from: applied[$0])
+                        && words.isDisjoint(with: applied[$0].candidate.spanIndices)
+                }
+            } else if applied.contains(where: borrows(from:)) {
+                if let candidateID = pending.candidateID { supersededCandidateIDs.insert(candidateID) }
+                continue
+            }
+            let freed = Set(evicted.flatMap { applied[$0].candidate.spanIndices })
+            guard pending.candidate.spanIndices.allSatisfy({ !occupiedIndices.contains($0) || freed.contains($0) })
+            else {
+                if let candidateID = pending.candidateID { supersededCandidateIDs.insert(candidateID) }
+                continue
+            }
+            for index in evicted.reversed() {
+                let borrower = applied.remove(at: index)
+                occupiedIndices.subtract(borrower.candidate.spanIndices)
+                if let candidateID = borrower.candidateID { supersededCandidateIDs.insert(candidateID) }
+            }
+            applied.append(pending)
+            occupiedIndices.formUnion(pending.candidate.spanIndices)
+        }
+
+        return PendingReplacementArbitration(
+            applied: applied,
+            supersededCandidateIDs: supersededCandidateIDs
+        )
+    }
+
+    /// Resolve final outcomes after the legacy greedy overlap pass has selected its winners.
+    static func reconcileLegacyOutcomes(
+        candidates: inout [CandidateEvidence],
+        appliedCandidateIDs: Set<Int>
+    ) {
+        for index in candidates.indices where candidates[index].comparisonPassed {
+            let outcome: LegacyApplicationOutcome =
+                appliedCandidateIDs.contains(candidates[index].candidateID)
+                ? .applied
+                : .supersededByOverlap
+            candidates[index] = candidates[index].replacingLegacyOutcome(outcome)
+        }
     }
 
     // MARK: - Public API
@@ -202,13 +385,135 @@ extension VocabularyRescorer {
         marginSeconds: Double = ContextBiasingConstants.defaultMarginSeconds,
         minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor
     ) -> RescoreOutput {
+        var candidateEvidence: CandidateEvidenceCollector?
+        var candidateFound: Bool?
+        return evaluateTokenCandidates(
+            transcript: transcript,
+            tokenTimings: tokenTimings,
+            logProbs: logProbs,
+            frameDuration: frameDuration,
+            cbw: cbw,
+            marginSeconds: marginSeconds,
+            minSimilarity: minSimilarity,
+            candidateEvidence: &candidateEvidence,
+            candidateFound: &candidateFound
+        )
+    }
+
+    /// Evaluate vocabulary candidates without returning the rewritten transcript.
+    ///
+    /// This runs the same candidate discovery and CTC comparison as ``ctcTokenRescore`` while
+    /// preserving the supplied transcript as ``CandidateEvidenceOutput/baseText``. The output
+    /// includes comparison failures, unavailable comparisons, applied candidates, and candidates
+    /// superseded by the legacy overlap pass.
+    ///
+    /// - Parameters:
+    ///   - transcript: Untouched transcript from the TDT decoder.
+    ///   - tokenTimings: Token-level timings from the TDT decoder.
+    ///   - logProbs: CTC log-probabilities from the spotter.
+    ///   - frameDuration: Duration of each CTC frame in seconds.
+    ///   - cbw: Context-biasing weight.
+    ///   - marginSeconds: Temporal margin around TDT words for CTC search.
+    ///   - minSimilarity: Minimum string similarity to consider a match.
+    /// - Returns: Untouched base text, its exact internal word sequence, and finalized evidence for
+    ///   every CTC-evaluated candidate.
+    public func ctcTokenEvaluateCandidates(
+        transcript: String,
+        tokenTimings: [TokenTiming],
+        logProbs: [[Float]],
+        frameDuration: Double,
+        cbw: Float = ContextBiasingConstants.defaultCbw,
+        marginSeconds: Double = ContextBiasingConstants.defaultMarginSeconds,
+        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor
+    ) -> CandidateEvidenceOutput {
+        var candidateEvidence: CandidateEvidenceCollector? = CandidateEvidenceCollector()
+        var candidateFound: Bool?
+        _ = evaluateTokenCandidates(
+            transcript: transcript,
+            tokenTimings: tokenTimings,
+            logProbs: logProbs,
+            frameDuration: frameDuration,
+            cbw: cbw,
+            marginSeconds: marginSeconds,
+            minSimilarity: minSimilarity,
+            candidateEvidence: &candidateEvidence,
+            candidateFound: &candidateFound
+        )
+        return CandidateEvidenceOutput(
+            baseText: transcript,
+            baseWords: candidateEvidence?.baseWords ?? [],
+            candidates: candidateEvidence?.candidates ?? []
+        )
+    }
+
+    /// Whether rescoring can require acoustic evidence for this transcript.
+    ///
+    /// Uses the same candidate discovery and safety rules as ``ctcTokenRescore``
+    /// without computing or consuming CTC probabilities. A false result permits
+    /// skipping acoustic inference for transcript replacements. Callers needing
+    /// standalone keyword detections must still run acoustic inference. When
+    /// term-centric acoustic rescue is enabled for this vocabulary size, returns
+    /// true conservatively because rescue can find terms absent from text candidates.
+    ///
+    /// - Parameters:
+    ///   - transcript: Untouched transcript from the TDT decoder.
+    ///   - tokenTimings: Token-level timings from the TDT decoder.
+    ///   - minSimilarity: The same vocabulary threshold used for rescoring.
+    /// - Returns: False only when rescoring has no candidate requiring CTC evidence.
+    public func hasCTCRescoringCandidates(
+        transcript: String,
+        tokenTimings: [TokenTiming],
+        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor
+    ) -> Bool {
+        guard !vocabulary.terms.isEmpty, !tokenTimings.isEmpty else { return false }
+        if config.spotterRescueEnabled, !useBKTree,
+            vocabulary.terms.count <= ContextBiasingConstants.largeVocabThreshold
+        {
+            return true
+        }
+        var candidateEvidence: CandidateEvidenceCollector?
+        var candidateFound: Bool? = false
+        _ = evaluateTokenCandidates(
+            transcript: transcript,
+            tokenTimings: tokenTimings,
+            logProbs: [],
+            frameDuration: 0,
+            cbw: 0,
+            marginSeconds: 0,
+            minSimilarity: minSimilarity,
+            candidateEvidence: &candidateEvidence,
+            candidateFound: &candidateFound
+        )
+        return candidateFound == true
+    }
+
+    private func evaluateTokenCandidates(
+        transcript: String,
+        tokenTimings: [TokenTiming],
+        logProbs: [[Float]],
+        frameDuration: Double,
+        cbw: Float,
+        marginSeconds: Double,
+        minSimilarity: Float,
+        candidateEvidence: inout CandidateEvidenceCollector?,
+        candidateFound: inout Bool?
+    ) -> RescoreOutput {
         // Build word-level timings once at the entrypoint and pass into both
         // dispatch paths. Computing this once instead of twice avoids
         // duplicate work for the BK-tree branch and keeps the private
         // functions parameterized by `[WordTiming]` rather than the raw
         // `[TokenTiming]` (cleaner contract; useful if a caller ever wants
         // to supply pre-computed timings from another source).
-        let wordTimings = buildWordTimings(from: tokenTimings)
+        let wordTimings = Self.buildWordTimings(from: tokenTimings)
+        if candidateEvidence != nil {
+            let baseWords = wordTimings.map(\.word)
+            candidateEvidence?.baseText = transcript
+            candidateEvidence?.baseWords = baseWords
+            candidateEvidence?.alignedWordRanges = Self.alignBaseWordsToUTF8Ranges(
+                baseText: transcript,
+                baseWords: baseWords
+            )
+        }
 
         if useBKTree {
             return rescoreWithConstrainedCTCWordCentric(
@@ -218,7 +523,9 @@ extension VocabularyRescorer {
                 frameDuration: frameDuration,
                 cbw: cbw,
                 marginSeconds: marginSeconds,
-                minSimilarity: minSimilarity
+                minSimilarity: minSimilarity,
+                candidateEvidence: &candidateEvidence,
+                candidateFound: &candidateFound
             )
         } else {
             return rescoreWithConstrainedCTCTermCentric(
@@ -228,7 +535,9 @@ extension VocabularyRescorer {
                 frameDuration: frameDuration,
                 cbw: cbw,
                 marginSeconds: marginSeconds,
-                minSimilarity: minSimilarity
+                minSimilarity: minSimilarity,
+                candidateEvidence: &candidateEvidence,
+                candidateFound: &candidateFound
             )
         }
     }
@@ -250,9 +559,11 @@ extension VocabularyRescorer {
         frameDuration: Double,
         cbw: Float = ContextBiasingConstants.defaultCbw,
         marginSeconds: Double = ContextBiasingConstants.defaultMarginSeconds,
-        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor
+        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor,
+        candidateEvidence: inout CandidateEvidenceCollector?,
+        candidateFound: inout Bool?
     ) -> RescoreOutput {
-        guard !wordTimings.isEmpty, !logProbs.isEmpty else {
+        guard !wordTimings.isEmpty, candidateFound != nil || !logProbs.isEmpty else {
             return RescoreOutput(text: transcript, replacements: [], wasModified: false)
         }
 
@@ -267,10 +578,8 @@ extension VocabularyRescorer {
             (word: $0.word, startTime: $0.startTime, endTime: $0.endTime)
         }
         var replacedIndices = Set<Int>()
+        let recognizedSpans = Self.recognizedVocabularySpans(in: wordTimings, canonicalTerms: vocabulary.terms)
         var pendingReplacements: [PendingReplacement] = []
-
-        // Build normalized vocabulary set for guard checks
-        let vocabularyNormalizedSet = buildVocabularyNormalizedSet()
 
         // Lowest per-term similarity across the vocabulary. The BK-tree search
         // bound is derived from this floor so that terms with a lower per-term
@@ -280,6 +589,8 @@ extension VocabularyRescorer {
 
         // Pre-compute normalized words for all timings
         let normalizedWords = wordTimings.map { Self.normalizeForSimilarity($0.word) }
+        // Canonical matching folds curly apostrophes; precompute so the term x word loops only compare.
+        let lexicalWords = wordTimings.map { Self.normalizedLexical($0.word) }
 
         // WORD-CENTRIC LOOP: For each TDT word, find candidate vocabulary terms
         for (wordIdx, timing) in wordTimings.enumerated() {
@@ -355,8 +666,9 @@ extension VocabularyRescorer {
                     : spanIndices.map { normalizedWords[$0] }.joined(separator: " ")
 
                 // Skip if already exact match to canonical (no replacement needed)
-                let normalizedCanonical = Self.normalizeForSimilarity(vocabTerm)
-                if normalizedPhrase == normalizedCanonical {
+                let canonicalKey = Self.normalizedLexical(vocabTerm)
+                let lexicalPhrase = Self.lexicalPhrase(lexicalWords, spanIndices)
+                if Self.isCanonicalMatch(lexical: lexicalPhrase, canonicalKey: canonicalKey) {
                     continue
                 }
 
@@ -395,6 +707,7 @@ extension VocabularyRescorer {
                     spanLength: spanLength,
                     spanWords: spanWords,
                     vocabTerm: vocabTerm,
+                    termForms: normalizedCurrentSet,
                     currentSimilarity: minSimilarityForSpan
                 )
                 if shouldSkipStopword { continue }
@@ -409,27 +722,48 @@ extension VocabularyRescorer {
 
                 // Evaluate CTC match using shared helper
                 let matchCandidate = CTCMatchCandidate(
+                    origin: .wordCentric,
                     originalPhrase: originalPhrase,
                     vocabTerm: vocabTerm,
+                    matchedAlias: nil,
                     vocabTokens: vocabTokens,
                     similarity: similarity,
                     spanLength: spanLength,
                     spanIndices: spanIndices,
+                    tokenRange: Self.tokenRange(for: spanIndices, in: wordTimings),
                     spanStartTime: spanStartTime,
                     spanEndTime: spanEndTime
                 )
 
+                guard
+                    Self.preservesRecognizedSpans(
+                        matchCandidate, recognizedSpans: recognizedSpans, wordTimings: wordTimings)
+                else { continue }
+
+                // Stop at the exact scoring boundary, after all text safety guards.
+                if candidateFound != nil {
+                    candidateFound = true
+                    return RescoreOutput(text: transcript, replacements: [], wasModified: false)
+                }
                 let result = evaluateCTCMatch(
                     candidate: matchCandidate,
+                    wordTimings: wordTimings,
+                    recognizedSpans: recognizedSpans,
                     logProbs: logProbs,
                     frameDuration: frameDuration,
                     cbw: cbw,
                     marginSeconds: marginSeconds
                 )
+                let candidateID = Self.recordCandidateEvidence(
+                    candidate: matchCandidate,
+                    result: result,
+                    candidateEvidence: &candidateEvidence
+                )
 
                 if result.shouldReplace {
                     pendingReplacements.append(
                         PendingReplacement(
+                            candidateID: candidateID,
                             candidate: matchCandidate,
                             result: result,
                             similarity: similarity
@@ -444,7 +778,8 @@ extension VocabularyRescorer {
             pendingReplacements: pendingReplacements,
             modifiedWords: &modifiedWords,
             replacedIndices: &replacedIndices,
-            replacements: &replacements
+            replacements: &replacements,
+            candidateEvidence: &candidateEvidence
         )
     }
 
@@ -465,9 +800,11 @@ extension VocabularyRescorer {
         frameDuration: Double,
         cbw: Float = ContextBiasingConstants.defaultCbw,
         marginSeconds: Double = ContextBiasingConstants.defaultMarginSeconds,
-        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor
+        minSimilarity: Float = ContextBiasingConstants.minSimilarityFloor,
+        candidateEvidence: inout CandidateEvidenceCollector?,
+        candidateFound: inout Bool?
     ) -> RescoreOutput {
-        guard !wordTimings.isEmpty, !logProbs.isEmpty else {
+        guard !wordTimings.isEmpty, candidateFound != nil || !logProbs.isEmpty else {
             return RescoreOutput(text: transcript, replacements: [], wasModified: false)
         }
 
@@ -481,14 +818,19 @@ extension VocabularyRescorer {
             (word: $0.word, startTime: $0.startTime, endTime: $0.endTime)
         }
         var replacedIndices = Set<Int>()
+        let recognizedSpans = Self.recognizedVocabularySpans(in: wordTimings, canonicalTerms: vocabulary.terms)
         var pendingReplacements: [PendingReplacement] = []  // Two-pass: collect first, apply later
 
-        // Build normalized vocabulary set for guard checks
-        let vocabularyNormalizedSet = buildVocabularyNormalizedSet()
+        let normalizedWords = wordTimings.map { Self.normalizeForSimilarity($0.word) }
+        // Canonical matching folds curly apostrophes; precompute so the term x word loops only compare.
+        let lexicalWords = wordTimings.map { Self.normalizedLexical($0.word) }
+        let wordComponentCounts = normalizedWords.map { max(1, $0.split(separator: "-").count) }
+        let hasJoinedWords = wordComponentCounts.contains { $0 > 1 }
 
         // TERM-CENTRIC LOOP: For each vocabulary term, find similar TDT words and run constrained CTC
         for term in vocabulary.terms {
             let vocabTerm = term.text
+            let canonicalKey = Self.normalizedLexical(vocabTerm)
 
             // Per-term similarity override (falls back to the vocabulary-level
             // threshold). Safety guards in requiredSimilarity/checkStopwordRules/
@@ -512,7 +854,6 @@ extension VocabularyRescorer {
             let normalizedForms = buildNormalizedForms(for: term)
             guard !normalizedForms.isEmpty else { continue }
 
-            let normalizedCanonical = Self.normalizeForSimilarity(vocabTerm)
             let normalizedCurrentSet = Set(normalizedForms.map { $0.normalized })
 
             // Split forms by word count for appropriate matching
@@ -524,13 +865,22 @@ extension VocabularyRescorer {
                 let maxWordCount = multiWordForms.map { $0.wordCount }.max() ?? 0
                 let minWordCount = multiWordForms.map { $0.wordCount }.min() ?? 0
                 let maxSpan = min(4, maxWordCount + 1)  // Allow some flexibility
-                let minSpan = max(2, minWordCount)
-
-                guard minSpan <= maxSpan else { continue }
+                guard minWordCount <= maxSpan else { continue }
+                let minSpan = hasJoinedWords ? 1 : minWordCount
+                let formComponentCounts = Set(
+                    multiWordForms.map {
+                        $0.normalized.split { $0 == " " || $0 == "-" }.count
+                    })
 
                 for spanLength in minSpan...maxSpan {
                     guard spanLength <= wordTimings.count else { break }
                     for startIdx in 0..<(wordTimings.count - spanLength + 1) {
+                        // A hyphen can join several name components in one timing word.
+                        // A shorter span must match a canonical/alias component count exactly.
+                        if spanLength < minWordCount {
+                            let componentCount = wordComponentCounts[startIdx..<(startIdx + spanLength)].reduce(0, +)
+                            guard formComponentCounts.contains(componentCount) else { continue }
+                        }
                         // Check if any word in the span is already replaced
                         let spanIndices = Array(startIdx..<(startIdx + spanLength))
                         guard spanIndices.allSatisfy({ !replacedIndices.contains($0) }) else { continue }
@@ -543,13 +893,19 @@ extension VocabularyRescorer {
 
                         // Check similarity against ALL forms (canonical + aliases)
                         var bestSimilarity: Float = 0
+                        var matchedAlias: String?
                         for form in multiWordForms {
                             let similarity = Self.stringSimilarity(normalizedPhrase, form.normalized)
-                            bestSimilarity = max(bestSimilarity, similarity)
+                            if similarity > bestSimilarity {
+                                bestSimilarity = similarity
+                                matchedAlias = form.matchedAlias
+                            }
                         }
 
                         // Skip if already exact match to canonical (no replacement needed)
-                        if normalizedPhrase == normalizedCanonical {
+                        if Self.isCanonicalMatch(
+                            lexical: Self.lexicalPhrase(lexicalWords, spanIndices), canonicalKey: canonicalKey)
+                        {
                             continue
                         }
 
@@ -565,7 +921,7 @@ extension VocabularyRescorer {
                         // Use adaptive similarity threshold
                         let minSimilarityForSpan = requiredSimilarity(
                             minSimilarity: termMinSimilarity,
-                            spanLength: spanLength
+                            spanLength: max(2, spanLength)
                         )
                         if bestSimilarity < minSimilarityForSpan { continue }
 
@@ -576,28 +932,49 @@ extension VocabularyRescorer {
 
                         // Evaluate CTC match using shared helper
                         let matchCandidate = CTCMatchCandidate(
+                            origin: .termCentricMultiWord,
                             originalPhrase: tdtPhrase,
                             vocabTerm: vocabTerm,
+                            matchedAlias: matchedAlias,
                             vocabTokens: vocabTokens,
                             similarity: bestSimilarity,
                             spanLength: spanLength,
                             spanIndices: spanIndices,
+                            tokenRange: Self.tokenRange(for: spanIndices, in: wordTimings),
                             spanStartTime: spanStartTime,
                             spanEndTime: spanEndTime
                         )
 
+                        guard
+                            Self.preservesRecognizedSpans(
+                                matchCandidate, recognizedSpans: recognizedSpans, wordTimings: wordTimings)
+                        else { continue }
+
+                        // Stop at the exact scoring boundary, after all text safety guards.
+                        if candidateFound != nil {
+                            candidateFound = true
+                            return RescoreOutput(text: transcript, replacements: [], wasModified: false)
+                        }
                         let result = evaluateCTCMatch(
                             candidate: matchCandidate,
+                            wordTimings: wordTimings,
+                            recognizedSpans: recognizedSpans,
                             logProbs: logProbs,
                             frameDuration: frameDuration,
                             cbw: cbw,
                             marginSeconds: marginSeconds
+                        )
+                        let candidateID = Self.recordCandidateEvidence(
+                            candidate: matchCandidate,
+                            result: result,
+                            candidateEvidence: &candidateEvidence
                         )
 
                         if result.shouldReplace {
                             // Collect candidate instead of applying immediately
                             pendingReplacements.append(
                                 PendingReplacement(
+                                    candidateID: candidateID,
                                     candidate: matchCandidate,
                                     result: result,
                                     similarity: bestSimilarity
@@ -614,11 +991,11 @@ extension VocabularyRescorer {
                     guard !replacedIndices.contains(wordIdx) else { continue }
 
                     let tdtWord = timing.word
-                    let normalizedWord = Self.normalizeForSimilarity(tdtWord)
+                    let normalizedWord = normalizedWords[wordIdx]
                     guard !normalizedWord.isEmpty else { continue }
 
                     // Skip if already exact match to canonical (no replacement needed)
-                    if normalizedWord == normalizedCanonical {
+                    if Self.isCanonicalMatch(lexical: lexicalWords[wordIdx], canonicalKey: canonicalKey) {
                         continue
                     }
 
@@ -633,9 +1010,13 @@ extension VocabularyRescorer {
                     // Check similarity against ALL forms (single word)
                     var bestSimilarity: Float = 0
                     var matchedSpanLength = 1
+                    var matchedAlias: String?
                     for form in singleWordForms {
                         let similarity = Self.stringSimilarity(normalizedWord, form.normalized)
-                        bestSimilarity = max(bestSimilarity, similarity)
+                        if similarity > bestSimilarity {
+                            bestSimilarity = similarity
+                            matchedAlias = form.matchedAlias
+                        }
                     }
 
                     // COMPOUND WORD MATCHING: For single-word vocabulary terms, also try
@@ -648,11 +1029,11 @@ extension VocabularyRescorer {
                     // Pre-compute normalized adjacent words (only if needed)
                     let normalized2: String? =
                         (wordIdx + 1 < wordTimings.count && !replacedIndices.contains(wordIdx + 1))
-                        ? Self.normalizeForSimilarity(wordTimings[wordIdx + 1].word)
+                        ? normalizedWords[wordIdx + 1]
                         : nil
                     let normalized3: String? =
                         (wordIdx + 2 < wordTimings.count && !replacedIndices.contains(wordIdx + 2))
-                        ? Self.normalizeForSimilarity(wordTimings[wordIdx + 2].word)
+                        ? normalizedWords[wordIdx + 2]
                         : nil
 
                     // 2-word compound matching
@@ -668,7 +1049,7 @@ extension VocabularyRescorer {
                                 if concatSimilarity > bestSimilarity {
                                     bestSimilarity = concatSimilarity
                                     matchedSpanLength = 2
-
+                                    matchedAlias = form.matchedAlias
                                 }
                             }
                         }
@@ -690,7 +1071,7 @@ extension VocabularyRescorer {
                                 if concatSimilarity > bestSimilarity {
                                     bestSimilarity = concatSimilarity
                                     matchedSpanLength = 3
-
+                                    matchedAlias = form.matchedAlias
                                 }
                             }
                         }
@@ -715,13 +1096,14 @@ extension VocabularyRescorer {
                     // STOPWORD CHECKS
                     let spanWords =
                         matchedSpanLength >= 2
-                        ? (0..<matchedSpanLength).map { Self.normalizeForSimilarity(wordTimings[wordIdx + $0].word) }
+                        ? (0..<matchedSpanLength).map { normalizedWords[wordIdx + $0] }
                         : []
                     let (shouldSkipStopword, adjustedSimilarity) = checkStopwordRules(
                         normalizedWord: normalizedWord,
                         spanLength: matchedSpanLength,
                         spanWords: spanWords,
                         vocabTerm: vocabTerm,
+                        termForms: normalizedCurrentSet,
                         currentSimilarity: minSimilarityForSpan
                     )
                     if shouldSkipStopword { continue }
@@ -742,28 +1124,49 @@ extension VocabularyRescorer {
 
                     // Evaluate CTC match using shared helper
                     let matchCandidate = CTCMatchCandidate(
+                        origin: .termCentricSingleWord,
                         originalPhrase: originalPhrase,
                         vocabTerm: vocabTerm,
+                        matchedAlias: matchedAlias,
                         vocabTokens: vocabTokens,
                         similarity: bestSimilarity,
                         spanLength: matchedSpanLength,
                         spanIndices: spanIndices,
+                        tokenRange: Self.tokenRange(for: spanIndices, in: wordTimings),
                         spanStartTime: spanStartTime,
                         spanEndTime: spanEndTime
                     )
 
+                    guard
+                        Self.preservesRecognizedSpans(
+                            matchCandidate, recognizedSpans: recognizedSpans, wordTimings: wordTimings)
+                    else { continue }
+
+                    // Stop at the exact scoring boundary, after all text safety guards.
+                    if candidateFound != nil {
+                        candidateFound = true
+                        return RescoreOutput(text: transcript, replacements: [], wasModified: false)
+                    }
                     let result = evaluateCTCMatch(
                         candidate: matchCandidate,
+                        wordTimings: wordTimings,
+                        recognizedSpans: recognizedSpans,
                         logProbs: logProbs,
                         frameDuration: frameDuration,
                         cbw: cbw,
                         marginSeconds: marginSeconds
+                    )
+                    let candidateID = Self.recordCandidateEvidence(
+                        candidate: matchCandidate,
+                        result: result,
+                        candidateEvidence: &candidateEvidence
                     )
 
                     if result.shouldReplace {
                         // Collect candidate instead of applying immediately
                         pendingReplacements.append(
                             PendingReplacement(
+                                candidateID: candidateID,
                                 candidate: matchCandidate,
                                 result: result,
                                 similarity: bestSimilarity
@@ -805,7 +1208,9 @@ extension VocabularyRescorer {
                 cbw: cbw,
                 marginSeconds: marginSeconds,
                 vocabularyNormalizedSet: vocabularyNormalizedSet,
-                pendingReplacements: &pendingReplacements
+                recognizedSpans: recognizedSpans,
+                pendingReplacements: &pendingReplacements,
+                candidateEvidence: &candidateEvidence
             )
         }
 
@@ -814,7 +1219,8 @@ extension VocabularyRescorer {
             pendingReplacements: pendingReplacements,
             modifiedWords: &modifiedWords,
             replacedIndices: &replacedIndices,
-            replacements: &replacements
+            replacements: &replacements,
+            candidateEvidence: &candidateEvidence
         )
     }
 
@@ -841,7 +1247,9 @@ extension VocabularyRescorer {
         cbw: Float,
         marginSeconds: Double,
         vocabularyNormalizedSet: Set<String>,
-        pendingReplacements: inout [PendingReplacement]
+        recognizedSpans: RecognizedVocabularySpans,
+        pendingReplacements: inout [PendingReplacement],
+        candidateEvidence: inout CandidateEvidenceCollector?
     ) {
         let result = spotter.spotKeywordsFromLogProbs(
             logProbs: logProbs,
@@ -894,10 +1302,11 @@ extension VocabularyRescorer {
                 continue
             }
 
-            // If the TDT phrase already equals the canonical (or an
-            // alias), there's nothing to replace.
-            let normalizedCanonical = Self.normalizeForSimilarity(vocabTerm)
-            if normalizedPhrase == normalizedCanonical { continue }
+            // A span that spells the canonical has nothing to replace, and one
+            // that equals an alias is left to the term-centric pass (which skips
+            // terms whose multi-word forms all have five or more words), so the
+            // stopword guard below never sees a term form (#1115).
+            if Self.isCanonicalMatch(originalPhrase, canonical: vocabTerm) { continue }
             if normalizedCurrentSet.contains(normalizedPhrase) { continue }
 
             guard let vocabTokens = term.ctcTokenIds ?? term.tokenIds, !vocabTokens.isEmpty else {
@@ -924,8 +1333,13 @@ extension VocabularyRescorer {
 
             // Compute similarity (best over canonical + aliases).
             var bestSimilarity: Float = 0
+            var matchedAlias: String?
             for form in normalizedForms {
-                bestSimilarity = max(bestSimilarity, Self.stringSimilarity(normalizedPhrase, form.normalized))
+                let similarity = Self.stringSimilarity(normalizedPhrase, form.normalized)
+                if similarity > bestSimilarity {
+                    bestSimilarity = similarity
+                    matchedAlias = form.matchedAlias
+                }
             }
 
             // SIMILARITY FLOOR for the acoustic rescue path. The spotter
@@ -953,22 +1367,36 @@ extension VocabularyRescorer {
             let firstIdx = span.first!
             let lastIdx = span.last!
             let candidate = CTCMatchCandidate(
+                origin: .spotterRescue,
                 originalPhrase: originalPhrase,
                 vocabTerm: vocabTerm,
+                matchedAlias: matchedAlias,
                 vocabTokens: vocabTokens,
                 similarity: bestSimilarity,
                 spanLength: span.count,
                 spanIndices: span,
+                tokenRange: Self.tokenRange(for: span, in: wordTimings),
                 spanStartTime: wordTimings[firstIdx].startTime,
                 spanEndTime: wordTimings[lastIdx].endTime
             )
 
+            guard
+                Self.preservesRecognizedSpans(
+                    candidate, recognizedSpans: recognizedSpans, wordTimings: wordTimings)
+            else { continue }
             let evalResult = evaluateCTCMatch(
                 candidate: candidate,
+                wordTimings: wordTimings,
+                recognizedSpans: recognizedSpans,
                 logProbs: logProbs,
                 frameDuration: frameDuration,
                 cbw: cbw,
                 marginSeconds: marginSeconds
+            )
+            let candidateID = Self.recordCandidateEvidence(
+                candidate: candidate,
+                result: evalResult,
+                candidateEvidence: &candidateEvidence
             )
             guard evalResult.shouldReplace else { continue }
 
@@ -980,6 +1408,7 @@ extension VocabularyRescorer {
 
             pendingReplacements.append(
                 PendingReplacement(
+                    candidateID: candidateID,
                     candidate: candidate,
                     result: evalResult,
                     similarity: bestSimilarity
@@ -988,14 +1417,53 @@ extension VocabularyRescorer {
         }
     }
 
+    /// How far (seconds, detection centre to word centre) the nearest-word
+    /// fallback may reach when no TDT word overlaps a spotter detection.
+    /// Unbounded, a spurious low-score detection in the first 0.5 s of a
+    /// window snapped onto whatever word was nearest — `Hey` 0.68 s away on
+    /// one machine, `validate` on another (#899). Half a second covers the
+    /// CTC-vs-TDT timestamp skew a near miss can have; the session's search
+    /// margin is the same value.
+    static let spotterRescueFallbackRadiusSeconds: Double = 0.5
+
+    /// The word whose centre is closest to `center`, and how far it is. Pure,
+    /// so the fallback bound can be unit-tested without a rescorer.
+    static func nearestWord(
+        in wordTimings: [WordTiming], toCenter center: Double
+    ) -> (index: Int, delta: Double)? {
+        var best: (index: Int, delta: Double)?
+        for (idx, w) in wordTimings.enumerated() {
+            let delta = abs((w.startTime + w.endTime) / 2.0 - center)
+            if best == nil || delta < best!.delta {
+                best = (idx, delta)
+            }
+        }
+        return best
+    }
+
+    /// The bounded-fallback decision on its own: the nearest word's index when
+    /// it lies within `radius` seconds of `center`, nil otherwise (#899).
+    static func fallbackWordIndex(
+        in wordTimings: [WordTiming], toCenter center: Double,
+        radius: Double = spotterRescueFallbackRadiusSeconds
+    ) -> Int? {
+        guard let nearest = nearestWord(in: wordTimings, toCenter: center), nearest.delta <= radius else {
+            return nil
+        }
+        return nearest.index
+    }
+
     /// Find the indices of TDT words whose [startTime, endTime] window
     /// overlaps the supplied detection range. Returns at most a small
     /// contiguous run; non-contiguous overlaps are reduced to the run
-    /// containing the time-center of the detection.
+    /// containing the time-center of the detection. With no overlap, the
+    /// nearest word is used only if it lies within `fallbackRadius` of the
+    /// detection centre; otherwise the detection maps to nothing.
     private func wordIndices(
         in wordTimings: [WordTiming],
         overlapping start: Double,
-        end: Double
+        end: Double,
+        fallbackRadius: Double = spotterRescueFallbackRadiusSeconds
     ) -> [Int] {
         guard !wordTimings.isEmpty, start < end else { return [] }
 
@@ -1006,19 +1474,23 @@ extension VocabularyRescorer {
             overlapping.append(idx)
         }
         if overlapping.isEmpty {
-            // Fall back to nearest word to the detection center.
+            // Fall back to the nearest word to the detection centre, bounded.
             let center = (start + end) / 2.0
-            var bestIdx = 0
-            var bestDelta = Double.infinity
-            for (idx, w) in wordTimings.enumerated() {
-                let mid = (w.startTime + w.endTime) / 2.0
-                let delta = abs(mid - center)
-                if delta < bestDelta {
-                    bestDelta = delta
-                    bestIdx = idx
-                }
+            let nearest = Self.nearestWord(in: wordTimings, toCenter: center)
+            guard let nearest else { return [] }
+            guard nearest.delta <= fallbackRadius else {
+                debugLog(
+                    String(
+                        format:
+                            "  [SPOTTER-RESCUE] detection %.2f–%.2fs overlaps no word; nearest '%@' is %.2fs away (> %.2fs), skipped",
+                        start, end, wordTimings[nearest.index].word, nearest.delta, fallbackRadius))
+                return []
             }
-            return [bestIdx]
+            debugLog(
+                String(
+                    format: "  [SPOTTER-RESCUE] detection %.2f–%.2fs overlaps no word; using nearest '%@' (%.2fs away)",
+                    start, end, wordTimings[nearest.index].word, nearest.delta))
+            return [nearest.index]
         }
         // Ensure contiguity (consecutive indices).
         var contiguous: [Int] = [overlapping[0]]

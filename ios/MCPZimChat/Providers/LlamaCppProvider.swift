@@ -2,7 +2,7 @@
 //
 // LlamaCppProvider — ModelProvider conformance that runs GGUF
 // models via the llama.cpp C API (vendored as Prism ML's
-// `prism-b9591` XCFramework, exposed through the
+// `prism-b12232-f702476` XCFramework, exposed through the
 // LocalPackages/llama.cpp-swift wrapper → `import LlamaCppSwift`).
 //
 // Why a direct-to-C provider instead of a Swift wrapper:
@@ -43,6 +43,13 @@ public struct LlamaPrefixCacheResult: Sendable {
 }
 
 public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
+
+    public struct BundledLoRA: Sendable {
+        let resourceName: String
+        let scale: Float
+
+        var cacheKey: String { "\(resourceName):\(scale)" }
+    }
 
     // MARK: - ModelProvider conformance
 
@@ -101,6 +108,7 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
     /// default; the Mac evaluator supplies a fixed seed so paired A/B runs
     /// compare retrieval strategies rather than different random draws.
     public let samplingSeed: UInt32
+    public let bundledLoRA: BundledLoRA?
 
     // MARK: - State + llama.cpp handles
 
@@ -203,6 +211,7 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
         kvCacheType: LlamaKVCacheType = .q8_0,
         samplingProfile: GenerationSamplingProfile? = nil,
         samplingSeed: UInt32 = 0xFFFF_FFFF,
+        bundledLoRA: BundledLoRA? = nil,
         template: any ModelTemplate = Gemma3Template()
     ) {
         self.id = id
@@ -218,6 +227,7 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
         self.kvCacheType = kvCacheType
         self.samplingProfile = samplingProfile
         self.samplingSeed = samplingSeed
+        self.bundledLoRA = bundledLoRA
         self.template = template
         // One-time global init. Safe to call repeatedly per
         // llama.cpp docs; the backend keeps a refcount.
@@ -607,11 +617,19 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
     private func openModel(at path: URL) throws {
         modelLock.lock()
         defer { modelLock.unlock() }
-        if let c = ctx { llama_free(c); ctx = nil }
-        if let m = model { llama_model_free(m); model = nil }
-        vocab = nil
-        cachedTokens = []
-        recoveryCheckpoint = nil
+        closeModelLocked()
+
+        let adapterURL: URL?
+        if let bundledLoRA {
+            guard let url = Bundle.main.url(
+                forResource: bundledLoRA.resourceName, withExtension: "gguf")
+            else {
+                throw LlamaCppError.custom("Missing bundled model adapter: \(bundledLoRA.resourceName).gguf")
+            }
+            adapterURL = url
+        } else {
+            adapterURL = nil
+        }
 
         // Model
         var mp = llama_model_default_params()
@@ -646,13 +664,21 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
         cp.offload_kqv = true
         LogArchive.shared.trace("openModel: init context · n_ctx=\(cp.n_ctx) · kv=\(kvCacheType.rawValue) · fa=\(cp.flash_attn_type) · swa_full=\(cp.swa_full)")
         guard let c = llama_init_from_model(m, cp) else {
-            llama_model_free(m)
-            self.model = nil
-            self.vocab = nil
-            self.cachedTokens = []
+            closeModelLocked()
             throw LlamaCppError.custom("llama_init_from_model failed")
         }
         self.ctx = c
+        if let bundledLoRA, let adapterURL {
+            // llama.cpp owns the adapter through the model. Freeing the
+            // context first lets llama_model_free release the adapter safely.
+            var adapter = llama_adapter_lora_init(m, adapterURL.path)
+            var scale = bundledLoRA.scale
+            guard adapter != nil, llama_set_adapters_lora(c, &adapter, 1, &scale) == 0 else {
+                closeModelLocked()
+                throw LlamaCppError.custom("Could not activate model adapter: \(adapterURL.lastPathComponent)")
+            }
+            debug("activated LoRA · \(adapterURL.lastPathComponent) · scale=\(scale)")
+        }
         log.notice("loaded \(self.ggufFilename, privacy: .public) · n_ctx=\(cp.n_ctx) kv=\(self.kvCacheType.rawValue, privacy: .public) fa=on swa_full=false")
         debug("loaded context · n_ctx=\(cp.n_ctx) · kv=\(kvCacheType.rawValue) · flash-attn=on · swa-full=false · prefill-batch=\(generationPrefillBatchSize) · recovery=\(recoveryCheckpointEnabled) · recovery-flags=\(recoveryFlags)")
     }
@@ -660,12 +686,16 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
     public func unload() async {
         modelLock.lock()
         defer { modelLock.unlock() }
+        closeModelLocked()
+        set(.notLoaded)
+    }
+
+    private func closeModelLocked() {
         if let c = ctx { llama_free(c); ctx = nil }
         if let m = model { llama_model_free(m); model = nil }
         vocab = nil
         cachedTokens = []
         recoveryCheckpoint = nil
-        set(.notLoaded)
     }
 
     /// Exact token count using the loaded model's tokenizer. ChatSession uses
@@ -1236,7 +1266,7 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
             llama_sampler_chain_add(sp, llama_sampler_init_greedy())
         } else {
             if presencePenalty != 0 {
-                // Since b10816 (pinned Prism b12220) this takes n_vocab and an
+                // Since b10816 (pinned Prism b12232) this takes n_vocab and an
                 // explicit history size; the full context window matches the
                 // old `-1` ("whole context") behaviour.
                 llama_sampler_chain_add(sp, llama_sampler_init_penalties(

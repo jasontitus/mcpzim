@@ -33,6 +33,38 @@ public enum StreamingSpeechPolicy {
     /// characters can start speech sooner; prose without punctuation is
     /// softly wrapped at a word boundary once it reaches `maximumClause`.
     /// Completed replies use the same cap when clause splitting is enabled.
+    /// Where speech should continue after the reply text changed under it.
+    /// Streaming normally appends, but some turns REPLACE the text — a
+    /// narrate pass-through swaps a spoken model preamble ("Let me read
+    /// that…") for the article body. Keeping the old character offset then
+    /// skipped the article's opening. Small rewrites of the already-spoken
+    /// tail (markdown closing, reasoning scrubs) are not replacements and
+    /// keep the offset, so nothing is repeated.
+    ///
+    /// - Returns: the offset into `current` to continue from.
+    public static func resumeOffset(
+        dispatched: String, current: String, rewriteSlack: Int = 24
+    ) -> Int {
+        guard !dispatched.isEmpty else { return 0 }
+        var common = 0
+        for (a, b) in zip(dispatched, current) {
+            guard a == b else { break }
+            common += 1
+        }
+        // Short spoken preambles get proportionally less slack, so a fully
+        // replaced "Let me read that." is still recognized as replaced.
+        let slack = min(rewriteSlack, dispatched.count / 4)
+        if common >= dispatched.count - slack {
+            return min(dispatched.count, current.count)
+        }
+        // Resume only at a word boundary of the shared opening: "Let me…"
+        // replaced by "La Révolution…" shares one letter, not a word.
+        let shared = Array(current.prefix(common))
+        var boundary = common
+        while boundary > 0, !shared[boundary - 1].isWhitespace { boundary -= 1 }
+        return boundary
+    }
+
     public static func takeSpeakablePrefix(
         _ text: String,
         generating: Bool,
@@ -217,11 +249,26 @@ public enum StreamingSpeechPolicy {
         while start > 0, !chars[start - 1].isWhitespace {
             start -= 1
         }
+        // A markdown list marker ("1." at the start of a line) is not a
+        // sentence: splitting there spoke "Options: 1." as one utterance
+        // and left the marker on the wrong side of the chunk boundary.
+        if start == 0 || chars[start - 1] == "\n",
+           (2...3).contains(periodIndex - start + 1),
+           chars[start..<periodIndex].allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return true
+        }
+        // "(c. 1500" / "(b. 1950": an opening bracket is not part of the word.
+        while start < periodIndex, "([\"'“‘".contains(chars[start]) {
+            start += 1
+        }
         let token = String(chars[start...periodIndex]).lowercased()
         let common: Set<String> = [
             "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.",
             "st.", "vs.", "etc.", "e.g.", "i.e.", "u.s.", "u.k.",
-            "a.m.", "p.m."
+            "a.m.", "p.m.",
+            // Wikipedia date abbreviations. SpeechTextNormalizer expands
+            // them ("circa", "B C"), so a chunk must not end on one.
+            "ca.", "fl.", "approx.", "b.c.", "a.d.", "c.e.", "b.c.e.",
         ]
         if common.contains(token) { return true }
         return token.count == 2 && token.first?.isLetter == true

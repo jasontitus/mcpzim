@@ -1,19 +1,37 @@
 @preconcurrency import AVFoundation
 import Foundation
 import OSLog
-import os
 
 public struct AudioSourceFactory {
     private let logger = AppLogger(category: "AudioSourceFactory")
 
     public init() {}
 
+    /// - Parameters:
+    ///   - url: Audio file to convert
+    ///   - targetSampleRate: Sample rate of the mono Float32 samples written to disk
+    ///   - resamplerQuality: Resampler for the conversion; use the same one as
+    ///     any `AudioConverter` whose samples must match these
     public func makeDiskBackedSource(
         from url: URL,
-        targetSampleRate: Int
+        targetSampleRate: Int,
+        resamplerQuality: AudioConverter.ResamplerQuality = .balanced
     ) throws -> (source: DiskBackedAudioSampleSource, loadDuration: TimeInterval) {
         do {
             let startTime = Date()
+
+            // A 16-bit mono wav already at the target rate is read in place —
+            // no conversion pass, no temporary copy — so a day of audio opens
+            // in the time it takes to map the file.
+            if url.pathExtension.lowercased() == "wav" {
+                let mapped = try Data(contentsOf: url, options: [.mappedIfSafe])
+                if let layout = PcmWavLayout.parse(mapped, sampleRate: targetSampleRate) {
+                    logger.debug("Mapped PCM wav in place: \(layout.sampleCount) samples")
+                    let source = DiskBackedAudioSampleSource(
+                        pcm16MappedWav: mapped, dataOffset: layout.dataOffset, sampleCount: layout.sampleCount)
+                    return (source, Date().timeIntervalSince(startTime))
+                }
+            }
 
             let audioFile = try AVAudioFile(forReading: url)
             let inputFormat = audioFile.processingFormat
@@ -34,22 +52,20 @@ public struct AudioSourceFactory {
                 try? handle.close()
             }
 
-            guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-                throw AudioSourceError.processingFailed(
-                    "Unsupported audio format \(inputFormat); failed to create converter")
-            }
-
             logger.debug(
                 "Streaming conversion \(inputFormat.sampleRate)Hz×\(inputFormat.channelCount)ch → \(targetFormat.sampleRate)Hz×\(targetFormat.channelCount)ch"
             )
 
-            let totalSamples: Int
+            // The same conversion resampleAudioFile runs, so transcribe(url)
+            // and transcribe(samples) see the same samples (#1112).
+            var totalSamples = 0
             do {
-                totalSamples = try streamConvert(
-                    audioFile: audioFile,
-                    converter: converter,
-                    handle: handle
-                )
+                try AudioConverter(targetFormat: targetFormat, resamplerQuality: resamplerQuality).convertFile(
+                    audioFile
+                ) { chunk in
+                    try handle.write(contentsOf: Data(buffer: chunk))
+                    totalSamples += chunk.count
+                }
             } catch {
                 logger.error("Streaming conversion failed before file mapping: \(error.localizedDescription)")
                 throw error
@@ -90,113 +106,6 @@ public struct AudioSourceFactory {
         let identifier = UUID().uuidString
         return tempDirectory.appendingPathComponent("fluidaudio-streaming-\(identifier).raw")
     }
-
-    private func streamConvert(
-        audioFile: AVAudioFile,
-        converter: AVAudioConverter,
-        handle: FileHandle
-    ) throws -> Int {
-        let inputFormat = audioFile.processingFormat
-        let targetFormat = converter.outputFormat
-
-        let inputCapacity: AVAudioFrameCount = 16_384
-        guard
-            let inputBuffer = AVAudioPCMBuffer(
-                pcmFormat: inputFormat,
-                frameCapacity: inputCapacity
-            )
-        else {
-            throw AudioSourceError.failedToAllocateBuffer("Input", requestedFrames: Int(inputCapacity))
-        }
-
-        let estimatedOutputFrames = AVAudioFrameCount(
-            (Double(inputCapacity) * targetFormat.sampleRate / inputFormat.sampleRate).rounded(.up)
-        )
-        guard
-            let outputBuffer = AVAudioPCMBuffer(
-                pcmFormat: targetFormat,
-                frameCapacity: max(1024, estimatedOutputFrames)
-            )
-        else {
-            throw AudioSourceError.failedToAllocateBuffer("Output", requestedFrames: Int(estimatedOutputFrames))
-        }
-
-        var totalSamples = 0
-        let inputComplete = OSAllocatedUnfairLock(initialState: false)
-        let readError = OSAllocatedUnfairLock<Error?>(initialState: nil)
-
-        // Buffer is only accessed synchronously by AVAudioConverter's input block callback
-        nonisolated(unsafe) let capturedInputBuffer = inputBuffer
-
-        let inputBlock: AVAudioConverterInputBlock = { _, status in
-            if inputComplete.withLock({ $0 }) {
-                status.pointee = .endOfStream
-                return nil
-            }
-
-            do {
-                let remainingFrames = AVAudioFrameCount(audioFile.length - audioFile.framePosition)
-                let framesToRead = min(inputCapacity, remainingFrames)
-                if framesToRead > 0 {
-                    try audioFile.read(into: capturedInputBuffer, frameCount: framesToRead)
-                } else {
-                    capturedInputBuffer.frameLength = 0
-                }
-            } catch {
-                readError.withLock { $0 = error }
-                capturedInputBuffer.frameLength = 0
-            }
-
-            guard capturedInputBuffer.frameLength > 0 else {
-                inputComplete.withLock { $0 = true }
-                status.pointee = .endOfStream
-                return nil
-            }
-
-            status.pointee = .haveData
-            return capturedInputBuffer
-        }
-
-        while true {
-            outputBuffer.frameLength = 0
-            var conversionError: NSError?
-            let status = converter.convert(
-                to: outputBuffer,
-                error: &conversionError,
-                withInputFrom: inputBlock
-            )
-
-            if let conversionError {
-                throw AudioSourceError.processingFailed(
-                    "Audio conversion failed: \(conversionError.localizedDescription)"
-                )
-            }
-
-            if let error = readError.withLock({ $0 }) {
-                throw AudioSourceError.processingFailed(
-                    "Failed while reading audio: \(error.localizedDescription)"
-                )
-            }
-
-            let producedFrames = Int(outputBuffer.frameLength)
-            if producedFrames > 0 {
-                guard let channelData = outputBuffer.floatChannelData?.pointee else {
-                    throw AudioSourceError.processingFailed("Missing channel data during conversion")
-                }
-                let byteCount = producedFrames * MemoryLayout<Float>.stride
-                let baseAddress = UnsafeRawPointer(channelData)
-                let data = Data(bytes: baseAddress, count: byteCount)
-                try handle.write(contentsOf: data)
-                totalSamples += producedFrames
-            }
-
-            if status == .endOfStream {
-                break
-            }
-        }
-
-        return totalSamples
-    }
 }
 
 public enum AudioSourceError: Error, LocalizedError {
@@ -207,11 +116,5 @@ public enum AudioSourceError: Error, LocalizedError {
         case .processingFailed(let message):
             return "Processing failed: \(message)"
         }
-    }
-}
-
-extension AudioSourceError {
-    fileprivate static func failedToAllocateBuffer(_ name: String, requestedFrames: Int) -> AudioSourceError {
-        .processingFailed("Failed to allocate \(name.lowercased()) buffer (\(requestedFrames) frames)")
     }
 }

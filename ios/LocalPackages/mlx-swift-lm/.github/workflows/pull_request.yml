@@ -1,6 +1,8 @@
 name: Build and Test
 
-on: pull_request
+on:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,12 +32,12 @@ jobs:
         id: swift-format
         shell: sh
         run: |
-          cd /tmp
-          LATEST_TAG=$(curl -s https://api.github.com/repos/swiftlang/swift-format/releases/latest | \
-            grep '"tag_name":' | \
-            sed -E 's/.*"([^"]+)".*/\1/')
-          echo "swift-format $LATEST_TAG"
-          echo "SWIFT_FORMAT_VERSION=$LATEST_TAG" >> $GITHUB_OUTPUT
+          # Pinned instead of releases/latest: a new swift-format release can
+          # change formatting rules and reformat files no PR touched, turning
+          # the whole-repo `pre-commit run --all` red on every open PR at once.
+          # Bump this deliberately (with the matching reformat) rather than
+          # tracking latest. 603.0.0 is what `latest` resolved to at pin time.
+          echo "SWIFT_FORMAT_VERSION=603.0.0" >> $GITHUB_OUTPUT
 
       - name: Cache swift-format build
         uses: actions/cache@v4
@@ -69,44 +71,79 @@ jobs:
         run: |
           pre-commit run --all || (echo "Style checks failed, please install pre-commit and run pre-commit run --all and push the change"; echo ""; git --no-pager diff; exit 1)
 
-  docs:
-    needs: lint
+  # Runs the tests for .github/scripts/ci-state.js, which picks the CI state
+  # labels. Node has a built-in test runner, so this job needs no install step.
+  #
+  # A pull request runs its own copy of these tests and can weaken them. That
+  # cannot change the labels, because ci-state.yml runs the script from a
+  # repository branch, not from the pull request. This job makes a change to
+  # either file turn the check red.
+  ci_state_script:
     if: github.repository == 'ml-explore/mlx-swift-lm'
-    runs-on: [self-hosted, macos]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: recursive
+      # This number must equal CONTRACT in .github/scripts/ci-state.js on the
+      # default branch, not in this branch's copy. If you rename a step, change
+      # both numbers in one commit. Keep this step first: a failure in any other
+      # step then cannot stop it running.
+      - name: "Contract: 1"
+        shell: bash
+        run: echo "CI state contract 1"
 
-      - name: Verify documentation
-        run: scripts/verify-docs.sh
+      - uses: actions/checkout@v6
+
+      - name: Test the CI state classifier
+        shell: bash
+        run: |
+          node --version
+          node --test .github/scripts/ci-state.test.js
 
   mac_build_and_test:
     needs: lint
     if: github.repository == 'ml-explore/mlx-swift-lm'
     runs-on: [self-hosted, macos]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode-latest.app/Contents/Developer
+      # xcodebuild does not forward DEVELOPER_DIR to xctest. MLX's CPU JIT runs g++
+      # from inside the tests, so pass it with the TEST_RUNNER_ prefix.
+      TEST_RUNNER_DEVELOPER_DIR: /Applications/Xcode-latest.app/Contents/Developer
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
 
-      - name: Verify MetalToolchain installed
+      - name: Xcode and Swift versions
+        shell: sh
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+          swift --version
+          ls -l /Applications/Xcode-latest.app
+          ls /Applications | grep -i xcode
+
+      - name: "Infra: verify MetalToolchain installed"
         shell: bash
         run: xcodebuild -showComponent MetalToolchain
+
+      - name: Verify documentation
+        run: scripts/verify-docs.sh
 
       - name: Build (Xcode, macOS)
         shell: sh
         run: |
-          xcodebuild -version
-          xcrun --show-sdk-build-version
-          swift --version
           rm -rf ~/Library/Developer/Xcode/DerivedData/*
-          xcodebuild build-for-testing -scheme mlx-swift-lm-Package -destination 'platform=macOS'
+          xcodebuild build-for-testing -skipPackagePluginValidation -scheme mlx-swift-lm-Package -destination 'platform=macOS'
 
       - name: Run Tests (Xcode, macOS)
         shell: sh
         run: |
-          xcrun xctest ~/Library/Developer/Xcode/DerivedData/mlx-swift-lm-*/Build/Products/Debug/MLXLMTests.xctest
+          # Keep the result bundle outside the package root. xcodebuild re-resolves
+          # the package graph when files there change, and the resolve can crash it.
+          rm -rf "$RUNNER_TEMP/MLXSwiftLMTests.xcresult"
+          xcodebuild test -skipPackagePluginValidation -scheme mlx-swift-lm-Package \
+            -destination 'platform=macOS' -resultBundlePath "$RUNNER_TEMP/MLXSwiftLMTests.xcresult"
 
       - name: Upload test results
         if: failure()
@@ -114,7 +151,6 @@ jobs:
         with:
           name: test-results
           path: |
-            ~/Library/Developer/Xcode/DerivedData/**/Logs/Test/*.xcresult
-            /Users/runner/Library/Developer/Xcode/DerivedData/**/Logs/Test/*.xcresult
+            ${{ runner.temp }}/MLXSwiftLMTests.xcresult
             ~/Library/Logs/DiagnosticReports/*
           retention-days: 7

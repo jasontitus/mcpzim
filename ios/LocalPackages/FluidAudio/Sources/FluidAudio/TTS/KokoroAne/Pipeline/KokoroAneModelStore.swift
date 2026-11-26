@@ -1,14 +1,19 @@
+#if TTS
 @preconcurrency import CoreML
 import Foundation
 
 /// Per-stage compute-unit assignment for the laishere chain.
 ///
-/// Default placement: all stages on `cpuAndNeuralEngine` EXCEPT the tail
-/// (iSTFT) on `cpuAndGPU`. This is the only routing that runs on every Apple
-/// Silicon generation: the prosody RNN crashes the GPU MPSGraph JIT
-/// (`GPURNNOps`) on M5/macOS 26.5 if placed on `all`, and the tail iSTFT
-/// crashes `libBNNS` if placed on CPU/ANE — so the RNN-bearing stages stay on
-/// ANE while the iSTFT goes to the GPU. See #667.
+/// Default placement (OS 26 and earlier): all stages on `cpuAndNeuralEngine`
+/// EXCEPT noise + tail (iSTFT) on `cpuAndGPU`. This is the only routing that
+/// runs on every Apple Silicon generation there: the prosody RNN crashes the
+/// GPU MPSGraph JIT (`GPURNNOps`) on M5/macOS 26.5 if placed on `all`, and
+/// the tail iSTFT crashes `libBNNS` if placed on CPU/ANE — so the RNN-bearing
+/// stages stay on ANE while the iSTFT goes to the GPU. See #667.
+///
+/// On OS 27+ the GPU stages themselves abort in MPSGraph under CoreML
+/// (#843), so the default swaps noise + tail to `.cpuOnly` — see
+/// ``aneTailCpu``.
 ///
 /// (The earlier "Prosody/Noise/Tail on `all`" placement matched laishere's
 /// iOSDemo and ran fine on M2, but crashes by default on M5. The tail was
@@ -46,12 +51,24 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
         self.tail = tail
     }
 
-    /// Default — RNN stages on ANE, Noise + tail iSTFT on GPU (both are
-    /// fp32-only graphs the ANE cannot take). Runs on M2 + M5 (the old
-    /// `all`-placement default crashed on M5/macOS 26.5). See #667 and the
-    /// `noise:` parameter note above.
-    /// Identical to ``aneTailGpu``.
-    public static let `default` = KokoroAneComputeUnits()
+    /// Default — OS-dependent. On OS 26 and earlier: RNN stages on ANE,
+    /// noise + tail iSTFT on GPU (both are fp32-only graphs the ANE cannot
+    /// take); identical to ``aneTailGpu``. See #667 and the `noise:`
+    /// parameter note above.
+    ///
+    /// On OS 27+: identical to ``aneTailCpu`` — the GPU stages abort
+    /// intermittently inside MPSGraph under CoreML on the 27 line (#843,
+    /// FB24243070), so noise + tail move to `.cpuOnly`. That route is not
+    /// known to be safe either (#889); `KokoroAneManager.initialize()` logs
+    /// the advisory on the 27 line.
+    public static var `default`: KokoroAneComputeUnits {
+        defaultUnits(for: ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
+    /// Testable seam for the OS-conditional ``default``.
+    static func defaultUnits(for version: OperatingSystemVersion) -> KokoroAneComputeUnits {
+        version.majorVersion >= 27 ? .aneTailCpu : .aneTailGpu
+    }
 
     /// CPU+GPU only (skip ANE entirely). Useful for a baseline / debugging.
     public static let cpuAndGpu = KokoroAneComputeUnits(
@@ -97,6 +114,21 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
         tail: .cpuAndGPU
     )
 
+    /// OS 27 default: like ``aneTailGpu`` but noise + tail on `.cpuOnly`,
+    /// so Metal is never invoked. On the 27 line the GPU stages abort
+    /// intermittently inside MPSGraph under CoreML (uncatchable in-process
+    /// abort, #843, FB24243070). This route is the lesser evil, not a safe
+    /// one: on iOS 27.0 it has crashed in libBNNS (`vadd_fp16_sme_internal`
+    /// SIGSEGV, ~54 min into a session, #889), so the 26.x libBNNS class is
+    /// not confined to 26.x. Short-run field validation on iPadOS 27.0 showed
+    /// imperceptible perf cost; long sessions are the open risk.
+    public static let aneTailCpu = KokoroAneComputeUnits(
+        albert: .cpuAndNeuralEngine, postAlbert: .cpuAndNeuralEngine,
+        alignment: .cpuAndNeuralEngine, prosody: .cpuAndNeuralEngine,
+        noise: .cpuOnly, vocoder: .cpuAndNeuralEngine,
+        tail: .cpuOnly
+    )
+
     /// Build a configuration from a generic preset (used by the
     /// `tts-benchmark` CLI so a single flag maps cleanly across
     /// backends).
@@ -136,25 +168,47 @@ public actor KokoroAneModelStore {
 
     private let logger = AppLogger(category: "KokoroAneModelStore")
 
+    /// Runtime architecture selected when the store is created.
+    public nonisolated let version: KokoroAneVersion
+    private var v3Pipeline: KokoroAneV3Pipeline?
+    private var loadingTask: Task<Void, Error>?
     private var models: [KokoroAneStage: MLModel] = [:]
     private var vocab: KokoroAneVocab?
     private var voicePacks: [String: KokoroAneVoicePack] = [:]
     private var repoDirectory: URL?
     private var mandarinG2P: MandarinG2P?
+    private var japaneseG2P: JapaneseG2P?
+    private var frenchG2P: FrenchG2P?
+    private var spanishLexiconCache: KokoroAneLexicon?
+    private var spanishLexiconRetryAfter: Date?
+    static let lexiconRetryInterval: TimeInterval = 300
     private var mandarinCustomLexicon: MandarinCustomLexicon = .empty
 
-    private let directory: URL?
+    /// Models root every asset of this store resolves under (`nil` = the
+    /// default TTS cache root).
+    public nonisolated let directory: URL?
     private let computeUnits: KokoroAneComputeUnits
     private let variant: KokoroAneVariant
+    private let vocoderPrecision: KokoroAneVocoderPrecision
 
     public init(
         directory: URL? = nil,
         computeUnits: KokoroAneComputeUnits = .default,
-        variant: KokoroAneVariant = .english
+        variant: KokoroAneVariant = .english,
+        version: KokoroAneVersion = .legacy,
+        vocoderPrecision: KokoroAneVocoderPrecision = .float16
     ) {
+        self.version = version
         self.directory = directory
         self.computeUnits = computeUnits
         self.variant = variant
+        self.vocoderPrecision = vocoderPrecision
+    }
+
+    /// Bundle a legacy stage loads from: the opt-in fp32 Vocoder replaces the
+    /// default one (#1135); every other stage uses ``KokoroAneStage/bundleName``.
+    static func bundleName(for stage: KokoroAneStage, vocoderPrecision: KokoroAneVocoderPrecision) -> String {
+        stage == .vocoder && vocoderPrecision == .float32 ? ModelNames.KokoroAne.vocoderFloat32 : stage.bundleName
     }
 
     /// Download (if missing), load all 7 mlmodelcs, parse vocab + default voice.
@@ -164,19 +218,59 @@ public actor KokoroAneModelStore {
     /// retryable: if any stage throws, `self.models` stays empty and the next
     /// call retries from scratch instead of returning early on a partial state.
     public func loadIfNeeded() async throws {
-        guard models.isEmpty else { return }
+        guard !isLoaded else { return }
+        if let task = loadingTask { return try await task.value }
+        let task = Task { try await self.loadModels() }
+        loadingTask = task
+        defer { loadingTask = nil }
+        try await task.value
+    }
+
+    private func loadModels() async throws {
+        if version == .v3 {
+            guard #available(macOS 15, iOS 18, tvOS 18, *) else {
+                throw KokoroAneError.inputProcessingFailed("ANE-v3 requires macOS 15 / iOS 18 or newer")
+            }
+            try KokoroAneV3Assets.validateVariant(variant)
+            guard vocoderPrecision == .float16 else {
+                throw KokoroAneError.inputProcessingFailed("ANE-v3 does not support the fp32 vocoder yet (#1135)")
+            }
+            guard [.default, .aneTailGpu, .aneTailCpu].contains(computeUnits) else {
+                throw KokoroAneError.inputProcessingFailed(
+                    "ANE-v3 supports the default, aneTailGpu or aneTailCpu routing only")
+            }
+            let root = try await KokoroAneV3Assets.ensure(
+                variant: variant, directory: directory,
+                fastVocoder: KokoroAneV3Pipeline.usesFastVocoder(computeUnits))
+            let loadedVocab = try KokoroAneVocab.load(from: root.appendingPathComponent("vocab.json"))
+            let voiceURL = try await KokoroAneV3Assets.ensureVoice(variant.defaultVoice, variant: variant, root: root)
+            let defaultPack = try KokoroAneVoicePack.load(from: voiceURL)
+            let pipeline = try KokoroAneV3Pipeline(
+                baseDirectory: root.appendingPathComponent("base"),
+                fastDirectory: root.appendingPathComponent("fast"),
+                decoderDirectory: root.appendingPathComponent("decoder"),
+                computeUnits: computeUnits)
+            try Task.checkCancellation()
+            v3Pipeline = pipeline
+            vocab = loadedVocab
+            voicePacks[variant.defaultVoice] = defaultPack
+            repoDirectory = root
+            return
+        }
 
         let repoDir = try await KokoroAneResourceDownloader.ensureModels(
-            variant: variant, directory: directory)
+            variant: variant, directory: directory,
+            additionalModelNames: vocoderPrecision == .float32 ? [ModelNames.KokoroAne.vocoderFloat32] : [])
 
         logger.info("Loading 7 KokoroAne CoreML models from \(repoDir.path)...")
         let loadStart = Date()
 
         var pendingModels: [KokoroAneStage: MLModel] = [:]
         for stage in KokoroAneStage.allCases {
-            let url = repoDir.appendingPathComponent(stage.bundleName)
+            let bundleName = Self.bundleName(for: stage, vocoderPrecision: vocoderPrecision)
+            let url = repoDir.appendingPathComponent(bundleName)
             guard FileManager.default.fileExists(atPath: url.path) else {
-                throw KokoroAneError.modelNotLoaded(stage.bundleName)
+                throw KokoroAneError.modelNotLoaded(bundleName)
             }
             let cfg = MLModelConfiguration()
             cfg.computeUnits = computeUnits.units(for: stage)
@@ -198,6 +292,7 @@ public actor KokoroAneModelStore {
 
         // Commit. Past this point a partial-failure retry would re-download
         // and recompile, which is OK — that's the documented contract.
+        try Task.checkCancellation()
         self.models = pendingModels
         self.vocab = loadedVocab
         self.repoDirectory = repoDir
@@ -205,6 +300,31 @@ public actor KokoroAneModelStore {
         // Pre-load the default voice. Voice-pack failure does not invalidate
         // the model cache (voices are mutable runtime state).
         _ = try await voicePack(variant.defaultVoice)
+    }
+
+    func synthesizeV3(
+        inputIds: [Int32], styleS: [Float], styleTimbre: [Float], speed: Float,
+        pauses: [KokoroAnePauses.Span] = []
+    ) throws -> KokoroAneSynthesisResult {
+        guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+        let result = try pipeline.synthesize(
+            inputIds: inputIds, style: styleTimbre + styleS, speed: speed, pauses: pauses)
+        let stages = result.stageMilliseconds
+        var timings = KokoroAneStageTimings()
+        timings.albert = stages.filter { $0.key == "Albert" || $0.key.hasPrefix("Albert_") }.values.reduce(0, +)
+        timings.postAlbert = stages["PostAlbert", default: 0]
+        timings.alignment = stages["Alignment", default: 0]
+        timings.prosody = stages["Prosody", default: 0]
+        timings.noise = stages["Noise", default: 0]
+        timings.vocoder = stages["Vocoder", default: 0]
+        timings.tail = stages["Tail", default: 0]
+        timings.nativeSource = stages["NativeSource", default: 0]
+        timings.decoder = stages.filter { $0.key.hasPrefix("Decoder_") }.values.reduce(0, +)
+        timings.generator = stages["SourceGenerator", default: 0]
+        return KokoroAneSynthesisResult(
+            samples: result.samples, sampleRate: KokoroAneConstants.sampleRate,
+            encoderTokens: inputIds.count, acousticFrames: result.acousticFrames, timings: timings,
+            inputIds: inputIds, predictedDurations: result.durationFrames, usedFastVocoder: result.usedFastVocoder)
     }
 
     public func model(for stage: KokoroAneStage) throws -> MLModel {
@@ -226,8 +346,13 @@ public actor KokoroAneModelStore {
         guard let repoDir = repoDirectory else {
             throw KokoroAneError.modelNotLoaded("voice pack (repo not initialized)")
         }
-        let url = try await KokoroAneResourceDownloader.ensureVoicePack(
-            voice, repoDirectory: repoDir, variant: variant)
+        let url: URL
+        if version == .v3 {
+            url = try await KokoroAneV3Assets.ensureVoice(voice, variant: variant, root: repoDir)
+        } else {
+            url = try await KokoroAneResourceDownloader.ensureVoicePack(
+                voice, repoDirectory: repoDir, variant: variant)
+        }
         let pack = try KokoroAneVoicePack.load(from: url)
         voicePacks[voice] = pack
         logger.info("Loaded voice pack '\(voice)'")
@@ -235,7 +360,7 @@ public actor KokoroAneModelStore {
     }
 
     public var isLoaded: Bool {
-        models.count == KokoroAneStage.allCases.count && vocab != nil
+        (version == .v3 ? v3Pipeline != nil : models.count == KokoroAneStage.allCases.count) && vocab != nil
     }
 
     /// Lazy-load and cache the Mandarin G2P pipeline (binary dicts +
@@ -300,6 +425,72 @@ public actor KokoroAneModelStore {
         return pipeline
     }
 
+    /// Lazy-load and cache the Japanese frontend (MeCab over the trimmed
+    /// unidic-lite dictionary + Cutlet rules). The asset download is
+    /// independent of the CoreML model download and occurs only when a caller
+    /// supplies plain Japanese text.
+    func japaneseG2PPipeline() async throws -> JapaneseG2P {
+        if let japaneseG2P { return japaneseG2P }
+        guard variant == .japanese else {
+            throw KokoroAneError.inputProcessingFailed(
+                "Japanese G2P requested on a non-japanese store")
+        }
+        let repoDirectory =
+            try repoDirectory
+            ?? KokoroAneResourceDownloader.repositoryDirectory(
+                variant: .japanese, directory: directory)
+        let g2pDirectory = try await KokoroAneResourceDownloader.ensureJapaneseG2P(repoDirectory: repoDirectory)
+        let pipeline = try JapaneseG2P(directory: g2pDirectory)
+        japaneseG2P = pipeline
+        logger.info("Loaded Japanese G2P (MeCab + Cutlet)")
+        return pipeline
+    }
+
+    /// Lazy-load and cache the French frontend: `fr_lexicon_cache.json` plus
+    /// the CharsiuG2P CoreML fallback for words it does not list. Both live
+    /// in the shared kokoro cache directory, like the English lexicon.
+    func frenchG2PPipeline() async throws -> FrenchG2P {
+        if let frenchG2P { return frenchG2P }
+        guard variant == .french else {
+            throw KokoroAneError.inputProcessingFailed("French G2P requested on a non-french store")
+        }
+        let lexiconURL = try await KokoroAneResourceDownloader.ensureLexiconCache(
+            KokoroAneConstants.frenchLexiconCacheFile, directory: directory)
+        let lexicon = try KokoroAneLexicon(contentsOf: lexiconURL)
+        let directory = self.directory
+        let multilingualG2P = MultilingualG2PModel.shared(directory: directory)
+        let pipeline = FrenchG2P(lexicon: lexicon) { word in
+            try await KokoroAneResourceDownloader.ensureMultilingualG2PAssets(directory: directory)
+            return try await multilingualG2P.phonemize(word: word, language: .french)?.joined()
+        }
+        frenchG2P = pipeline
+        logger.info("Loaded French G2P (\(lexicon.count) lexicon entries)")
+        return pipeline
+    }
+
+    /// Spanish exceptions lexicon (`es_lexicon_cache.json`). Best effort: when
+    /// it cannot be fetched the spelling rules run alone, as English falls
+    /// back to BART G2P without its lexicon. A failure is retried after
+    /// ``lexiconRetryInterval`` (or after `cleanup()`), not on every call.
+    func spanishLexicon() async -> KokoroAneLexicon {
+        if let spanishLexiconCache { return spanishLexiconCache }
+        // After a failed fetch, run on the rules alone for a while instead of
+        // stalling every utterance on another network attempt.
+        if let retryAfter = spanishLexiconRetryAfter, Date() < retryAfter { return .empty }
+        do {
+            let url = try await KokoroAneResourceDownloader.ensureLexiconCache(
+                KokoroAneConstants.spanishLexiconCacheFile, directory: directory)
+            let lexicon = try KokoroAneLexicon(contentsOf: url)
+            spanishLexiconCache = lexicon
+            logger.info("Loaded Spanish lexicon (\(lexicon.count) exceptions)")
+            return lexicon
+        } catch {
+            logger.warning("Spanish lexicon unavailable (\(error.localizedDescription)); using spelling rules only")
+            spanishLexiconRetryAfter = Date().addingTimeInterval(Self.lexiconRetryInterval)
+            return .empty
+        }
+    }
+
     /// Best-effort load of the g2pW polyphone disambiguator. Returns
     /// `nil` (and logs) when the assets are missing or fail to load,
     /// so the Mandarin G2P pipeline can keep running on the dict
@@ -319,12 +510,19 @@ public actor KokoroAneModelStore {
             let tokenizer = try MandarinBertTokenizer.load(vocabURL: vocabURL)
             let catalog = try MandarinPolyphoneCatalog.load(fileURL: polyURL)
             let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
+            // CPU only: the masked-softmax tail of this bundle comes back
+            // unnormalised on the ANE (candidate mass ≈ 0.01 instead of
+            // 1) and the GPU path pays a ~2.5 s per-process compile.
+            // fp32 CPU is exact at ~47 ms per polyphone query.
+            config.computeUnits = .cpuOnly
             let model = try MLModel(contentsOf: modelURL, configuration: config)
-            return MandarinG2pwModel(
+            return try MandarinG2pwModel(
                 model: model, tokenizer: tokenizer, catalog: catalog)
         } catch {
-            logger.info(
+            // Assets are on disk but unusable — louder than the
+            // missing-asset case so a stale bundle doesn't hide behind
+            // the dict fallback.
+            logger.warning(
                 "g2pW load failed (\(error.localizedDescription)) — "
                     + "Mandarin G2P will run dict-only")
             return nil
@@ -345,10 +543,17 @@ public actor KokoroAneModelStore {
     }
 
     public func cleanup() {
+        loadingTask?.cancel()
+        v3Pipeline = nil
         models.removeAll()
         voicePacks.removeAll()
         vocab = nil
         repoDirectory = nil
         mandarinG2P = nil
+        japaneseG2P = nil
+        frenchG2P = nil
+        spanishLexiconCache = nil
+        spanishLexiconRetryAfter = nil
     }
 }
+#endif

@@ -22,6 +22,23 @@ public enum CohereAsrConfig {
     /// Sliding-window hop (seconds) for long-form audio: 35 − 5 = 30 s.
     public static var chunkHopSeconds: Float { maxAudioSeconds - chunkOverlapSeconds }
 
+    /// Longest chunk `transcribeLong` decodes for a language written without
+    /// spaces (Japanese, Chinese). There the 35 s sliding window loses whole
+    /// sentences: a window that starts a few seconds into an utterance makes
+    /// the model skip ahead and end early, and windows holding several
+    /// sentences drop some. Such audio is cut into non-overlapping chunks that
+    /// start and end at pauses instead (#1140).
+    public static let pauseChunkSeconds: Float = 20.0
+
+    /// How far before each chunk limit `transcribeLong` looks for the pause to
+    /// cut at, so pause chunks run 10–20 s. Upstream `split_audio_chunks_energy`
+    /// searches only the last 5 s of a 35 s chunk.
+    public static let pauseSearchSeconds: Float = 10.0
+
+    /// Window over which the pause search compares energy (100 ms), upstream
+    /// `min_energy_window_samples: 1600`.
+    public static let pauseEnergyWindowSamples: Int = 1_600
+
     /// Vocabulary size.
     public static let vocabSize: Int = 16_384
 
@@ -43,7 +60,14 @@ public enum CohereAsrConfig {
     /// Head dimension (1024 / 8).
     public static let headDim: Int = 128
 
-    /// Maximum sequence length for decoder KV cache.
+    /// KV-cache length of the 108-slot decoder exports (v1 dynamic, v2 static).
+    ///
+    /// The runtime reads the real cache length from the loaded decoder's
+    /// `k_cache_0` input shape (`CoherePipeline.LoadedModels.cacheLength`);
+    /// this constant only documents the legacy exports. The default v3
+    /// decoder ships a 256-slot cache — the 108-slot cache was shared by the
+    /// 10-token prompt and the output, so a dense 35 s window (up to ~225
+    /// tokens) hit the cap and silently dropped the rest of the window.
     public static let maxSeqLen: Int = 108
 
     /// Number of mel bins.
@@ -104,6 +128,13 @@ public enum CohereAsrConfig {
         case chinese = "zh"
         case vietnamese = "vi"
         case korean = "ko"
+
+        /// Whether the language is written without spaces between words
+        /// (upstream `NO_SPACE_LANGS`). `transcribeLong` cuts such audio at
+        /// pauses and joins the chunk texts with no separator.
+        public var writesWithoutSpaces: Bool {
+            self == .japanese || self == .chinese
+        }
 
         public var englishName: String {
             switch self {

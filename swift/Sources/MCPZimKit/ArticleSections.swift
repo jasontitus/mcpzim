@@ -56,6 +56,20 @@ public enum ArticleSections {
         "external links",
         "bibliography",
         "sources",
+        "works cited",
+        "notes and references",
+        "references and notes",
+    ]
+
+    /// Headings that are back matter in some articles and real prose in
+    /// others: "Literature" is a bibliography in many translated articles
+    /// but a prose subsection of "Culture" in country articles, and
+    /// "Gallery" is image captions. Skip them only when the body has no
+    /// paragraph — bibliographies and galleries are lists, prose is not.
+    private static let skippedWhenListOnlyTitles: Set<String> = [
+        "literature",
+        "gallery",
+        "images",
     ]
 
     /// Parse an article HTML body into ordered sections. The first
@@ -120,9 +134,14 @@ public enum ArticleSections {
             let bodyEndIdx = (i + 1 < markers.count)
                 ? markers[i + 1].headingStart : html.endIndex
             let raw = String(html[bodyStartIdx..<bodyEndIdx])
+            let lowerTitle = marker.title.lowercased()
+            if skippedTitles.contains(lowerTitle) { continue }
+            if skippedWhenListOnlyTitles.contains(lowerTitle),
+               raw.range(of: "<p[\\s>]", options: [.regularExpression, .caseInsensitive]) == nil {
+                continue
+            }
             let text = stripHTML(raw)
             if text.isEmpty { continue }
-            if skippedTitles.contains(marker.title.lowercased()) { continue }
             sections.append(ArticleSection(
                 title: marker.title, level: marker.level, text: text
             ))
@@ -178,6 +197,19 @@ public enum ArticleSections {
         // before they reach TTS as symbol-by-symbol gibberish.
         out = removeElementsByClass(out, tag: "span",
             classTokens: ["ipa", "rt-commentedtext", "ext-phonos", "geo", "coordinates"])
+        // Math: the maxi builds ship a hidden MathML copy (one token per
+        // element, so it stripped to one symbol per LINE) plus the TeX
+        // source. Replace each formula with its compact TeX so prose keeps
+        // a single readable token run instead of a column of glyphs.
+        out = replaceMathWithTeX(out)
+        // Navigation, maintenance and back-matter widgets of any element
+        // type, plus elements the page itself hides (ported from
+        // kiwix-tauri's speechExtraction skip rules).
+        out = removeNonProseElements(out)
+        // Area/volume units: "km<sup>2</sup>" would otherwise strip to
+        // "km 2". Only after a letter, so "10<sup>2</sup>" stays "10 2".
+        out = regexReplace(out, "(?<=[A-Za-z])<sup>\\s*2\\s*</sup>", "²", options: .caseInsensitive)
+        out = regexReplace(out, "(?<=[A-Za-z])<sup>\\s*3\\s*</sup>", "³", options: .caseInsensitive)
         // Hatnotes ("This article is about… / Not to be confused with…")
         // and the Wikidata short-description are metadata, not prose — left
         // in, a read-aloud of Cessna opened with three title repeats, a
@@ -325,6 +357,165 @@ public enum ArticleSections {
         return m as String
     }
 
+    /// Class tokens of elements that are never article prose: navigation
+    /// boxes, sidebars, maintenance banners (the `*mbox` family), portal and
+    /// sister-project boxes, galleries, edit links, authority control,
+    /// reference lists, citation superscripts and their backlinks, legacy
+    /// hatnote classes, empty paragraphs and the table of contents.
+    ///
+    /// Deliberately NOT included: `mw-collapsible`. kiwix-tauri skips it,
+    /// but it also wraps real content (collapsible lists, transcripts).
+    /// Every collapsible navbox/sidebar in the maxi builds already carries
+    /// `navbox` or `sidebar`, so the extra token buys nothing and risks prose.
+    static let nonProseClassTokens: Set<String> = [
+        "navbox", "navbox-styles", "vertical-navbox", "sidebar", "infobox",
+        "ambox", "mbox", "tmbox", "ombox", "cmbox", "fmbox", "imbox", "dmbox",
+        "metadata", "portal", "portal-bar", "sistersitebox", "gallery",
+        "mw-editsection", "mw-authority-control", "authority-control", "noprint",
+        "catlinks", "mw-hidden-catlinks", "mw-normal-catlinks", "printfooter",
+        "reflist", "references", "mw-references-wrap", "reference",
+        "mw-cite-backlink", "rellink", "dablink", "mw-empty-elt", "toc",
+        "mw-jump-link", "navigation-not-searchable",
+    ]
+
+    private static let voidElements: Set<String> = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    ]
+
+    /// Remove every element (any tag name) carrying a non-prose class token,
+    /// the `hidden` attribute, `aria-hidden="true"`, or an inline
+    /// `display:none` style. Nesting-aware per tag name, like
+    /// `removeElementsByClass`. An element with no matching close tag loses
+    /// only its open tag: unclosed `<p>`/`<li>` must not swallow the rest
+    /// of the article.
+    static func removeNonProseElements(_ html: String) -> String {
+        removeElements(html) { _, attrs in
+            if let classes = classTokens(in: attrs),
+               classes.contains(where: { nonProseClassTokens.contains($0) }) {
+                return true
+            }
+            // Test for a bare `hidden` attribute NAME only: quoted values
+            // such as title="The Hidden Persuaders" must not delete a link.
+            let names = attrs.replacingOccurrences(
+                of: #""[^"]*"|'[^']*'"#, with: "\"\"", options: .regularExpression)
+            return names.range(of: #"(?:^|\s)hidden(?:\s|=|/|$)"#,
+                               options: [.regularExpression, .caseInsensitive]) != nil
+                || attrs.range(of: #"(?:^|\s)aria-hidden\s*=\s*["']?true"#,
+                               options: [.regularExpression, .caseInsensitive]) != nil
+                || attrs.range(of: #"(?:^|\s)style\s*=\s*["'][^"']*display\s*:\s*none"#,
+                               options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
+
+    /// Replace each `mwe-math-element` with its TeX source (the
+    /// `application/x-tex` annotation, or the fallback image's `alt`),
+    /// minus the `{\displaystyle …}` wrapper and TeX spacing commands.
+    static func replaceMathWithTeX(_ html: String) -> String {
+        guard html.range(of: "mwe-math-element", options: .caseInsensitive) != nil else {
+            return html
+        }
+        return replaceElements(html, where: { _, attrs in
+            classTokens(in: attrs)?.contains("mwe-math-element") == true
+        }) { element in
+            var tex: String?
+            if let re = RegexCache.shared.compiled(
+                #"<annotation\b[^>]*encoding\s*=\s*["']application/x-tex["'][^>]*>([\s\S]*?)</annotation>"#,
+                options: [.caseInsensitive]),
+               let m = re.firstMatch(in: element, range: NSRange(element.startIndex..., in: element)),
+               let r = Range(m.range(at: 1), in: element) {
+                tex = String(element[r])
+            } else if let re = RegexCache.shared.compiled(#"\balt\s*=\s*"([^"]*)""#, options: [.caseInsensitive]),
+                      let m = re.firstMatch(in: element, range: NSRange(element.startIndex..., in: element)),
+                      let r = Range(m.range(at: 1), in: element) {
+                tex = String(element[r])
+            }
+            guard var formula = tex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !formula.isEmpty else { return " " }
+            if formula.hasPrefix("{\\displaystyle"), formula.hasSuffix("}") {
+                formula = String(formula.dropFirst("{\\displaystyle".count).dropLast())
+            }
+            formula = regexReplace(formula, #"\\[,;:! ]|\\q?quad\b"#, " ")
+            formula = regexReplace(formula, #"\s+"#, " ")
+            return " " + formula.trimmingCharacters(in: .whitespaces) + " "
+        }
+    }
+
+    /// Exact class tokens (lowercased) from a tag's attribute text, honouring
+    /// double, single and unquoted attribute values; nil without a class.
+    private static func classTokens(in attrs: String) -> [String]? {
+        guard let classRegex = RegexCache.shared.compiled(
+            #"(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+            options: [.caseInsensitive]),
+              let match = classRegex.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs))
+        else { return nil }
+        for group in 1...3 {
+            guard let range = Range(match.range(at: group), in: attrs) else { continue }
+            return attrs[range].lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        }
+        return nil
+    }
+
+    private static func removeElements(
+        _ html: String, where shouldRemove: (_ tag: String, _ attrs: String) -> Bool
+    ) -> String {
+        replaceElements(html, where: shouldRemove) { _ in " " }
+    }
+
+    /// Find whole elements (open tag through its matching close of the same
+    /// name) selected by `select` and replace each with `transform(outerHTML)`.
+    /// Matches nested inside a replaced element are skipped.
+    private static func replaceElements(
+        _ html: String,
+        where select: (_ tag: String, _ attrs: String) -> Bool,
+        transform: (String) -> String
+    ) -> String {
+        let ns = html as NSString
+        guard let re = RegexCache.shared.compiled(
+            #"<(/?)([A-Za-z][A-Za-z0-9-]*)\b([^>]*)>"#, options: [])
+        else { return html }
+        let tags = re.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        var replacements: [(NSRange, String)] = []
+        var i = 0
+        while i < tags.count {
+            let open = tags[i]
+            guard open.range(at: 1).length == 0 else { i += 1; continue }
+            let name = ns.substring(with: open.range(at: 2)).lowercased()
+            let attrs = ns.substring(with: open.range(at: 3))
+            guard select(name, attrs) else { i += 1; continue }
+            let selfClosing = attrs.hasSuffix("/") || voidElements.contains(name)
+            var end = open.range.location + open.range.length
+            var next = i + 1
+            if !selfClosing {
+                var depth = 1
+                var j = i + 1
+                while j < tags.count {
+                    let t = tags[j]
+                    if ns.substring(with: t.range(at: 2)).lowercased() == name {
+                        if t.range(at: 1).length > 0 {
+                            depth -= 1
+                        } else if !ns.substring(with: t.range(at: 3)).hasSuffix("/") {
+                            depth += 1
+                        }
+                        if depth == 0 { break }
+                    }
+                    j += 1
+                }
+                if j < tags.count {
+                    end = tags[j].range.location + tags[j].range.length
+                    next = j + 1
+                }
+            }
+            let range = NSRange(location: open.range.location, length: end - open.range.location)
+            replacements.append((range, transform(ns.substring(with: range))))
+            i = next
+        }
+        guard !replacements.isEmpty else { return html }
+        let m = NSMutableString(string: html)
+        for (range, text) in replacements.reversed() { m.replaceCharacters(in: range, with: text) }
+        return m as String
+    }
+
     /// Strip pronunciation/coordinate noise left in prose after tag-
     /// stripping — it reads as gibberish through TTS. Safe to run on any
     /// article text: slash/bracket IPA runs are unambiguous, and the
@@ -345,8 +536,9 @@ public enum ArticleSections {
         rx("/[^/\\n]*\(ipa)[^/\\n]*/", "")                  // /ˈkæl…/ slash IPA
         rx("\\[[^\\]\\n]*\(ipa)[^\\]\\n]*\\]", "")           // [neˈβaða] foreign IPA
         rx("\\b\\p{L}+:\\s*(?=[);])", "")                   // dangling "Spanish:" before ) or ;
-        rx("\\(\\s*[;,]\\s*", "(")                           // "( ; X" → "(X"
-        rx("\\s*[;,]\\s*\\)", ")")                           // "X ; )" → "X)"
+        // Repeated: English + foreign IPA both emptied leave "( ; ; X".
+        rx("\\(\\s*(?:[;,]\\s*)+", "(")                      // "( ; ; X" → "(X"
+        rx("(?:\\s*[;,])+\\s*\\)", ")")                      // "X ; ; )" → "X)"
         rx("\\(\\s*\\)", "")                                 // "( )" → ∅
         return out
     }

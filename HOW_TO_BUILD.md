@@ -12,7 +12,7 @@ the pinned runtime once:
 ```sh
 git clone https://github.com/PrismML-Eng/llama.cpp /tmp/prism-llama.cpp
 cd /tmp/prism-llama.cpp
-git checkout prism-b12220-41c86f7   # keep in sync with Package.swift
+git checkout prism-b12232-f702476   # keep in sync with Package.swift
 bash build-xcframework.sh
 
 cd /path/to/mcpzim
@@ -30,6 +30,23 @@ garbage. Since 2026-11-25 the code also uses the b10816+
 fails to compile. Back up the existing framework before replacing it (it is
 not in git). See
 `ios/LocalPackages/llama.cpp-swift/README.md` for the upgrade procedure.
+
+## CoreKiwix.xcframework (gitignored, one-time per clone)
+
+`ios/MCPZimChat/Frameworks/CoreKiwix.xcframework` is the Kiwix release build
+that kiwix-apple also pins: `libkiwix_xcframework-14.2.1-2` (libkiwix 14.2.1,
+libzim 9.7.0, Xapian 1.4.23). Restore it, adding the Clang module map to each
+slice exactly as kiwix-apple's Brewfile does:
+
+```sh
+cd ios/MCPZimChat/Frameworks
+curl -L -o - https://download.kiwix.org/release/libkiwix/libkiwix_xcframework-14.2.1-2.tar.gz \
+  | tar -x --strip-components 2
+for s in ios-arm64 ios-arm64_x86_64-simulator macos-arm64_x86_64; do
+  printf 'module CoreKiwix {\n    header "kiwix/version.h"\n    export *\n}\n' \
+    > "CoreKiwix.xcframework/$s/Headers/module.modulemap"
+done
+```
 
 ## Firebase config (gitignored, one-time per clone)
 
@@ -145,33 +162,44 @@ Device UUIDs:
 
 List all attached devices: `xcrun devicectl list devices`.
 
-## Vendored mlx-swift-lm fork (KV-cache quantization)
+## Vendored mlx-swift-lm (KV-cache quantization)
 
-`ios/project.yml` pins `mlx-swift-lm` to `path: LocalPackages/mlx-swift-lm`. This is a copy of `mlx-swift-lm` 3.31.3 with a single-file patch: `Libraries/MLXLLM/Models/Gemma4Text.swift::Gemma4Attention.callAsFunction` branches on `QuantizedKVCacheProtocol` before `cache.update(...)` so MLX's 4-bit groupwise `QuantizedKVCache` runs end-to-end. Without the patch MLX asserts at `cache.update` on phones. The attention forward also dequantizes the post-update K/V on its way out so KV-shared layers still see full history.
+`ios/project.yml` pins `mlx-swift-lm` to `path: LocalPackages/mlx-swift-lm`. Since 2026-11-26 this is upstream **3.33.0** (on mlx-swift 0.33.0, swift-transformers 1.4.0, swift-huggingface 1.0.1) with one carried patch — a bounded segment in `NaiveStreamingDetokenizer` so per-token detokenisation in `Gemma4Provider.generate()` is not quadratic in paragraph length. `ios/LocalPackages/mlx-swift-lm/MCPZIM_PATCHES.md` is the source of truth: it lists the carried patch (diff in `MCPZIM_PATCHES.patch`) and why every patch from the old 3.31.3 fork (`MCPZIM_PATCHES-3.31.3.patch`) was dropped.
 
-Gate: `DeviceProfile.useQuantizedKVCache` (true on iPhone/iPad tiers, false on Mac). `Gemma4Provider.generate()` passes `kvBits: 4, kvGroupSize: 64, quantizedKVStart: 0`. Full-attention layers swap on the first post-prefill step; sliding (`RotatingKVCache`) layers stay FP16 because upstream MLX doesn't support rotating-quantized yet.
+Gemma 4 quantized KV no longer needs a local patch: upstream #237/#342 route `QuantizedKVCacheProtocol` caches through `updateQuantized` + `quantizedScaledDotProductAttention`, hand KV-shared layers (Gemma 4 layers 15..34) the donor's full-history *quantized* tuple, and drop the redundant `k_proj`/`v_proj`/`k_norm` tensors that PTQ checkpoints still ship for those layers. (The old fork removed those modules without the sanitize step, so `mlx-community/gemma-4-e2b-it-4bit` failed to load: `incompatibleItems … layers.15.self_attn.k_proj`.)
 
-Historical note: before 2026-04-21 the patch lived in a separate `Swift-gemma4-core` fork. `mlx-swift-lm` 3.x landed native Gemma 4 support, so we retired that fork and moved the patch into `mlx-swift-lm` instead. `KV_CACHE_COMPRESSION.md` "Status as of 2026-04-21" has the full migration notes.
+Gate: `DeviceProfile.useQuantizedKVCache` (true on iPhone/iPad tiers, false on Mac). The provider quantizes **its own** cache array (`Gemma4Provider.quantizeOwnedKVCache`: 4-bit, group 64) after `primeCache` and after every turn; it deliberately passes `kvBits: nil` to `TokenIterator`, because the iterator only converts entries in its private copy of the array and the cache published for the next turn would keep stale FP16 full-attention layers (3.33 asserts "Attention cache offsets diverged before storage adoption" on reuse of such a cache). Net effect: a fresh-prefill turn decodes against FP16 K/V, everything reused across turns is 4-bit. Prefill uses `prefill: .init(stepSize: 128)` (3.33 balanced chunking: the fewest equal chunks of at most 128 tokens). Sliding (`RotatingKVCache`) layers stay FP16 because upstream MLX doesn't support rotating-quantized yet. `MCPZimEvalCLI --mlx-smoke --quant-kv` exercises this phone path on a Mac.
 
-If you bump the upstream version:
+Historical note: before 2026-04-21 the patch lived in a separate `Swift-gemma4-core` fork. `KV_CACHE_COMPRESSION.md` "Status as of 2026-04-21" has the migration notes.
+
+If you bump the upstream version (mlx-swift-lm is a *path* package, so it never appears under `ios/build/SourcePackages/checkouts` — clone the tag instead):
 
 ```sh
+TAG=3.33.0
+SRC=$(mktemp -d)/mlx-swift-lm
+git clone --depth 1 --branch "$TAG" https://github.com/ml-explore/mlx-swift-lm "$SRC"
+mv ios/LocalPackages/mlx-swift-lm/MCPZIM_PATCHES* "$(dirname "$SRC")/"   # keep the record
 rm -rf ios/LocalPackages/mlx-swift-lm
+# AGENTS.md / CLAUDE.md are upstream's own coding-agent instructions — keep them out.
 rsync -a --exclude ".build" --exclude ".git" --exclude ".swiftpm" \
-  ios/build/SourcePackages/checkouts/mlx-swift-lm/ \
-  ios/LocalPackages/mlx-swift-lm/
-# then re-apply the Gemma4Text.swift patch (same shape as KV_CACHE_COMPRESSION.md Option 1)
+  --exclude AGENTS.md --exclude CLAUDE.md "$SRC/" ios/LocalPackages/mlx-swift-lm/
+# Re-apply what MCPZIM_PATCHES.md still lists as carried (check each against
+# the new tag first), then refresh MCPZIM_PATCHES.patch.
 ```
 
-After bumping, force SPM to re-resolve against the vendored path:
+Keep the `mlx-swift` range in `ios/project.yml` (declared directly for `MCPZimTTSBenchCLI`) inside mlx-swift-lm's `.upToNextMinor` requirement, and keep `ios/LocalPackages/kokoro-ios/Package.swift`'s mlx-swift range open-ended — the app, mlx-swift-lm and KokoroSwift must resolve to ONE mlx-swift. Avoid mlx-swift 0.32.2 (launch crash on iOS < 26.4).
+
+After bumping, regenerate the project and re-resolve (SPM only moves the pins whose constraints changed):
 
 ```sh
-rm -rf ios/build/SourcePackages && \
-  xcodebuild -project ios/MCPZimChat.xcodeproj -scheme MCPZimChat \
-  -derivedDataPath ios/build -resolvePackageDependencies
+cd ios && xcodegen generate && \
+  xcodebuild -project MCPZimChat.xcodeproj -scheme MCPZimChat \
+  -derivedDataPath build -resolvePackageDependencies
 ```
 
 Build with `-skipMacroValidation` — `MLXHuggingFace` exposes Swift macros and Xcode wants explicit approval by default. Add that flag to any scripted `xcodebuild` invocation that touches the iOS target.
+
+Regression check for a bump (before AND after, same commands): `tools/mlx-upgrade-2026-11/run-llm-smoke.sh <phase>` (greedy `MCPZimEvalCLI --mlx-smoke`, FP16 and phone-quantized KV) and `tools/mlx-upgrade-2026-11/run-kokoro.sh <phase>` + `compare_kokoro.py`; see `tools/mlx-upgrade-2026-11/README.md`.
 
 `tools/gemma-smoke/Package.swift` still uses the retired `Swift-gemma4-core` URL (the harness is FP16-only — LCP + tokenizer tests — so hasn't been migrated to the upstream stack yet).
 

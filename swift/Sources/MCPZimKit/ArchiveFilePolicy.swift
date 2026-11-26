@@ -2,6 +2,18 @@
 import Foundation
 import Darwin
 
+/// A download completed with a non-success (or missing) HTTP response.
+public struct DownloadHTTPStatusError: Error, LocalizedError, Equatable {
+    public let statusCode: Int?
+
+    public init(statusCode: Int?) { self.statusCode = statusCode }
+
+    public var errorDescription: String? {
+        guard let statusCode else { return "The server sent no HTTP response." }
+        return "The server returned HTTP \(statusCode)."
+    }
+}
+
 /// File-system boundaries shared by archive import, downloads and App Intents.
 public enum ArchiveFilePolicy {
     public static let disabledArchivesKey = "library.disabledArchives"
@@ -39,10 +51,33 @@ public enum ArchiveFilePolicy {
         return file.standardizedFileURL.absoluteString
     }
 
+    /// A finished transfer is only usable when the final response was 200 or
+    /// 206. Anything else — including a missing response — is an error body
+    /// (e.g. a 403 from an expired CDN signature on resume), and the error
+    /// keeps the status so the UI and logs say *which* failure it was instead
+    /// of a bare NSURLErrorDomain -1011.
+    public static func requireSuccessfulStatus(_ statusCode: Int?) throws {
+        guard statusCode == 200 || statusCode == 206 else {
+            throw DownloadHTTPStatusError(statusCode: statusCode)
+        }
+    }
+
+    /// True when `file` exists with exactly `expectedBytes` bytes. An unknown
+    /// size (`<= 0`) never counts as satisfied. This is the same cheap gate
+    /// the model provider uses before its authoritative SHA-256 check.
+    public static func fileMatchesExpectedSize(_ file: URL, expectedBytes: Int64) -> Bool {
+        guard expectedBytes > 0,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else { return false }
+        return size == expectedBytes
+    }
+
     public static func validateDownload(_ file: URL, statusCode: Int?, filename: String) throws {
-        guard statusCode == 200 || statusCode == 206,
-              !filename.contains("/"), !filename.contains("\\"),
-              filename.lowercased().hasSuffix(".zim") else { throw URLError(.badServerResponse) }
+        try requireSuccessfulStatus(statusCode)
+        guard !filename.contains("/"), !filename.contains("\\"),
+              filename.lowercased().hasSuffix(".zim") else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         let header = try handle.read(upToCount: 80) ?? Data()

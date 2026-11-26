@@ -71,8 +71,9 @@ class SmolLM3Attention: Module {
         keys = keys.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
         values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
 
-        queries = applyRotaryPosition(rope, to: queries, cache: cache)
-        keys = applyRotaryPosition(rope, to: keys, cache: cache)
+        let offset = cache?.ropeOffset
+        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+        keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -190,10 +191,7 @@ public class SmolLM3Model: Module, LLMModel, KVCacheDimensionProvider {
 
         let identityRope = NoPE()
         for (idx, useRope) in args.noRopeLayers.enumerated() {
-            // noRopeLayers marks a NO-rope layer with 1 (config builds it as
-            // `(i+1) % interval != 0 ? 1 : 0`); NoPE must replace RoPE on those,
-            // not on the rope layers marked 0 (DS4 2026-08-03, was inverted).
-            if useRope == 1 && idx < model.layers.count {
+            if useRope == 0 && idx < model.layers.count {
                 model.layers[idx].attention.rope = identityRope
             }
         }
@@ -216,9 +214,8 @@ public class SmolLM3Model: Module, LLMModel, KVCacheDimensionProvider {
             !key.contains("self_attn.rotary_emb.inv_freq")
         }
 
-        if configuration.tieWordEmbeddings {
-            weights["lm_head.weight"] = nil
-        }
+        weights = filterLMHeadWeights(
+            from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
         return weights
     }

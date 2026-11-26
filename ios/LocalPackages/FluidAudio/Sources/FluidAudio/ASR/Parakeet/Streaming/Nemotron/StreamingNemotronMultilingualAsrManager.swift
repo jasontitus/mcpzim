@@ -2,9 +2,12 @@ import AVFoundation
 @preconcurrency import CoreML
 import Foundation
 
-/// Callback invoked when new tokens are decoded (for live transcription updates).
-/// Fires with the running transcript text only — the language tag, if any,
-/// is surfaced via `detectedLanguage()`.
+/// Callback delivering cumulative transcript text; language tags use `detectedLanguage()`.
+/// With blank rescue enabled, text is settled, only extends the previous text,
+/// and is delivered only when it changes. An unresolved blank
+/// span can hold back later text for the 15 s span cap (15.04 s at window granularity)
+/// plus the rest of that chunk in audio time; processing time is additional.
+/// `getPartialTranscript()` may already include that text; `finish()` flushes the rest.
 public typealias NemotronMultilingualPartialCallback = @Sendable (String) -> Void
 
 /// High-level manager for the Nemotron Speech Streaming Multilingual 0.6B pipeline.
@@ -13,7 +16,8 @@ public typealias NemotronMultilingualPartialCallback = @Sendable (String) -> Voi
 ///   1. The encoder takes an extra `prompt_id` int32 [1] input per chunk.
 ///   2. The vocab is ~13k tokens and includes language-tag pieces like
 ///      `<en-US>` which are filtered from the transcript.
-///   3. The channel cache shape is `[1, 24, 56, 1024]` (att_context_size=[56,0]).
+///   3. The cache shapes come from `metadata.json` (published artifacts ship
+///      `att_context_size=[42,13]` with channel cache `[1, 24, 42, 1024]`).
 ///
 /// **Models** are published at
 /// `FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML`. Use
@@ -31,7 +35,7 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// the extractor's (non-thread-safe) FFT scratch buffers.
     internal var melExtractor: NemotronMelExtractor?
     internal var prefetchMelExtractor: NemotronMelExtractor?
-    internal var encoder: MLModel?
+    internal var encoder: NemotronMultilingualEncoder?
     internal var decoder: MLModel?
     internal var joint: MLModel?
     /// Optional fused decoder+joint mlpackage. If non-nil, the RNN-T inner
@@ -88,6 +92,14 @@ public actor StreamingNemotronMultilingualAsrManager {
 
     // Accumulated token IDs (raw, including any lang-tag tokens)
     internal var accumulatedTokenIds: [Int] = []
+
+    // Decode-time hotword biasing (see NemotronVocabularyBias.swift). The
+    // terms survive reset() like the selected language does; the bias is
+    // rebuilt whenever a tokenizer becomes available.
+    internal var vocabularyTerms: [CustomVocabularyTerm] = []
+    internal var vocabularyBias: NemotronVocabularyBias?
+    // Directory loadModels() read from, for lazy vocabulary-driven loads.
+    internal var modelDirectory: URL?
 
     // Per-token absolute timings captured during the RNNT decode loop, parallel
     // to the user-visible (lang-tag-stripped) token stream. Each token's
@@ -210,6 +222,30 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// tails) and only skips true sustained silence.
     internal var vadConsecutiveLowChunks: Int = 0
 
+    // MARK: - Blank-span rescue bookkeeping (issue #838; see +BlankRescue.swift)
+    /// Encoder frames of audio consumed by the live stream (rescue-invariant,
+    /// unlike `absoluteFrameBase` which the rescue temporarily rebases).
+    internal var rescueFrameCursor: Int = 0
+    internal var rescueSpanOpen: Bool = false
+    internal var rescueSpanStartFrame: Int = 0
+    internal var rescueSpanLastSpeechFrame: Int = 0
+    internal var rescueSpanSpeechWindows: Int = 0
+    internal var rescueSpanPreRollFrames: Int = 0
+    internal var rescueSilentWindowRun: Int = 0
+    internal var rescueSpanAudio: [Float] = []
+    internal var rescueSpanOverflowed: Bool = false
+    internal var rescuePreRollTail: [Float] = []
+    internal var inBlankRescue: Bool = false
+    /// Number of speech spans this session that the live decode left
+    /// all-blank (a fresh-state rescue was attempted). A nonzero value means
+    /// the live decode silently dropped pause-delimited speech (issue #838),
+    /// whether or not the rescue recovered it. Cleared by `reset()`.
+    public internal(set) var detectedBlankSpanCount: Int = 0
+    /// Number of blank spans whose fresh-state re-decode recovered lexical
+    /// content this session (always <= `detectedBlankSpanCount`). Cleared by
+    /// `reset()`.
+    public internal(set) var blankRescueCount: Int = 0
+
     // Decoder LSTM states
     internal var hState: MLMultiArray?
     internal var cState: MLMultiArray?
@@ -232,6 +268,8 @@ public actor StreamingNemotronMultilingualAsrManager {
 
     // Callbacks
     internal var partialCallback: NemotronMultilingualPartialCallback?
+    internal var partialPublicationSuppressionDepth: Int = 0
+    internal var lastDeliveredPartialText: String?
 
     // Stats
     internal var processedChunks: Int = 0
@@ -311,7 +349,18 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// Load models from a directory containing preprocessor, encoder, decoder,
     /// joint, plus `metadata.json` and `tokenizer.json`. Accepts either
     /// `.mlmodelc` (preferred) or uncompiled `.mlpackage` bundles.
-    public func loadModels(from directory: URL) async throws {
+    /// `encoder_v2.mlmodelc` (#1141) is loaded in place of `encoder.mlmodelc`
+    /// when the directory has it.
+    ///
+    /// - Parameter splitEncoderDirectory: Opt-in (#1116). A directory from
+    ///   ``downloadSplitEncoder(to:progressHandler:)``. The encoder then runs as
+    ///   three models instead of `encoder.mlmodelc`, which is not loaded. Use it
+    ///   for the 2240 ms tier on Macs whose Neural Engine rejects the single
+    ///   encoder (M3 Pro: ~4 min first load, ~2 GB, CPU speed). Same weights;
+    ///   bit-identical outputs on M5 Pro. Throws, leaving the manager as it
+    ///   was, if the pieces don't match this model's metadata. `nil` (default)
+    ///   keeps the single encoder.
+    public func loadModels(from directory: URL, splitEncoderDirectory: URL? = nil) async throws {
         guard SystemInfo.isAppleSilicon else {
             throw ASRError.unsupportedPlatform(
                 "Nemotron multilingual int8 streaming models require Apple Silicon (ANE). Intel Macs are not supported."
@@ -327,7 +376,29 @@ public actor StreamingNemotronMultilingualAsrManager {
                 "metadata.json not found at \(metadataPath.path). The multilingual variant requires it for prompt_dictionary and lang_tag_token_ids."
             )
         }
-        self.config = try NemotronMultilingualStreamingConfig(from: metadataPath)
+        let loadedConfig = try NemotronMultilingualStreamingConfig(from: metadataPath)
+
+        // Opt-in split encoder (#1116): checked and loaded before any state
+        // changes, so a rejected split leaves an already-loaded manager intact.
+        let encoderConfiguration = Self.computeUnitOverride(
+            name: "FLUIDAUDIO_ENCODER_CU", base: mlConfiguration, logger: logger)
+        var splitEncoder: NemotronSplitEncoder?
+        if let splitEncoderDirectory {
+            guard loadedConfig.chunkMs == NemotronSplitEncoder.chunkMs else {
+                throw ASRError.processingFailed(
+                    "The split encoder is built for the \(NemotronSplitEncoder.chunkMs) ms tier, "
+                        + "not \(loadedConfig.chunkMs) ms")
+            }
+            let split = try await NemotronSplitEncoder.load(
+                from: splitEncoderDirectory, configuration: encoderConfiguration)
+            try split.validate(for: loadedConfig)
+            splitEncoder = split
+        }
+
+        // Remembered so vocabulary biasing can lazily load a logits-producing
+        // step decoder the tier priority skipped (see rebuildVocabularyBias).
+        self.modelDirectory = directory
+        self.config = loadedConfig
         self.lastToken = Int32(config.blankIdx)
         self.currentPromptId = Int32(config.defaultPromptId)
         logger.info(
@@ -340,23 +411,31 @@ public actor StreamingNemotronMultilingualAsrManager {
         self.melExtractor = NemotronMelExtractor(nMels: config.melFeatures)
         self.prefetchMelExtractor = NemotronMelExtractor(nMels: config.melFeatures)
 
-        let encoderURL = try await locateModelBundle(
-            in: directory,
-            compiled: ModelNames.NemotronMultilingualStreaming.encoderFile,
-            uncompiled: ModelNames.NemotronMultilingualStreaming.encoderPackage
-        )
-        self.encoder = try await MLModel.load(
-            contentsOf: encoderURL,
-            configuration: Self.computeUnitOverride(
-                name: "FLUIDAUDIO_ENCODER_CU", base: mlConfiguration, logger: logger)
-        )
+        if let splitEncoder, let splitEncoderDirectory {
+            self.encoder = .split(splitEncoder)
+            logger.info("Loaded split encoder (front end + layers 0-11 + 12-23) from \(splitEncoderDirectory.path)")
+        } else {
+            let encoderURL = try await locateModelBundle(
+                in: directory,
+                compiled: Self.compiledEncoderName(in: directory),
+                uncompiled: ModelNames.NemotronMultilingualStreaming.encoderPackage
+            )
+            self.encoder = .single(try await MLModel.load(contentsOf: encoderURL, configuration: encoderConfiguration))
+        }
         // Detect stateful encoder (cache_channel/cache_time as MLState rather
-        // than I/O tensors). makeState() returns a fresh zero-initialized state.
-        if #available(macOS 15, iOS 18, *) {
-            if let enc = self.encoder, !enc.modelDescription.stateDescriptionsByName.isEmpty {
-                self.encoderState = enc.makeState()
-                logger.info("Loaded stateful encoder (MLState cache) — using ANE-resident cache path")
-            }
+        // than I/O tensors). nil for stateless and split encoders, which also
+        // clears a state left by a previously loaded stateful encoder.
+        self.encoderState = self.encoder?.makeStateIfStateful()
+        if self.encoderState != nil {
+            logger.info("Loaded stateful encoder (MLState cache) — using ANE-resident cache path")
+        }
+        // The split encoder emits no `encoder_proj`, so the decode paths that
+        // need it (B3 decoder_joint_noencproj, smart-spec batched joint) are
+        // not loaded with it and B1/B2 or the bare pair are used instead.
+        let usesSplitEncoder = splitEncoder != nil
+        if usesSplitEncoder {
+            self.decoderJointNoEncProj = nil
+            self.jointNoEncProjBatched = nil
         }
 
         // Bare decoder + joint are optional (lean B1 ships omit them).
@@ -402,7 +481,7 @@ public actor StreamingNemotronMultilingualAsrManager {
         // Optional B3+B1 fused decoder+joint-without-encproj mlpackage. Takes
         // precedence over plain B1 decoder_joint when present (requires the
         // encoder to also emit `encoder_proj`).
-        if self.decoderJointArgmax == nil,
+        if self.decoderJointArgmax == nil, !usesSplitEncoder,
             let noEncProjURL = try await locateOptionalModelBundle(
                 in: directory, compiled: "decoder_joint_noencproj.mlmodelc",
                 uncompiled: "decoder_joint_noencproj.mlpackage"
@@ -429,10 +508,12 @@ public actor StreamingNemotronMultilingualAsrManager {
         // Takes pre-projected encoder_proj [1, K, 640] + decoder
         // [1, 640, 1] → logits [1, K, 1, V]. K is auto-detected from the
         // input shape further down.
-        if let specBatchedURL = try await locateOptionalModelBundle(
-            in: directory, compiled: "joint_noencproj_batched.mlmodelc",
-            uncompiled: "joint_noencproj_batched.mlpackage"
-        ) {
+        if !usesSplitEncoder,
+            let specBatchedURL = try await locateOptionalModelBundle(
+                in: directory, compiled: "joint_noencproj_batched.mlmodelc",
+                uncompiled: "joint_noencproj_batched.mlpackage"
+            )
+        {
             let specConfig = Self.computeUnitOverride(
                 name: "FLUIDAUDIO_JOINT_BATCHED_CU", base: mlConfiguration, logger: logger)
             self.jointNoEncProjBatched = try await MLModel.load(contentsOf: specBatchedURL, configuration: specConfig)
@@ -463,7 +544,9 @@ public actor StreamingNemotronMultilingualAsrManager {
             return v == "0" || v == "false" || v == "no"
         }()
         var smartSpecMissing: [String] = []
-        if self.jointNoEncProjBatched == nil {
+        if usesSplitEncoder {
+            smartSpecMissing.append("encoder_proj (the split encoder does not emit it)")
+        } else if self.jointNoEncProjBatched == nil {
             smartSpecMissing.append("joint_noencproj_batched.mlpackage")
         }
         if smartSpecExplicitlyDisabled {
@@ -491,6 +574,7 @@ public actor StreamingNemotronMultilingualAsrManager {
             vocabPath: tokenizerURL,
             langTagTokenIds: config.langTagTokenIds
         )
+        await rebuildVocabularyBias()
 
         // Initialize states
         try resetStates()
@@ -498,7 +582,7 @@ public actor StreamingNemotronMultilingualAsrManager {
         // Build output-backing prediction options for each model. All output
         // shapes are static, so we can allocate once and pass via
         // MLPredictionOptions.outputBackings to skip per-call allocation.
-        self.encoderPredictionOptions = Self.makePredictionOptions(for: self.encoder)
+        self.encoderPredictionOptions = Self.makePredictionOptions(for: self.encoder?.singleModel)
         self.decoderPredictionOptions = Self.makePredictionOptions(for: self.decoder)
         self.jointPredictionOptions = Self.makePredictionOptions(for: self.joint)
         self.decoderJointPredictionOptions = Self.makePredictionOptions(for: self.decoderJoint)
@@ -719,8 +803,9 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// load site still gets the caching behavior (mlpackage → cached
     /// .mlmodelc next to source) instead of compiling to a temp dir per
     /// cold start.
-    private func locateOptionalModelBundle(in directory: URL, compiled: String, uncompiled: String) async throws -> URL?
-    {
+    internal func locateOptionalModelBundle(
+        in directory: URL, compiled: String, uncompiled: String
+    ) async throws -> URL? {
         let compiledURL = directory.appendingPathComponent(compiled)
         let uncompiledURL = directory.appendingPathComponent(uncompiled)
         if !FileManager.default.fileExists(atPath: compiledURL.path)
@@ -771,6 +856,7 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// Reset all states for a new transcription session.
     /// Preserves the currently selected prompt id and ml configuration.
     public func reset() async {
+        lastDeliveredPartialText = nil
         StreamingAsrUtils.resetSharedState(
             audioBuffer: &audioBuffer,
             accumulatedTokenIds: &accumulatedTokenIds,
@@ -781,6 +867,7 @@ public actor StreamingNemotronMultilingualAsrManager {
         lastFinishTokenTimings.removeAll()
         audioBufferOffset = 0
         firstDetectedLanguage = nil
+        vocabularyBias?.resetMatchState()
         do {
             try resetStates()
         } catch {
@@ -799,7 +886,7 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// language and write the resulting state back to `hState`/`cState`/`lastToken`.
     /// No-op if forced-prefix is disabled, no language is set, the tokenizer/
     /// decoder isn't loaded, or the language has no matching lang-tag token.
-    private func applyForcedPrefixIfNeeded() async throws {
+    internal func applyForcedPrefixIfNeeded() async throws {
         guard useForcedPrefix,
             let language = currentLanguageCode,
             let tokenizer = tokenizer,
@@ -860,6 +947,7 @@ public actor StreamingNemotronMultilingualAsrManager {
     }
 
     internal func resetStates() throws {
+        lastDeliveredPartialText = nil
         let cacheConfig = EncoderCacheManager.CacheConfig(
             channelShape: config.cacheChannelShape,
             timeShape: config.cacheTimeShape,
@@ -870,12 +958,9 @@ public actor StreamingNemotronMultilingualAsrManager {
         cacheTime = caches.time
         cacheLen = caches.len
         // Stateful encoder: a fresh state has zero-initialized buffers, which
-        // matches what createInitialCaches produces. Recreate it on reset.
-        if #available(macOS 15, iOS 18, *) {
-            if let enc = encoder, !enc.modelDescription.stateDescriptionsByName.isEmpty {
-                encoderState = enc.makeState()
-            }
-        }
+        // matches what createInitialCaches produces. Recreate it on reset
+        // (nil for stateless and split encoders).
+        encoderState = encoder?.makeStateIfStateful()
         // Seed cache_len with 1 instead of 0 so the encoder's
         // `ios17.slice_by_index` op never sees a zero-length slice, which would
         // fail CoreML shape inference and skip MPSGraph caching on every
@@ -904,6 +989,8 @@ public actor StreamingNemotronMultilingualAsrManager {
         )
 
         lastToken = Int32(config.blankIdx)
+
+        resetRescueState()
     }
 
     /// Append audio buffer for processing
@@ -940,6 +1027,7 @@ public actor StreamingNemotronMultilingualAsrManager {
         // chunk, giving O(N²) cost for long files (3.6 GB shifted 51k times
         // for a 16h file).
         while (self.audioBuffer.count - self.audioBufferOffset) >= chunkSamples {
+            try Task.checkCancellation()
             let chunkStart = self.audioBufferOffset
             let chunkEnd = chunkStart + chunkSamples
             let chunk = Array(self.audioBuffer[chunkStart..<chunkEnd])
@@ -951,7 +1039,7 @@ public actor StreamingNemotronMultilingualAsrManager {
                 (self.audioBuffer.count - nextStart) >= chunkSamples
                 ? Array(self.audioBuffer[nextStart..<nextEnd])
                 : nil
-            try await processChunk(chunk, nextChunkSamples: nextChunkSamples)
+            try await processChunkTracked(chunk, nextChunkSamples: nextChunkSamples)
             self.audioBufferOffset += chunkSamples
 
             // Periodic compaction: once we've consumed enough prefix, do a
@@ -969,6 +1057,8 @@ public actor StreamingNemotronMultilingualAsrManager {
     /// final transcript text. The detected language is available via
     /// `detectedLanguage()` after this returns.
     public func finish() async throws -> String {
+        try Task.checkCancellation()
+
         let hasDecodePath =
             decoderJoint != nil || decoderJointNoEncProj != nil || decoderJointArgmax != nil
             || (decoder != nil && joint != nil)
@@ -990,10 +1080,14 @@ public actor StreamingNemotronMultilingualAsrManager {
             let chunkStart = audioBufferOffset
             let chunkEnd = chunkStart + config.chunkSamples
             let chunk = Array(audioBuffer[chunkStart..<chunkEnd])
-            try await processChunk(chunk)
+            try await processChunkTracked(chunk)
             audioBuffer.removeAll()
             audioBufferOffset = 0
         }
+
+        // Issue #838: a trailing speech span that decoded to all-blank gets
+        // one fresh-state re-decode before the transcript is assembled.
+        try await finalizeRescueSpanIfNeeded()
 
         let decoded = tokenizer.decode(ids: accumulatedTokenIds)
         if firstDetectedLanguage == nil {
@@ -1008,6 +1102,9 @@ public actor StreamingNemotronMultilingualAsrManager {
         lastFinishTokenTimings = accumulatedTokenTimings
         accumulatedTokenIds.removeAll()
         accumulatedTokenTimings.removeAll()
+        lastDeliveredPartialText = nil
+        // The emitted-token tail must follow the accumulated ids it mirrors.
+        vocabularyBias?.resetMatchState()
 
         if appendTerminalPunctuation {
             return Self.tidyTerminalPunctuation(

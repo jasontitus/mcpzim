@@ -61,6 +61,9 @@ extension ChunkProcessor {
         let layout = chunkLayout(melChunkContext: false, modelVersion: modelVersion)
         let chunkSamples = layout.chunkSamples
         let strideSamples = layout.strideSamples
+        // The final window must end at the last speech-bearing frame, not
+        // EOF — see `speechEndSamples()`. (This path is v3-only at entry.)
+        let speechEnd = try speechEndSamples()
 
         let pathAStartsDecisions = try silenceAlignedChunkStarts(
             chunkSamples: chunkSamples,
@@ -96,7 +99,7 @@ extension ChunkProcessor {
                 timestamps: [],
                 confidences: [],
                 encoderSequenceLength: 0,
-                audioSamples: [],
+                audioSampleCount: totalSamples,
                 processingTime: Date().timeIntervalSince(startTime)
             )
         }
@@ -108,6 +111,7 @@ extension ChunkProcessor {
             chunkIndex: 0,
             chunkSamples: chunkSamples,
             warmupSamples: 0,
+            speechEndSamples: speechEnd,
             using: worker,
             decoderLayers: decoderLayers,
             maxModelSamples: maxModelSamples,
@@ -137,6 +141,7 @@ extension ChunkProcessor {
                     chunkIndex: chunkIndex,
                     chunkSamples: chunkSamples,
                     warmupSamples: 0,
+                    speechEndSamples: speechEnd,
                     using: worker,
                     decoderLayers: decoderLayers,
                     maxModelSamples: maxModelSamples,
@@ -161,6 +166,7 @@ extension ChunkProcessor {
                             chunkIndex: chunkIndex,
                             chunkSamples: chunkSamples,
                             warmupSamples: warmupSamplesForB,
+                            speechEndSamples: speechEnd,
                             using: worker,
                             decoderLayers: decoderLayers,
                             maxModelSamples: maxModelSamples,
@@ -188,6 +194,7 @@ extension ChunkProcessor {
                             chunkIndex: chunkIndex,
                             chunkSamples: chunkSamples,
                             warmupSamples: 0,
+                            speechEndSamples: speechEnd,
                             using: worker,
                             decoderLayers: decoderLayers,
                             maxModelSamples: maxModelSamples,
@@ -276,6 +283,45 @@ extension ChunkProcessor {
             chosenDecisions = pathAStartsDecisions
         }
         let postProbeEnd = chosenDecisions.count
+        // The window each output was decoded in, re-derived from the chosen
+        // path's decisions with the same warm-up rule the decode used. A
+        // probe slot past the chosen path's last decision was filled from
+        // path A and has no window of its own in the chosen path.
+        func chosenWindow(_ chunkIndex: Int) -> WindowFrames? {
+            guard chunkIndex < chosenDecisions.count else { return nil }
+            let decision = chosenDecisions[chunkIndex]
+            let warmupSamples =
+                chunkIndex > 0 && usePathB && decision.useWarmupPrefix
+                ? min(config.pathBWarmupSamples, decision.start) : 0
+            return dualWindowLayout(
+                chunkStart: decision.start, chunkSamples: chunkSamples,
+                warmupSamples: warmupSamples, speechEndSamples: speechEnd
+            ).frames
+        }
+        // Every slot has a decoded window for host reporting; the path-A
+        // fallback covers probe slots the chosen path never planned.
+        func decodedWindow(_ chunkIndex: Int) -> WindowFrames {
+            if let frames = chosenWindow(chunkIndex) { return frames }
+            let decision = pathAStartsDecisions[min(chunkIndex, pathAStartsDecisions.count - 1)]
+            return dualWindowLayout(
+                chunkStart: decision.start, chunkSamples: chunkSamples,
+                warmupSamples: 0, speechEndSamples: speechEnd
+            ).frames
+        }
+        // Chunk 0 and the probes are only final once the path is chosen,
+        // so the host hears about them together.
+        let windowCount = max(probeEnd + 1, postProbeEnd)
+        func reportWindow(_ chunkIndex: Int) async {
+            let frames = decodedWindow(chunkIndex)
+            await manager.reportWindow(
+                index: chunkIndex, windowCount: windowCount,
+                startFrame: frames.decodeStart, endFrame: frames.end,
+                tokenIds: chunkOutputs[chunkIndex].map(\.token))
+        }
+        for chunkIndex in 0...probeEnd {
+            await reportWindow(chunkIndex)
+        }
+
         if probeEnd + 1 < postProbeEnd {
             for chunkIndex in (probeEnd + 1)..<postProbeEnd {
                 try Task.checkCancellation()
@@ -290,6 +336,7 @@ extension ChunkProcessor {
                     chunkIndex: chunkIndex,
                     chunkSamples: chunkSamples,
                     warmupSamples: warmupSamples,
+                    speechEndSamples: speechEnd,
                     using: worker,
                     decoderLayers: decoderLayers,
                     maxModelSamples: maxModelSamples,
@@ -297,6 +344,7 @@ extension ChunkProcessor {
                 )
                 chunkOutputs.append(tokens)
                 await reportProgress(through: chunkIndex)
+                await reportWindow(chunkIndex)
             }
         }
 
@@ -306,7 +354,7 @@ extension ChunkProcessor {
                 timestamps: [],
                 confidences: [],
                 encoderSequenceLength: 0,
-                audioSamples: [],
+                audioSampleCount: totalSamples,
                 processingTime: Date().timeIntervalSince(startTime)
             )
         }
@@ -315,12 +363,18 @@ extension ChunkProcessor {
             let vocabulary = await manager.vocabulary
             let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary)
             let caseVariantIds = Self.caseVariantCanonicalIds(vocabulary: vocabulary)
-            for chunk in chunkOutputs.dropFirst() {
+            let seamTimingRealignment = await manager.seamTimingRealignment
+            for (index, chunk) in chunkOutputs.enumerated().dropFirst() {
+                var seam: SeamWindows?
+                if seamTimingRealignment, let left = chosenWindow(index - 1), let right = chosenWindow(index) {
+                    seam = SeamWindows(left: left, right: right)
+                }
                 mergedTokens = mergeChunks(
                     mergedTokens,
                     chunk,
                     spliceSafeTokenIds: spliceSafeTokenIds,
-                    caseVariantIds: caseVariantIds
+                    caseVariantIds: caseVariantIds,
+                    seam: seam
                 )
             }
             if mergedTokens.count > 1 {
@@ -342,22 +396,45 @@ extension ChunkProcessor {
             confidences: allConfidences,
             tokenDurations: allDurations,
             encoderSequenceLength: 0,
-            audioSamples: [],
+            audioSampleCount: totalSamples,
             processingTime: Date().timeIntervalSince(startTime)
         )
     }
 
-    /// Decode a single chunk under the given start + warmup parameters.
-    private func decodeOneChunk(
+    /// How a chunk's window is laid out under the given start + warm-up
+    /// parameters. Shared by `decodeOneChunk` and the seam timing rule in the
+    /// merge, so the merge reasons about the same window the decoder saw.
+    private struct DualWindowLayout {
+        let chunkStart: Int
+        let warmupSamples: Int
+        let isLastChunk: Bool
+        let chunkEnd: Int
+        let audioEnd: Int
+
+        var contextStart: Int { chunkStart - warmupSamples }
+        var chunkStartOffset: Int { warmupSamples > 0 ? contextStart : chunkStart }
+        var isEmpty: Bool { chunkEnd <= chunkStart || audioEnd <= chunkStart }
+        var frames: WindowFrames {
+            WindowFrames(
+                decodeStart: chunkStartOffset / ASRConstants.samplesPerEncoderFrame,
+                end: audioEnd / ASRConstants.samplesPerEncoderFrame)
+        }
+    }
+
+    private func dualWindowLayout(
         chunkStart: Int,
-        chunkIndex: Int,
         chunkSamples: Int,
-        warmupSamples: Int,
-        using manager: AsrManager,
-        decoderLayers: Int,
-        maxModelSamples: Int,
-        language: Language?
-    ) async throws -> [TokenWindow] {
+        warmupSamples requestedWarmupSamples: Int,
+        speechEndSamples: Int
+    ) -> DualWindowLayout {
+        // A short final chunk fills its window backwards with real audio
+        // instead of zero padding (issue #747); no-op for non-final chunks.
+        let warmupSamples = Self.lastChunkWarmupSamples(
+            chunkStart: chunkStart,
+            defaultWarmupSamples: requestedWarmupSamples,
+            chunkSamples: chunkSamples,
+            totalSamples: totalSamples,
+            speechEndSamples: speechEndSamples)
         let visibleChunkSamples = max(
             ASRConstants.samplesPerEncoderFrame,
             chunkSamples - warmupSamples
@@ -365,18 +442,38 @@ extension ChunkProcessor {
         let candidateEnd = chunkStart + visibleChunkSamples
         let isLastChunk = candidateEnd >= totalSamples
         let chunkEnd = isLastChunk ? totalSamples : candidateEnd
+        // The final window's audio stops at the last speech-bearing frame —
+        // a window ending inside a dead-silence run decodes degenerately.
+        let audioEnd = isLastChunk ? min(chunkEnd, speechEndSamples) : chunkEnd
+        return DualWindowLayout(
+            chunkStart: chunkStart, warmupSamples: warmupSamples, isLastChunk: isLastChunk,
+            chunkEnd: chunkEnd, audioEnd: audioEnd)
+    }
 
-        if chunkEnd <= chunkStart {
+    /// Decode a single chunk under the given start + warmup parameters.
+    private func decodeOneChunk(
+        chunkStart: Int,
+        chunkIndex: Int,
+        chunkSamples: Int,
+        warmupSamples requestedWarmupSamples: Int,
+        speechEndSamples: Int,
+        using manager: AsrManager,
+        decoderLayers: Int,
+        maxModelSamples: Int,
+        language: Language?
+    ) async throws -> [TokenWindow] {
+        let layout = dualWindowLayout(
+            chunkStart: chunkStart, chunkSamples: chunkSamples,
+            warmupSamples: requestedWarmupSamples, speechEndSamples: speechEndSamples)
+        if layout.isEmpty {
             return []
         }
 
         let contextSamples = 0
-        let contextStart = chunkStart - warmupSamples
-        let chunkLengthWithContext = chunkEnd - contextStart
-        let chunkSamplesArray = try readSamples(offset: contextStart, count: chunkLengthWithContext)
+        let chunkLengthWithContext = layout.audioEnd - layout.contextStart
+        let chunkSamplesArray = try readSamples(offset: layout.contextStart, count: chunkLengthWithContext)
         let emitTokensAfterFrame =
-            warmupSamples > 0 ? chunkStart / ASRConstants.samplesPerEncoderFrame : nil
-        let chunkStartOffset = warmupSamples > 0 ? contextStart : chunkStart
+            layout.warmupSamples > 0 ? chunkStart / ASRConstants.samplesPerEncoderFrame : nil
 
         var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
         decoderState.reset()
@@ -385,8 +482,8 @@ extension ChunkProcessor {
             try await Self.transcribeChunk(
                 samples: chunkSamplesArray,
                 contextSamples: contextSamples,
-                chunkStart: chunkStartOffset,
-                isLastChunk: isLastChunk,
+                chunkStart: layout.chunkStartOffset,
+                isLastChunk: layout.isLastChunk,
                 using: manager,
                 decoderState: &decoderState,
                 maxModelSamples: maxModelSamples,

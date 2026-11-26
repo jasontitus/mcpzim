@@ -9,10 +9,9 @@ final class ModelNamesTests: XCTestCase {
 
     func testRepoRemotePathContainsOwner() {
         for repo in Repo.allCases {
-            XCTAssertTrue(
-                repo.remotePath.contains("FluidInference/"),
-                "\(repo) remotePath should contain 'FluidInference/'"
-            )
+            // Phonon-2.5 initially uses the validated contributor-hosted artifacts.
+            let owner = repo == .phonon25 ? "Muesli-HQ/" : "FluidInference/"
+            XCTAssertTrue(repo.remotePath.hasPrefix(owner), "\(repo) remotePath should start with '\(owner)'")
         }
     }
 
@@ -26,6 +25,11 @@ final class ModelNamesTests: XCTestCase {
         for repo in Repo.allCases {
             XCTAssertFalse(repo.folderName.isEmpty, "\(repo) should have a non-empty folderName")
         }
+    }
+
+    func testDiarizerUsesImmutableModelRevision() {
+        XCTAssertEqual(Repo.diarizer.revision, "df2625ac79a7ac6b65ad868fee6d80f320da4232")
+        XCTAssertEqual(Repo.vad.revision, "main")
     }
 
     func testRepoSubPathForVariants() {
@@ -46,7 +50,10 @@ final class ModelNamesTests: XCTestCase {
     }
 
     func testModelFileExtensions() {
-        let validExtensions: Set<String> = [".mlmodelc", ".json", ".bin"]
+        // `.txt` covers vocab/token text files (e.g. LuxTTS `tokens.txt`),
+        // which are legitimate model artifacts. `.mlirb` / `.hash` are the files of a
+        // Core AI `.aimodel` bundle, listed individually (LFM3-Audio Core AI repo).
+        let validExtensions: Set<String> = [".mlmodelc", ".json", ".bin", ".txt", ".mlirb", ".hash"]
         let validDirectories: Set<String> = ["constants_bin"]
 
         for repo in Repo.allCases {
@@ -180,6 +187,62 @@ final class ModelNamesTests: XCTestCase {
 
         // Should have no subpath (not a variant repo)
         XCTAssertNil(repo.subPath)
+    }
+
+    func testParakeetReduxRepoProperties() {
+        let repo = Repo.parakeetRedux
+        XCTAssertEqual(repo.remotePath, "FluidInference/parakeet-redux-coreml")
+        XCTAssertEqual(repo.name, "parakeet-redux-coreml")
+        XCTAssertEqual(repo.folderName, "parakeet-redux")
+        XCTAssertNil(repo.subPath)
+
+        // Single 2-bit encoder build (iOS 18+): the required set ignores the variant.
+        let required = ModelNames.getRequiredModelNames(for: repo, variant: nil)
+        XCTAssertEqual(required, ModelNames.ASR.requiredModelsV3())
+        XCTAssertEqual(required, ModelNames.getRequiredModelNames(for: repo, variant: "int4"))
+        XCTAssertTrue(required.contains(ModelNames.ASR.encoderFile))
+        XCTAssertTrue(required.contains(ModelNames.ASR.jointV3File))
+    }
+
+    func testBarkReposShareOneHubRepoWithAFolderEach() {
+        for (repo, folder) in [(Repo.bark3, "bark-3.0"), (Repo.bark3Clean, "bark-3.0-clean")] {
+            XCTAssertEqual(repo.remotePath, "FluidInference/bark-3.0-coreml")
+            XCTAssertEqual(repo.name, "bark-3.0-coreml")
+            XCTAssertEqual(repo.subPath, folder)
+            // One path component: AsrModels resolves `<parent>/<folderName>` from the cache directory.
+            XCTAssertEqual(repo.folderName, folder)
+            XCTAssertFalse(repo.folderName.contains("/"))
+            // Single encoder build: the GPU `Encoder_lut3.mlmodelc` next to it is never downloaded.
+            XCTAssertEqual(ModelNames.getRequiredModelNames(for: repo, variant: nil), ModelNames.ASR.requiredModelsV3())
+        }
+    }
+
+    func testPhonon2RepoProperties() {
+        let repo = Repo.phonon2
+        XCTAssertEqual(repo.remotePath, "FluidInference/phonon-2-coreml")
+        XCTAssertEqual(repo.name, "phonon-2-coreml")
+        XCTAssertEqual(repo.folderName, "phonon-2")
+        XCTAssertNil(repo.subPath)
+
+        // Single five-value encoder build (iOS 18+): the required set ignores the variant.
+        let required = ModelNames.getRequiredModelNames(for: repo, variant: nil)
+        XCTAssertEqual(required, ModelNames.ASR.requiredModelsV3())
+        XCTAssertEqual(required, ModelNames.getRequiredModelNames(for: repo, variant: "int8"))
+        XCTAssertTrue(required.contains(ModelNames.ASR.encoderFile))
+        XCTAssertTrue(required.contains(ModelNames.ASR.jointV3File))
+    }
+
+    func testParakeetUltraRepoProperties() {
+        let repo = Repo.parakeetUltra
+        XCTAssertEqual(repo.remotePath, "FluidInference/parakeet-ultra-coreml")
+        XCTAssertEqual(repo.name, "parakeet-ultra-coreml")
+        XCTAssertEqual(repo.folderName, "parakeet-ultra")
+        XCTAssertNil(repo.subPath)
+
+        // Single (iOS 17) encoder build: the required set ignores the variant.
+        let required = ModelNames.getRequiredModelNames(for: repo, variant: nil)
+        XCTAssertEqual(required, ModelNames.ASR.requiredModelsV3())
+        XCTAssertEqual(required, ModelNames.getRequiredModelNames(for: repo, variant: "int4"))
     }
 
     func testParakeetTdtCtc110mVocabulary() {

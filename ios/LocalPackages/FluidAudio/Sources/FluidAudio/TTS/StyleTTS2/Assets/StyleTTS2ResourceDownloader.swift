@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 
 /// Downloads StyleTTS2 LibriTTS (iteration_3) CoreML models from HuggingFace.
@@ -56,8 +57,8 @@ public enum StyleTTS2ResourceDownloader {
     /// kokoro HF repo root and is consumed by the shared
     /// `LexiconAssetCache`.
     @discardableResult
-    public static func ensureLexiconCache() async throws -> URL {
-        let modelsRoot = try defaultCacheRoot()
+    public static func ensureLexiconCache(directory: URL? = nil) async throws -> URL {
+        let modelsRoot = try directory ?? defaultCacheRoot()
         let kokoroDir = modelsRoot.appendingPathComponent(Repo.kokoro.folderName)
         try FileManager.default.createDirectory(
             at: kokoroDir, withIntermediateDirectories: true)
@@ -84,7 +85,7 @@ public enum StyleTTS2ResourceDownloader {
 
     /// Ensure Kokoro's BART grapheme-to-phoneme CoreML assets
     /// (`G2PEncoder.mlmodelc`, `G2PDecoder.mlmodelc`, `g2p_vocab.json`)
-    /// are present in the kokoro cache. `G2PModel.shared` only loads from
+    /// are present in the kokoro cache. `G2PModel` only loads from
     /// disk — without this call, a first-time StyleTTS2 user (who hasn't
     /// already downloaded the kokoro repo) would fail with
     /// `G2PModelError.vocabLoadFailed` the first time the OOV path is hit.
@@ -130,17 +131,21 @@ public enum StyleTTS2ResourceDownloader {
         }
 
         logger.info("Fetching StyleTTS2 bucket T=\(t) (\(missing.count) bundles)")
-        for fileName in missing {
-            do {
-                try await ModelHub.download(
-                    .styletts2,
-                    subdirectory: fileName,
-                    to: repoDir
-                )
-            } catch {
-                throw StyleTTS2Error.downloadFailed(
-                    "bucket T=\(t) bundle \(fileName) — \(error)")
-            }
+        // The "t<T>" sentinel variant scopes the repo download to the two
+        // bucket bundles; the repo download handles subPath stripping, so the
+        // bundles land directly under `repoDir` where the model store loads
+        // them. (The previous `download(subdirectory:)` call listed the
+        // bundle name at the repo *root* — the buckets live under the
+        // `iteration_3/compiled` subPath, so it fetched nothing; it went
+        // unnoticed because the bulk download used to sweep the buckets in.)
+        var modelsRoot = repoDir
+        for _ in Repo.styletts2.folderName.split(separator: "/") {
+            modelsRoot.deleteLastPathComponent()
+        }
+        do {
+            try await ModelHub.download(.styletts2, to: modelsRoot, variant: "t\(t)")
+        } catch {
+            throw StyleTTS2Error.downloadFailed("bucket T=\(t) — \(error)")
         }
     }
 
@@ -154,3 +159,4 @@ public enum StyleTTS2ResourceDownloader {
         return root
     }
 }
+#endif

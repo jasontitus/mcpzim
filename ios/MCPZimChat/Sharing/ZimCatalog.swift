@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import MCPZimKit
 
 /// One downloadable offline archive the in-app downloader can fetch: a
 /// Wikipedia edition (with or without images) or a StreetZIM offline map.
@@ -66,7 +67,7 @@ enum WikipediaZimCatalog {
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
+            throw DownloadHTTPStatusError(statusCode: http.statusCode)
         }
         guard let html = String(data: data, encoding: .utf8) else {
             throw URLError(.cannotDecodeContentData)
@@ -202,7 +203,7 @@ enum StreetZimCatalog {
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
+            throw DownloadHTTPStatusError(statusCode: http.statusCode)
         }
         guard let html = String(data: data, encoding: .utf8) else {
             throw URLError(.cannotDecodeContentData)

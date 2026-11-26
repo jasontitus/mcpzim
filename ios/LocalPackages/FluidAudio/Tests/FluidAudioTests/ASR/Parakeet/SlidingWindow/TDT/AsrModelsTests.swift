@@ -284,6 +284,77 @@ final class AsrModelsTests: XCTestCase {
         XCTAssertFalse(AsrModelVersion.v3.hasFusedEncoder)
     }
 
+    func testReduxMirrorsV3Contract() {
+        let redux = AsrModelVersion.redux
+        XCTAssertEqual(redux.repo, .parakeetRedux)
+        XCTAssertEqual(redux.blankId, AsrModelVersion.v3.blankId)
+        XCTAssertEqual(redux.decoderLayers, AsrModelVersion.v3.decoderLayers)
+        XCTAssertEqual(redux.encoderHiddenSize, AsrModelVersion.v3.encoderHiddenSize)
+        XCTAssertFalse(redux.hasFusedEncoder)
+        XCTAssertTrue(redux.isV3Family)
+        XCTAssertTrue(AsrModelVersion.v3.isV3Family)
+        XCTAssertFalse(AsrModelVersion.v2.isV3Family)
+        XCTAssertFalse(AsrModelVersion.tdtJa.isV3Family)
+        XCTAssertEqual(AsrModels.defaultCacheDirectory(for: .redux).lastPathComponent, "parakeet-redux")
+    }
+
+    func testReduxRequiresIOS18() {
+        if #available(macOS 15, iOS 18, tvOS 18, *) {
+            XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .redux))
+            XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .phonon2))
+            XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .bark3))
+            XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .bark3Clean))
+        } else {
+            XCTAssertThrowsError(try AsrModels.checkPlatformSupport(for: .redux)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("ultra"))
+            }
+            XCTAssertThrowsError(try AsrModels.checkPlatformSupport(for: .phonon2)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("Phonon-2"))
+            }
+            XCTAssertThrowsError(try AsrModels.checkPlatformSupport(for: .bark3Clean)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("Bark 3.0 Clean"))
+            }
+        }
+        XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .ultra))
+        XCTAssertNoThrow(try AsrModels.checkPlatformSupport(for: .v3))
+    }
+
+    func testPhonon2MirrorsV3Contract() {
+        let phonon2 = AsrModelVersion.phonon2
+        XCTAssertEqual(phonon2.repo, .phonon2)
+        XCTAssertEqual(phonon2.blankId, AsrModelVersion.v3.blankId)
+        XCTAssertEqual(phonon2.decoderLayers, AsrModelVersion.v3.decoderLayers)
+        XCTAssertEqual(phonon2.encoderHiddenSize, AsrModelVersion.v3.encoderHiddenSize)
+        XCTAssertFalse(phonon2.hasFusedEncoder)
+        XCTAssertTrue(phonon2.isV3Family)
+        XCTAssertEqual(AsrModels.defaultCacheDirectory(for: .phonon2).lastPathComponent, "phonon-2")
+    }
+
+    func testBarkMirrorsV3Contract() {
+        for (version, repo, folder) in [
+            (AsrModelVersion.bark3, Repo.bark3, "bark-3.0"), (.bark3Clean, .bark3Clean, "bark-3.0-clean"),
+        ] {
+            XCTAssertEqual(version.repo, repo)
+            XCTAssertEqual(version.blankId, AsrModelVersion.v3.blankId)
+            XCTAssertEqual(version.decoderLayers, AsrModelVersion.v3.decoderLayers)
+            XCTAssertEqual(version.encoderHiddenSize, AsrModelVersion.v3.encoderHiddenSize)
+            XCTAssertFalse(version.hasFusedEncoder)
+            XCTAssertTrue(version.isV3Family)
+            XCTAssertEqual(AsrModels.defaultCacheDirectory(for: version).lastPathComponent, folder)
+        }
+    }
+
+    func testUltraMirrorsV3Contract() {
+        let ultra = AsrModelVersion.ultra
+        XCTAssertEqual(ultra.repo, .parakeetUltra)
+        XCTAssertEqual(ultra.blankId, AsrModelVersion.v3.blankId)
+        XCTAssertEqual(ultra.decoderLayers, AsrModelVersion.v3.decoderLayers)
+        XCTAssertEqual(ultra.encoderHiddenSize, AsrModelVersion.v3.encoderHiddenSize)
+        XCTAssertFalse(ultra.hasFusedEncoder)
+        XCTAssertTrue(ultra.isV3Family)
+        XCTAssertEqual(AsrModels.defaultCacheDirectory(for: .ultra).lastPathComponent, "parakeet-ultra")
+    }
+
     func testTdtCtc110mEncoderHiddenSize() {
         // tdtCtc110m uses 512-dim encoder output
         XCTAssertEqual(AsrModelVersion.tdtCtc110m.encoderHiddenSize, 512)
@@ -417,9 +488,9 @@ final class AsrModelsTests: XCTestCase {
         let fm = FileManager.default
         for name in [ModelNames.CTC.melSpectrogramPath, ModelNames.CTC.audioEncoderPath] {
             let modelDir = repoDir.appendingPathComponent(name)
-            try fm.createDirectory(at: modelDir, withIntermediateDirectories: true)
-            try Data().write(to: modelDir.appendingPathComponent("coremldata.bin"))
+            try CompiledBundleFixture.writeComplete(at: modelDir)
         }
+        try Data("{}".utf8).write(to: repoDir.appendingPathComponent(ModelNames.CTC.vocabularyPath))
 
         // Baseline required set is present on disk.
         let required = ModelNames.getRequiredModelNames(for: .parakeetCtc110m, variant: nil)
@@ -455,8 +526,7 @@ final class AsrModelsTests: XCTestCase {
             .appendingPathComponent(Repo.parakeetV3.folderName)
         for name in ModelNames.ASR.requiredModelsV3(precision: .int8) {
             let modelDir = repoDir.appendingPathComponent(name)
-            try fm.createDirectory(at: modelDir, withIntermediateDirectories: true)
-            try Data().write(to: modelDir.appendingPathComponent("coremldata.bin"))
+            try CompiledBundleFixture.writeComplete(at: modelDir)
         }
 
         // All bundles present but vocab absent -> cache is incomplete.

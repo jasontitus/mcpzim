@@ -1,3 +1,4 @@
+#if TTS
 @preconcurrency import CoreML
 import Foundation
 
@@ -6,8 +7,9 @@ import Foundation
 /// Generates audio autoregressively: each generation step produces
 /// an 80ms audio frame (1920 samples at 24kHz).
 ///
-/// Long text is split into sentence-based chunks (≤50 tokens each)
-/// to stay within the KV cache limit (512 positions).
+/// Long text is split into sentence-based chunks. Separate sentences target
+/// 50 tokens per chunk, while longer sentences stay whole when the selected
+/// voice leaves enough KV-cache capacity for their text and generated audio.
 ///
 /// Pipeline: text → chunk → [tokenize → embed → prefill KV → generate → flow decode → mimi decode] → WAV
 public struct PocketTtsSynthesizer {
@@ -42,19 +44,21 @@ public struct PocketTtsSynthesizer {
     /// - Parameters:
     ///   - text: The text to synthesize.
     ///   - voice: Voice identifier (default: "alba").
-    ///   - temperature: Generation temperature (default: 0.7).
+    ///   - temperature: Generation temperature (default: the language pack's
+    ///     `defaultTemperature`, 0.7 for most packs and 0.3 for `.english`).
     ///   - seed: Random seed for reproducibility (nil for random).
     ///   - deEss: Whether to apply de-essing post-processing.
     /// - Returns: A synthesis result containing WAV audio data.
     public static func synthesize(
         text: String,
         voice: String = PocketTtsConstants.defaultVoice,
-        temperature: Float = PocketTtsConstants.temperature,
+        temperature: Float? = nil,
         seed: UInt64? = nil,
         deEss: Bool = true,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
         language: PocketTtsLanguage = .english
     ) async throws -> SynthesisResult {
+        let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
         let voiceData = try await store.voiceData(for: voice)
         return try await synthesize(
@@ -75,19 +79,21 @@ public struct PocketTtsSynthesizer {
     /// - Parameters:
     ///   - text: The text to synthesize.
     ///   - voiceData: Voice conditioning data (e.g., from cloneVoice).
-    ///   - temperature: Generation temperature (default: 0.7).
+    ///   - temperature: Generation temperature (default: the language pack's
+    ///     `defaultTemperature`, 0.7 for most packs and 0.3 for `.english`).
     ///   - seed: Random seed for reproducibility (nil for random).
     ///   - deEss: Whether to apply de-essing post-processing.
     /// - Returns: A synthesis result containing WAV audio data.
     public static func synthesize(
         text: String,
         voiceData: PocketTtsVoiceData,
-        temperature: Float = PocketTtsConstants.temperature,
+        temperature: Float? = nil,
         seed: UInt64? = nil,
         deEss: Bool = true,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
         language: PocketTtsLanguage = .english
     ) async throws -> SynthesisResult {
+        let temperature = temperature ?? language.defaultTemperature
         logger.info("PocketTTS synthesizing with custom voice: '\(text)'")
         let genStart = Date()
 
@@ -167,7 +173,8 @@ public struct PocketTtsSynthesizer {
     /// - Parameters:
     ///   - text: The text to synthesize.
     ///   - voice: Voice identifier (default: "alba").
-    ///   - temperature: Generation temperature (default: 0.7).
+    ///   - temperature: Generation temperature (default: the language pack's
+    ///     `defaultTemperature`, 0.7 for most packs and 0.3 for `.english`).
     ///   - seed: Random seed for reproducibility (nil for random).
     /// - Returns: An `AsyncThrowingStream` of audio frames. Throws if a model
     ///   inference error occurs during generation.
@@ -182,11 +189,12 @@ public struct PocketTtsSynthesizer {
     public static func synthesizeStreaming(
         text: String,
         voice: String = PocketTtsConstants.defaultVoice,
-        temperature: Float = PocketTtsConstants.temperature,
+        temperature: Float? = nil,
         seed: UInt64? = nil,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
         language: PocketTtsLanguage = .english
     ) async throws -> AsyncThrowingStream<AudioFrame, Error> {
+        let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
         let voiceData = try await store.voiceData(for: voice)
         return try await synthesizeStreaming(
@@ -206,21 +214,29 @@ public struct PocketTtsSynthesizer {
     /// - Parameters:
     ///   - text: The text to synthesize.
     ///   - voiceData: Voice conditioning data (e.g., from cloneVoice).
-    ///   - temperature: Generation temperature (default: 0.7).
+    ///   - temperature: Generation temperature (default: the language pack's
+    ///     `defaultTemperature`, 0.7 for most packs and 0.3 for `.english`).
     ///   - seed: Random seed for reproducibility (nil for random).
     /// - Returns: An `AsyncThrowingStream` of audio frames. Throws if a model
     ///   inference error occurs during generation.
     public static func synthesizeStreaming(
         text: String,
         voiceData: PocketTtsVoiceData,
-        temperature: Float = PocketTtsConstants.temperature,
+        temperature: Float? = nil,
         seed: UInt64? = nil,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
         language: PocketTtsLanguage = .english
     ) async throws -> AsyncThrowingStream<AudioFrame, Error> {
+        let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
 
         logger.info("PocketTTS streaming synthesis with custom voice: '\(text)'")
+
+        let voicePosition = voiceCachePosition(for: voiceData)
+        let effectiveMaxTokens = try effectiveMaxTokensPerChunk(
+            requested: maxTokensPerChunk,
+            voiceCachePosition: voicePosition
+        )
 
         // `.aneState` runs on the Trial 23 MLState pipeline (one shared KV
         // state instead of 24-tensor cache I/O) via a one-shot session.
@@ -230,7 +246,7 @@ public struct PocketTtsSynthesizer {
                 voiceData: voiceData,
                 temperature: temperature,
                 seed: seed,
-                maxTokensPerChunk: maxTokensPerChunk,
+                maxTokensPerChunk: effectiveMaxTokens,
                 language: language
             )
         }
@@ -238,7 +254,11 @@ public struct PocketTtsSynthesizer {
         let constants = try await store.constants()
         let chunks = chunkTextWithMetadata(
             text, tokenizer: constants.tokenizer,
-            maxTokens: maxTokensPerChunk, language: language)
+            maxTokens: effectiveMaxTokens,
+            preferredMaxTokens: min(
+                PocketTtsConstants.preferredTokensPerChunk, effectiveMaxTokens),
+            voiceCachePosition: voicePosition,
+            language: language)
         let condModel = try await store.condStep()
         let hasCondPrefill = await store.hasCondPrefill()
         let stepModel = try await store.flowlmStep()
@@ -291,10 +311,11 @@ public struct PocketTtsSynthesizer {
     /// Must be called within a `withModelStore` context.
     static func makeSession(
         voiceData: PocketTtsVoiceData,
-        temperature: Float = PocketTtsConstants.temperature,
+        temperature: Float? = nil,
         seed: UInt64? = nil,
         language: PocketTtsLanguage = .english
     ) async throws -> PocketTtsSession {
+        let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
 
         // `.aneState` sessions run on the Trial 23 MLState pipeline; none of
@@ -351,7 +372,7 @@ public struct PocketTtsSynthesizer {
             "Session voice prefill at position \(Int(voiceKVSnapshot.positions[0][0].floatValue))"
         )
 
-        let session = PocketTtsSession(
+        let session = try PocketTtsSession(
             voiceKVSnapshot: voiceKVSnapshot,
             mimiState: mimiState,
             constants: constants,
@@ -524,7 +545,9 @@ public struct PocketTtsSynthesizer {
                         useFastPrefill: useCondPrefill
                     )
 
-                    let maxGenLen = PocketTtsSynthesizer.estimateMaxFrames(text: chunk.text)
+                    let cachePosition = try PocketTtsSynthesizer.kvCachePosition(in: kvState)
+                    let maxGenLen = PocketTtsSynthesizer.boundedGenerationFrameCount(
+                        text: chunk.text, cachePosition: cachePosition)
                     var eosStep: Int?
                     var sequence = try PocketTtsSynthesizer.createBosStartSequence(
                         bosEmbedding: constants.bosEmbedding,
@@ -567,6 +590,14 @@ public struct PocketTtsSynthesizer {
                         sequence = try PocketTtsSynthesizer.createSequenceFromLatent(latent)
                     }
 
+                    if !Task.isCancelled {
+                        try PocketTtsSynthesizer.validateGenerationCompleted(
+                            generatedFrameLimit: maxGenLen,
+                            cachePosition: cachePosition,
+                            eosStep: eosStep,
+                            framesAfterEos: totalFramesAfterEos)
+                    }
+
                     if Task.isCancelled { break }
                 }
                 continuation.finish()
@@ -605,19 +636,14 @@ public struct PocketTtsSynthesizer {
             // actor (CPU) in order and yield audio. While it awaits mimi.decode,
             // the producer below runs flowlm/flow on GPU/ANE — the overlap.
             let consumer = Task.detached {
-                do {
-                    for await w in latents {
-                        if Task.isCancelled { break }
-                        let audio = try await mimi.decode(w.latent)
-                        continuation.yield(
-                            AudioFrame(
-                                samples: audio, frameIndex: w.frameIndex,
-                                chunkIndex: w.chunkIndex, chunkCount: totalChunks,
-                                utteranceIndex: nil))
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                for await w in latents {
+                    if Task.isCancelled { break }
+                    let audio = try await mimi.decode(w.latent)
+                    continuation.yield(
+                        AudioFrame(
+                            samples: audio, frameIndex: w.frameIndex,
+                            chunkIndex: w.chunkIndex, chunkCount: totalChunks,
+                            utteranceIndex: nil))
                 }
             }
 
@@ -638,7 +664,9 @@ public struct PocketTtsSynthesizer {
                         layerKeys: condLayerKeys, prefillModel: condPrefillModel,
                         prefillLayerKeys: condPrefillLayerKeys, useFastPrefill: useCondPrefill)
 
-                    let maxGenLen = PocketTtsSynthesizer.estimateMaxFrames(text: chunk.text)
+                    let cachePosition = try PocketTtsSynthesizer.kvCachePosition(in: kvState)
+                    let maxGenLen = PocketTtsSynthesizer.boundedGenerationFrameCount(
+                        text: chunk.text, cachePosition: cachePosition)
                     var eosStep: Int?
                     var sequence = try PocketTtsSynthesizer.createBosStartSequence(
                         bosEmbedding: constants.bosEmbedding,
@@ -659,16 +687,24 @@ public struct PocketTtsSynthesizer {
                             LatentWork(latent: latent, frameIndex: step, chunkIndex: chunkIdx))
                         sequence = try PocketTtsSynthesizer.createSequenceFromLatent(latent)
                     }
+                    if !Task.isCancelled {
+                        try PocketTtsSynthesizer.validateGenerationCompleted(
+                            generatedFrameLimit: maxGenLen,
+                            cachePosition: cachePosition,
+                            eosStep: eosStep,
+                            framesAfterEos: totalFramesAfterEos)
+                    }
                     if Task.isCancelled { break }
                 }
                 latentCont.finish()
+                try await consumer.value
+                continuation.finish()
             } catch {
                 latentCont.finish()
                 consumer.cancel()
                 continuation.finish(throwing: error)
                 return
             }
-            _ = await consumer.value
         }
     }
 
@@ -780,7 +816,7 @@ public struct PocketTtsSynthesizer {
         _ text: String, language: PocketTtsLanguage
     ) -> String {
         switch language {
-        case .english, .german, .german24L, .italian, .italian24L,
+        case .english, .english2026Apr, .german, .german24L, .italian, .italian24L,
             .portuguese, .portuguese24L, .spanish, .spanish24L:
             return text
         case .french24L:
@@ -791,6 +827,15 @@ public struct PocketTtsSynthesizer {
                 .replacingOccurrences(of: "\u{00A0}", with: " ")
                 .replacingOccurrences(of: "\u{202F}", with: " ")
         }
+    }
+
+    /// Collapse every run of whitespace, newlines included, to one space.
+    ///
+    /// Shared by `normalizeText` and `chunkTextWithMetadata` so the text a
+    /// chunk is sized on is the text it is synthesized from.
+    static func collapseWhitespace(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: "\\s+", with: " ", options: .regularExpression)
     }
 
     /// Normalize a text chunk for PocketTTS (matching Python `prepare_text_prompt`).
@@ -809,31 +854,19 @@ public struct PocketTtsSynthesizer {
         isMidSentence: Bool = false,
         language: PocketTtsLanguage = .english
     ) -> (text: String, framesAfterEos: Int) {
-        var result = normalizeForLanguage(
-            normalizeSmartQuotes(
-                text.trimmingCharacters(in: .whitespacesAndNewlines)),
-            language: language)
-        // Collapse whitespace
-        result = result.replacingOccurrences(
-            of: "\\s+", with: " ", options: .regularExpression)
+        var result = collapseWhitespace(
+            normalizeForLanguage(
+                normalizeSmartQuotes(
+                    text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                language: language))
 
         if !isMidSentence {
-            // Strip trailing clause punctuation (commas, semicolons, colons)
-            // before adding sentence-ending punctuation
-            while let last = result.last, ",;:".contains(last) {
-                result = String(result.dropLast())
-            }
-            result = result.trimmingCharacters(in: .whitespaces)
-
             // Capitalize first letter
             if let first = result.first, first.isLetter {
                 result = first.uppercased() + result.dropFirst()
             }
 
-            // Add period if no terminal punctuation
-            if let last = result.last, !".!?".contains(last) {
-                result += "."
-            }
+            result = withTerminalPunctuation(result)
         }
 
         // Pad short texts for better prosody — but only for full sentences.
@@ -851,6 +884,32 @@ public struct PocketTtsSynthesizer {
         }
 
         return (result, framesAfterEos)
+    }
+
+    /// Closing quotes and brackets. Right after a sentence's terminal punctuation
+    /// they belong to that sentence, as in `"Stop!"` or `(quietly.)`.
+    static let closingPunctuation: Set<Character> = ["\"", "'", ")", "]", "\u{00BB}", "\u{201D}", "\u{2019}"]
+
+    /// End `text` with sentence-final punctuation, as Python's
+    /// `_ensure_terminal_punctuation` does.
+    ///
+    /// Text that ends with `.`, `!`, `?` or `…`, possibly followed by closing quotes
+    /// or brackets, is left alone. A trailing comma, semicolon, colon or dash
+    /// becomes a period, inside the closing quotes. Anything else gets a period.
+    static func withTerminalPunctuation(_ text: String) -> String {
+        var core = Substring(text)
+        while let last = core.last, last == " " || closingPunctuation.contains(last) {
+            core = core.dropLast()
+        }
+        guard let last = core.last, !".!?\u{2026}".contains(last) else { return text }
+        guard ",;:\u{2014}\u{2013}-".contains(last) else { return text + "." }
+
+        while let last = core.last, ",;:\u{2014}\u{2013}- ".contains(last) {
+            core = core.dropLast()
+        }
+        guard !core.isEmpty else { return "" }
+        let closers = text[core.endIndex...].filter { closingPunctuation.contains($0) }
+        return String(core) + "." + closers
     }
 
     /// Split text into chunks that fit within the KV cache token limit.
@@ -875,23 +934,46 @@ public struct PocketTtsSynthesizer {
     /// Like `chunkText`, but tags each chunk with `isMidSentence` so callers
     /// can preserve casing/punctuation for clause- or word-boundary splits.
     ///
+    /// `maxTokens` is a hard ceiling. When `preferredMaxTokens` is lower,
+    /// sentences up to the hard ceiling stay whole, while separate sentence
+    /// pieces are grouped only up to the preferred target.
+    ///
     /// The `language` parameter selects language-specific abbreviation and
     /// punctuation tables. English is the default.
     static func chunkTextWithMetadata(
         _ text: String,
         tokenizer: SentencePieceTokenizer,
         maxTokens: Int = PocketTtsConstants.maxTokensPerChunk,
-        language: PocketTtsLanguage = .english
+        preferredMaxTokens: Int? = nil,
+        voiceCachePosition: Int? = nil,
+        language: PocketTtsLanguage = .english,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
     ) -> [TextChunk] {
-        let normalized = normalizeForLanguage(
-            normalizeSmartQuotes(
-                text.trimmingCharacters(in: .whitespacesAndNewlines)),
-            language: language)
+        let preferredMaxTokens = min(preferredMaxTokens ?? maxTokens, maxTokens)
+        // Size chunks on the text the model is given. `normalizeText` collapses
+        // whitespace before synthesis; a count taken before that pass measures
+        // newlines and runs of spaces the model never sees.
+        let normalized = collapseWhitespace(
+            normalizeForLanguage(
+                normalizeSmartQuotes(
+                    text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                language: language))
+
+        func fits(_ candidate: String, isMidSentence: Bool = false) -> Bool {
+            fitsTextChunk(
+                candidate,
+                tokenizer: tokenizer,
+                maxTokens: maxTokens,
+                voiceCachePosition: voiceCachePosition,
+                isMidSentence: isMidSentence,
+                language: language,
+                cacheLen: cacheLen)
+        }
 
         // If it fits in one chunk, return as-is. A single-chunk input is
         // never mid-sentence — it's whatever the caller passed in.
         let tokenCount = tokenizer.encode(normalized).count
-        if tokenCount <= maxTokens {
+        if tokenCount <= preferredMaxTokens && fits(normalized) {
             return [TextChunk(text: normalized, isMidSentence: false)]
         }
 
@@ -904,12 +986,16 @@ public struct PocketTtsSynthesizer {
         // doesn't capitalize them or append a period.
         var pieces: [TextChunk] = []
         for sentence in sentences {
-            let sentenceTokens = tokenizer.encode(sentence).count
-            if sentenceTokens <= maxTokens {
+            if fits(sentence) {
                 pieces.append(TextChunk(text: sentence, isMidSentence: false))
             } else {
                 let subPieces = splitOversizedSentence(
-                    sentence, tokenizer: tokenizer, maxTokens: maxTokens)
+                    sentence,
+                    tokenizer: tokenizer,
+                    maxTokens: maxTokens,
+                    voiceCachePosition: voiceCachePosition,
+                    language: language,
+                    cacheLen: cacheLen)
                 // The first sub-piece keeps the sentence's leading capital and
                 // is treated as a sentence-start; subsequent sub-pieces are
                 // mid-sentence continuations. The last sub-piece carries the
@@ -925,9 +1011,11 @@ public struct PocketTtsSynthesizer {
             }
         }
 
-        // Group pieces into chunks that fit the token limit. Two pieces can
-        // merge only if their mid-sentence flags are compatible; otherwise
-        // we'd lose the boundary information needed for correct prosody.
+        // Group separate pieces only up to the preferred target. A sentence
+        // already above that target remains intact as long as it fits the hard
+        // ceiling. Two pieces can merge only if their mid-sentence flags are
+        // compatible; otherwise we'd lose the boundary information needed for
+        // correct prosody.
         var chunks: [TextChunk] = []
         var current: TextChunk?
 
@@ -947,7 +1035,9 @@ public struct PocketTtsSynthesizer {
 
             let candidate = existing.text + " " + piece.text
             let candidateTokens = tokenizer.encode(candidate).count
-            if candidateTokens <= maxTokens {
+            if candidateTokens <= preferredMaxTokens
+                && fits(candidate, isMidSentence: existing.isMidSentence)
+            {
                 current = TextChunk(
                     text: candidate, isMidSentence: existing.isMidSentence)
             } else {
@@ -967,33 +1057,51 @@ public struct PocketTtsSynthesizer {
 
     /// Split an oversized sentence to fit within the token limit.
     ///
-    /// First tries splitting at clause boundaries (commas, semicolons, colons).
+    /// First tries splitting at clause boundaries (see `splitAtClauseBoundaries`).
     /// Falls back to word-boundary splitting for clauses that still exceed the limit.
     static func splitOversizedSentence(
         _ text: String,
         tokenizer: SentencePieceTokenizer,
-        maxTokens: Int
+        maxTokens: Int,
+        voiceCachePosition: Int? = nil,
+        language: PocketTtsLanguage = .english,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
     ) -> [String] {
-        // First try: split at clause boundaries
-        let clauseParts = splitAtClauseBoundaries(text)
+        func fits(_ candidate: String) -> Bool {
+            fitsTextChunk(
+                candidate,
+                tokenizer: tokenizer,
+                maxTokens: maxTokens,
+                voiceCachePosition: voiceCachePosition,
+                language: language,
+                cacheLen: cacheLen)
+        }
 
-        // Group clause parts into chunks that fit
+        // First try: split at clause boundaries
+        let clauseParts = keepingDecimalEndsWithNext(clauseParts(of: text), fits: fits)
+
+        // Group clause parts into chunks that fit, joined as they were in the text
         var result: [String] = []
         var currentPart = ""
 
-        for part in clauseParts {
-            let candidate = currentPart.isEmpty ? part : currentPart + " " + part
-            let candidateTokens = tokenizer.encode(candidate).count
-
-            if candidateTokens <= maxTokens {
+        for (part, spaced) in clauseParts {
+            let candidate = currentPart.isEmpty ? part : currentPart + (spaced ? " " : "") + part
+            if fits(candidate) {
                 currentPart = candidate
             } else {
                 if !currentPart.isEmpty {
                     result.append(currentPart)
                 }
                 // If single clause part still exceeds limit, split at word boundaries
-                if tokenizer.encode(part).count > maxTokens {
-                    result.append(contentsOf: splitAtWordBoundaries(part, tokenizer: tokenizer, maxTokens: maxTokens))
+                if !fits(part) {
+                    result.append(
+                        contentsOf: splitAtWordBoundaries(
+                            part,
+                            tokenizer: tokenizer,
+                            maxTokens: maxTokens,
+                            voiceCachePosition: voiceCachePosition,
+                            language: language,
+                            cacheLen: cacheLen))
                     currentPart = ""
                 } else {
                     currentPart = part
@@ -1008,19 +1116,70 @@ public struct PocketTtsSynthesizer {
         return result.isEmpty ? [text] : result
     }
 
-    /// Split text at clause punctuation (commas, semicolons, colons).
+    /// Split text at clause punctuation: commas, semicolons, colons, dashes,
+    /// ellipses, and the edges of a bracketed aside.
     ///
-    /// Does not split at commas within numbers (e.g., "3,500").
+    /// These are the places a speaker pauses, so a chunk seam there is covered
+    /// by a pause the listener already expects. Exceptions keep tokens whole:
+    /// - A comma between digits ("3,500") does not split.
+    /// - An en dash or hyphen splits only with a space on each side, so
+    ///   hyphenated words and numeric ranges stay whole. An em dash always splits.
+    /// - Only a bracket opened after a space starts an aside, so "f(x)" and
+    ///   "item(s)" stay whole. The aside splits before its opening bracket and
+    ///   after its closing one; that, like an ellipsis, splits only when a space
+    ///   follows, so trailing punctuation ("aside)," or "…?") stays attached.
     static func splitAtClauseBoundaries(_ text: String) -> [String] {
-        let clauseBreaks: Set<Character> = [",", ";", ":"]
-        var parts: [String] = []
+        clauseParts(of: text).map(\.text)
+    }
+
+    /// `splitAtClauseBoundaries`, with whether whitespace separated each part
+    /// from the one before, so regrouped parts read exactly as the text did
+    /// ("rain—a mix" is not given a space).
+    static func clauseParts(of text: String) -> [(text: String, spaced: Bool)] {
+        let breakAfter: Set<Character> = [",", ";", ":", "\u{2014}"]
+        let breakAfterWhenSpaced: Set<Character> = ["\u{2013}", "-"]
+        let opening: Set<Character> = ["(", "["]
+        let closing: Set<Character> = [")", "]"]
+        var parts: [(text: String, spaced: Bool)] = []
         var current = ""
+        var spacedBefore = false
+        // Whether each open bracket started an aside.
+        var openBrackets: [Bool] = []
         let chars = Array(text)
 
+        func flush() {
+            let trimmed = current.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                spacedBefore = spacedBefore || !current.isEmpty
+            } else {
+                parts.append((trimmed, spacedBefore || current.first?.isWhitespace == true))
+                spacedBefore = current.last?.isWhitespace == true
+            }
+            current = ""
+        }
+
         for (i, char) in chars.enumerated() {
+            let prevIsSpace = i > 0 && chars[i - 1] == " "
+            let nextIsSpace = i + 1 < chars.count && chars[i + 1] == " "
+
+            if opening.contains(char) {
+                openBrackets.append(prevIsSpace)
+                if prevIsSpace {
+                    flush()
+                }
+            }
             current.append(char)
 
-            guard clauseBreaks.contains(char) else { continue }
+            if breakAfterWhenSpaced.contains(char) {
+                guard prevIsSpace && nextIsSpace else { continue }
+            } else if closing.contains(char) {
+                let closesAside = openBrackets.popLast() ?? false
+                guard closesAside && nextIsSpace else { continue }
+            } else if char == "\u{2026}" {
+                guard nextIsSpace else { continue }
+            } else {
+                guard breakAfter.contains(char) else { continue }
+            }
 
             // Don't split at commas between digits (e.g., "3,500")
             if char == "," {
@@ -1031,56 +1190,138 @@ public struct PocketTtsSynthesizer {
                 }
             }
 
-            let trimmed = current.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty {
-                parts.append(trimmed)
-            }
-            current = ""
+            flush()
         }
 
-        let trimmed = current.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty {
-            parts.append(trimmed)
-        }
-
+        flush()
         return parts
+    }
+
+    /// Join a clause part that ends on a decimal number to the part after it
+    /// when the two fit in one chunk, as pocket-tts does, so a chunk doesn't end
+    /// on one. The first chunk of a split sentence gets a period in place of its
+    /// trailing comma, and the model takes the decimal point of
+    /// "a fee of $822.95." for the sentence end, stopping before the decimals.
+    static func keepingDecimalEndsWithNext(
+        _ parts: [(text: String, spaced: Bool)],
+        fits: (String) -> Bool
+    ) -> [(text: String, spaced: Bool)] {
+        var result: [(text: String, spaced: Bool)] = []
+        for part in parts {
+            if let last = result.last,
+                last.text.range(of: #"\d[.,]\d+\W*$"#, options: .regularExpression) != nil
+            {
+                let joined = last.text + (part.spaced ? " " : "") + part.text
+                if fits(joined) {
+                    result[result.count - 1].text = joined
+                    continue
+                }
+            }
+            result.append(part)
+        }
+        return result
     }
 
     /// Split text at word boundaries to fit within the token limit.
     ///
-    /// Avoids orphaning a single trailing word ("…stations-service de" +
-    /// "TotalEnergies") by pre-budgeting one word back from the head chunk
-    /// when the tail would otherwise be a single short word. See issue #584.
+    /// Uses the fewest parts that fit, and balances them: each part closes at the
+    /// word boundary nearest an equal share of the tokens still to place, as long as
+    /// the rest still fits in the parts that remain. Filling every part to the limit
+    /// instead leaves whatever spills past the last full part as a short tail
+    /// ("…the first drops hit" + "the pavement."), and a short chunk is synthesized
+    /// with a prosodic start of its own.
+    ///
+    /// Also avoids orphaning a single trailing word ("…stations-service de" +
+    /// "TotalEnergies") by donating one word back from the preceding chunk.
+    /// See issue #584.
     static func splitAtWordBoundaries(
         _ text: String,
         tokenizer: SentencePieceTokenizer,
-        maxTokens: Int
+        maxTokens: Int,
+        voiceCachePosition: Int? = nil,
+        language: PocketTtsLanguage = .english,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
     ) -> [String] {
         let words = text.split(separator: " ").map(String.init)
         guard words.count > 1 else { return [text] }
 
-        var chunks: [String] = []
-        var currentWords: [String] = []
+        func fits(_ candidate: String) -> Bool {
+            fitsTextChunk(
+                candidate,
+                tokenizer: tokenizer,
+                maxTokens: maxTokens,
+                voiceCachePosition: voiceCachePosition,
+                language: language,
+                cacheLen: cacheLen)
+        }
 
+        func span(_ range: Range<Int>) -> String {
+            words[range].joined(separator: " ")
+        }
+
+        // `suffixStarts[m]` is the earliest index from which the remaining words fit
+        // in `m` parts, filling each part to the limit backwards from the end. The
+        // number of parts that takes is the fewest the text needs.
+        var suffixStarts = [words.count]
+        while let end = suffixStarts.last, end > 0 {
+            var begin = end - 1
+            while begin > 0, fits(span((begin - 1)..<end)) {
+                begin -= 1
+            }
+            suffixStarts.append(begin)
+        }
+        let partCount = suffixStarts.count - 1
+        guard partCount > 1 else { return [text] }
+
+        // Raw token counts add up word by word, which is enough to aim at a share.
+        var tokensBefore = [0]
         for word in words {
-            let candidate = (currentWords + [word]).joined(separator: " ")
-            let tokens = tokenizer.encode(candidate).count
+            tokensBefore.append(tokensBefore[tokensBefore.count - 1] + tokenizer.encode(word).count)
+        }
 
-            if tokens > maxTokens && !currentWords.isEmpty {
-                chunks.append(currentWords.joined(separator: " "))
-                currentWords = [word]
-            } else {
-                currentWords.append(word)
+        var ends: [Int] = []
+        var start = 0
+        for part in 0..<(partCount - 1) {
+            let partsLeft = partCount - part
+            let share = Double(tokensBefore[words.count] - tokensBefore[start]) / Double(partsLeft)
+            func distance(_ end: Int) -> Double {
+                abs(Double(tokensBefore[end] - tokensBefore[start]) - share)
+            }
+            // The rest must still fit in the parts after this one.
+            let earliest = max(start + 1, suffixStarts[partsLeft - 1])
+            let latest = words.count - (partsLeft - 1)
+            // The boundary nearest the share (ties keep the shorter part), stepped
+            // back until the part fits.
+            var end = earliest
+            while end < latest, distance(end + 1) < distance(end) {
+                end += 1
+            }
+            while end > earliest, !fits(span(start..<end)) {
+                end -= 1
+            }
+            ends.append(end)
+            start = end
+        }
+        ends.append(words.count)
+
+        // Token counts can shift by a token when a part is capitalized as a sentence
+        // start, so check the parts and fill each to the limit if any fails.
+        var partEnds = ends
+        if !zip([0] + ends.dropLast(), ends).allSatisfy({ $1 - $0 == 1 || fits(span($0..<$1)) }) {
+            partEnds = []
+            while (partEnds.last ?? 0) < words.count {
+                let partStart = partEnds.last ?? 0
+                var partEnd = partStart + 1
+                while partEnd < words.count, fits(span(partStart..<(partEnd + 1))) {
+                    partEnd += 1
+                }
+                partEnds.append(partEnd)
             }
         }
+        var chunks = zip([0] + partEnds.dropLast(), partEnds).map { span($0..<$1) }
 
-        if !currentWords.isEmpty {
-            chunks.append(currentWords.joined(separator: " "))
-        }
-
-        // If the tail is a single short word (likely orphaned by the greedy
-        // split), shift one word back from the preceding chunk so the tail
-        // has at least two words and prosody is less jarring. Only applies
+        // If the tail is a single short word, shift one word back from the
+        // preceding chunk so the tail has at least two words. Only applies
         // when the preceding chunk has multiple words to give up.
         if chunks.count >= 2, let tail = chunks.last,
             tail.split(separator: " ").count == 1
@@ -1091,8 +1332,10 @@ public struct PocketTtsSynthesizer {
                 let donated = prevWords.last!
                 let newPrev = prevWords.dropLast().joined(separator: " ")
                 let newTail = donated + " " + tail
-                chunks[prevIndex] = newPrev
-                chunks[chunks.count - 1] = newTail
+                if fits(newPrev) && fits(newTail) {
+                    chunks[prevIndex] = newPrev
+                    chunks[chunks.count - 1] = newTail
+                }
             }
         }
 
@@ -1106,7 +1349,7 @@ public struct PocketTtsSynthesizer {
         "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc",
         "inc", "ltd", "co", "corp", "dept", "univ", "govt", "approx",
         "avg", "est", "gen", "gov", "hon", "sgt", "cpl", "pvt", "capt",
-        "lt", "col", "maj", "cmdr", "adm", "rev", "sen", "rep",
+        "lt", "col", "maj", "cmdr", "adm", "rev", "sen", "rep", "e.g", "i.e",
     ]
 
     /// French abbreviations that end with a period but don't end a sentence.
@@ -1131,7 +1374,7 @@ public struct PocketTtsSynthesizer {
         switch language {
         case .french24L:
             return frenchAbbreviations
-        case .english, .german, .german24L, .italian, .italian24L,
+        case .english, .english2026Apr, .german, .german24L, .italian, .italian24L,
             .portuguese, .portuguese24L, .spanish, .spanish24L:
             return abbreviations
         }
@@ -1140,6 +1383,8 @@ public struct PocketTtsSynthesizer {
     /// Split text into sentences at `.!?` boundaries.
     ///
     /// Handles abbreviations (e.g., "Dr.", "Prof.") by not splitting after them.
+    /// Closing quotes and brackets right after the punctuation stay with the
+    /// sentence they close (`"Stop!"`, `(quietly.)`).
     ///
     /// The `language` parameter selects the abbreviation table; English is the
     /// default. French (`.french24L`) uses `frenchAbbreviations` for civility
@@ -1152,11 +1397,19 @@ public struct PocketTtsSynthesizer {
         var sentences: [String] = []
         var current = ""
         let chars = Array(text)
+        // Characters before this index are already in `current`.
+        var resumeAt = 0
 
         for (i, char) in chars.enumerated() {
+            guard i >= resumeAt else { continue }
             current.append(char)
 
             guard ".!?".contains(char) else { continue }
+
+            // A run of sentence punctuation ("...", "?!") ends one sentence, once.
+            if i + 1 < chars.count, ".!?".contains(chars[i + 1]) {
+                continue
+            }
 
             // For periods, check if this is an abbreviation
             if char == "." {
@@ -1175,10 +1428,19 @@ public struct PocketTtsSynthesizer {
                     continue
                 }
 
-                // Skip if followed by a digit (e.g., "3.5")
-                if i + 1 < chars.count, chars[i + 1].isNumber {
+                // Skip if followed by a letter or digit without a space: a decimal,
+                // an address or a dotted abbreviation ("3.5", "www.kyutai.org", "p.m.")
+                if i + 1 < chars.count, chars[i + 1].isLetter || chars[i + 1].isNumber {
                     continue
                 }
+            }
+
+            // Closing quotes and brackets right after the punctuation end the
+            // sentence with it, so the next sentence does not start with them.
+            resumeAt = i + 1
+            while resumeAt < chars.count, closingPunctuation.contains(chars[resumeAt]) {
+                current.append(chars[resumeAt])
+                resumeAt += 1
             }
 
             let trimmed = current.trimmingCharacters(in: .whitespaces)
@@ -1232,6 +1494,110 @@ public struct PocketTtsSynthesizer {
         let wordCount = text.split(separator: " ").count
         let genLenSec = Double(wordCount) + 2.0
         return Int(genLenSec * 12.5)
+    }
+
+    /// Estimate the cache space a normally paced rendering needs.
+    ///
+    /// This is intentionally separate from `estimateMaxFrames`, whose
+    /// one-second-per-word allowance is a broad generation timeout rather
+    /// than a realistic chunk-sizing budget. Half a second per word plus two
+    /// seconds for pauses and trailing audio keeps ordinary long sentences
+    /// intact while still reserving cache space for generated frames.
+    static func estimateRequiredCacheFrames(text: String) -> Int {
+        let wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
+        let estimatedSeconds = Double(wordCount) * 0.5 + 2.0
+        return max(1, Int(ceil(estimatedSeconds * 12.5)))
+    }
+
+    /// Whether a text chunk fits both the caller's token ceiling and the
+    /// fixed KV cache after normalization performed by synthesis.
+    static func fitsTextChunk(
+        _ text: String,
+        tokenizer: SentencePieceTokenizer,
+        maxTokens: Int,
+        voiceCachePosition: Int?,
+        isMidSentence: Bool = false,
+        language: PocketTtsLanguage = .english,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
+    ) -> Bool {
+        let normalized = normalizeText(
+            text, isMidSentence: isMidSentence, language: language
+        ).text
+        let textTokenCount = tokenizer.encode(normalized).count
+        guard textTokenCount <= maxTokens else { return false }
+        guard let voiceCachePosition else { return true }
+
+        return voiceCachePosition + textTokenCount
+            + estimateRequiredCacheFrames(text: normalized)
+            <= cacheLen
+    }
+
+    /// Bound a generation loop to the positions still available after
+    /// conditioning. This prevents a late KV overflow after audio frames have
+    /// already been emitted to a streaming caller.
+    static func boundedGenerationFrameCount(
+        text: String, cachePosition: Int, cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
+    ) -> Int {
+        let remaining = max(0, cacheLen - cachePosition)
+        return min(estimateMaxFrames(text: text), remaining)
+    }
+
+    /// Reject a generation that reached the cache boundary before it could
+    /// observe EOS and emit the configured trailing frames. Streaming callers
+    /// may already have received frames, so this must surface as an error rather
+    /// than reporting truncated audio as a successful utterance.
+    static func validateGenerationCompleted(
+        generatedFrameLimit: Int,
+        cachePosition: Int,
+        eosStep: Int?,
+        framesAfterEos: Int,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
+    ) throws {
+        let remaining = max(0, cacheLen - cachePosition)
+        guard generatedFrameLimit == remaining else { return }
+        if let eosStep, eosStep + framesAfterEos <= generatedFrameLimit {
+            return
+        }
+        throw PocketTTSError.processingFailed(
+            "PocketTTS generation exhausted the KV cache before completing the text: "
+                + "conditioning ended at position \(cachePosition), capacity "
+                + "\(cacheLen)")
+    }
+
+    /// Number of cache positions occupied by voice conditioning before text
+    /// prefill starts. Shipped voices carry the exact baked offset; cloned
+    /// voices prepend one `bos_before_voice` token to their prompt frames.
+    static func voiceCachePosition(for voiceData: PocketTtsVoiceData) -> Int {
+        if let snapshot = voiceData.cacheSnapshot {
+            return snapshot.layers.map(\.offset).max() ?? snapshot.cacheSeqLen
+        }
+        return voiceData.promptLength > 0 ? voiceData.promptLength + 1 : 0
+    }
+
+    /// Clamp the caller's hard text ceiling to leave at least one generation
+    /// position. Chunking reserves the estimated speech frames separately.
+    static func effectiveMaxTokensPerChunk(
+        requested: Int,
+        voiceCachePosition: Int,
+        cacheLen: Int = PocketTtsConstants.kvCacheMaxLen
+    ) throws -> Int {
+        guard requested > 0 else {
+            throw PocketTTSError.processingFailed(
+                "PocketTTS maxTokensPerChunk must be greater than zero")
+        }
+        guard voiceCachePosition >= 0 else {
+            throw PocketTTSError.processingFailed(
+                "PocketTTS voice cache position cannot be negative")
+        }
+
+        let available = cacheLen - voiceCachePosition - 1
+        guard available > 0 else {
+            throw PocketTTSError.processingFailed(
+                "PocketTTS voice conditioning uses \(voiceCachePosition) of "
+                    + "\(cacheLen) cache positions, leaving too little "
+                    + "room for generation")
+        }
+        return min(requested, available)
     }
 
     /// Create the BOS embedding as an MLMultiArray [32].
@@ -1293,3 +1659,4 @@ public struct PocketTtsSynthesizer {
     }
 
 }
+#endif

@@ -33,6 +33,40 @@ final class ArchiveFilePolicyTests: XCTestCase {
                           ArchiveFilePolicy.identity(first.appendingPathComponent("a.zim"), documents: first))
     }
 
+    func testNonSuccessStatusKeepsTheStatusCodeInTheError() throws {
+        for code: Int? in [403, 416, 404, nil] {
+            XCTAssertThrowsError(try ArchiveFilePolicy.requireSuccessfulStatus(code)) { error in
+                XCTAssertEqual(error as? DownloadHTTPStatusError,
+                               DownloadHTTPStatusError(statusCode: code))
+                let text = error.localizedDescription
+                if let code {
+                    XCTAssertTrue(text.contains("HTTP \(code)"), text)
+                } else {
+                    XCTAssertTrue(text.contains("no HTTP response"), text)
+                }
+            }
+        }
+        XCTAssertNoThrow(try ArchiveFilePolicy.requireSuccessfulStatus(200))
+        XCTAssertNoThrow(try ArchiveFilePolicy.requireSuccessfulStatus(206))
+        // The ZIM path reports the same typed status error.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("<Error>AccessDenied</Error>".utf8).write(to: file)
+        XCTAssertThrowsError(try ArchiveFilePolicy.validateDownload(file, statusCode: 403, filename: "a.zim")) {
+            XCTAssertEqual($0 as? DownloadHTTPStatusError, DownloadHTTPStatusError(statusCode: 403))
+        }
+    }
+
+    func testFileMatchesExpectedSize() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertFalse(ArchiveFilePolicy.fileMatchesExpectedSize(file, expectedBytes: 4))
+        try Data([1, 2, 3, 4]).write(to: file)
+        XCTAssertTrue(ArchiveFilePolicy.fileMatchesExpectedSize(file, expectedBytes: 4))
+        XCTAssertFalse(ArchiveFilePolicy.fileMatchesExpectedSize(file, expectedBytes: 5))
+        XCTAssertFalse(ArchiveFilePolicy.fileMatchesExpectedSize(file, expectedBytes: 0))
+    }
+
     func testHTTPErrorWrongFormatAndTruncatedDownloadsFail() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

@@ -549,13 +549,9 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         let inputEmbedding = languageModel.model.embedTokens(inputIds)
-        // false: only the first returned value is consumed (it comes from
-        // the last layer directly, not from the collected states) — `true`
-        // made the encoder append every one of its ~27 per-layer outputs
-        // per image forward just to drop them here.
         let (hiddenState, _, _) = self.visionModel(
             pixelValues.transposed(0, 2, 3, 1).asType(inputEmbedding.dtype),
-            outputHiddenStates: false
+            outputHiddenStates: true
         )
 
         var imageFeatures = hiddenState[.newAxis, .ellipsis].asType(inputEmbedding.dtype)
@@ -601,7 +597,10 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
         return (finalEmbedding, finalAttentionMask4d)
     }
 
-    public func prepare(_ input: LMInput, cache: [any KVCache], windowSize: Int?) throws
+    public func prepare(
+        _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws
         -> PrepareResult
     {
         guard let image = input.image else { throw VLMError.imageRequired }
@@ -614,6 +613,8 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
         let result = languageModel(
             inputIds, cache: cache, inputEmbedding: inputEmbedding, mask: finalAttentionMask4d)
 
+        let total = inputEmbedding.dim(1)
+        prefill.progress?(total, total)
         return .logits(result)
     }
 

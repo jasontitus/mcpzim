@@ -1,0 +1,142 @@
+[smoke] device profile: balanced (≈8 GB) · quantizedKV=true
+[smoke] MLX cache limit: 384 MB
+[Qwen] load() start; modelId=mlx-community/Qwen3.5-4B-MLX-4bit
+[Qwen] downloading weights from HF Hub…
+[Qwen] download 0%
+[Qwen] download 0%
+[Qwen] download 100%
+[Qwen] container ready
+[Qwen] generate() prompt=234 chars, maxTokens=96
+[Qwen] encoded 47 tokens in 0.00s
+[Qwen] perf start · prompt=234 chars · lock=0.000s · tokenize=47 tok/0.002s · thermal=fair · footprint=2361 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 47 tokens — no existing cache (LCP=0, cached.count=0, prompt.count=47) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 47 tokens — no existing cache (LCP=0, cached.count=0, prompt.count=47) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=47 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=47 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=47 tok · LCP candidate=0 · reused=0 · mode=mlx-fresh · batches=1 · 0.366s · 128.6 tok/s · footprint=2547 MB (Δ+186)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.20s (3 chars)
+[Qwen] perf first token · TTFT=0.569s · after-prefill=0.201s
+[Qwen] perf complete · output=28 tok · generation=1.465s/19.12 tok/s · steady-decode=27 tok/1.357s/19.90 tok/s · TTFT=0.569s · total=2.034s · stop=eos_or_max · thermal=fair · footprint=2425 MB (Δ+64)
+[Qwen] generate() finished — 28 chunks, 2.03s total
+[smoke] qwen35-4b-4bit · capital · prompt=47 reused=0 out=28 · prefill=0.366s ttft=0.569s decode=19.90 tok/s · stop=eos_or_max
+  >>> The capital of Lithuania is Vilnius. It is situated on the Vilnia River, which flows through the city and into the Baltic Sea.
+[Qwen] generate() prompt=211 chars, maxTokens=96
+[Qwen] encoded 42 tokens in 0.00s
+[Qwen] perf start · prompt=211 chars · lock=0.000s · tokenize=42 tok/0.002s · thermal=fair · footprint=2425 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 42 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=75, prompt.count=42) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 42 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=75, prompt.count=42) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=42 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=42 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=42 tok · LCP candidate=75 · reused=0 · mode=mlx-fresh · batches=1 · 0.329s · 127.7 tok/s · footprint=2538 MB (Δ+113)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.23s (6 chars)
+[Qwen] perf first token · TTFT=0.561s · after-prefill=0.230s
+[Qwen] streaming · 40 chunks
+[Qwen] perf complete · output=63 tok · generation=3.827s/16.46 tok/s · steady-decode=62 tok/3.753s/16.52 tok/s · TTFT=0.561s · total=4.387s · stop=eos_or_max · thermal=fair · footprint=2427 MB (Δ+1)
+[Qwen] generate() finished — 63 chunks, 4.39s total
+[smoke] qwen35-4b-4bit · photosynthesis · prompt=42 reused=0 out=63 · prefill=0.329s ttft=0.561s decode=16.52 tok/s · stop=eos_or_max
+  >>> Photosynthesis is how plants make their own food using sunlight, water, and carbon dioxide. Inside their leaves, they use a special green pigment called chlorophyll to capture light energy, which helps them turn water and air into sugar for growth. This process also releases oxygen as a helpful side effect that we breathe.
+[Qwen] generate() prompt=259 chars, maxTokens=96
+[Qwen] encoded 54 tokens in 0.00s
+[Qwen] perf start · prompt=259 chars · lock=0.000s · tokenize=54 tok/0.001s · thermal=fair · footprint=2421 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 54 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=105, prompt.count=54) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 54 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=105, prompt.count=54) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=54 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=54 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=54 tok · LCP candidate=105 · reused=0 · mode=mlx-fresh · batches=1 · 0.308s · 175.5 tok/s · footprint=2568 MB (Δ+146)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.22s (3 chars)
+[Qwen] perf first token · TTFT=0.533s · after-prefill=0.223s
+[Qwen] perf complete · output=8 tok · generation=0.439s/18.21 tok/s · steady-decode=7 tok/0.345s/20.30 tok/s · TTFT=0.533s · total=0.972s · stop=eos_or_max · thermal=fair · footprint=2528 MB (Δ+107)
+[Qwen] generate() finished — 8 chunks, 0.97s total
+[smoke] qwen35-4b-4bit · punctuation · prompt=54 reused=0 out=8 · prefill=0.308s ttft=0.533s decode=20.30 tok/s · stop=eos_or_max
+  >>> Why don't you like the weather?
+[Qwen] generate() prompt=261 chars, maxTokens=96
+[Qwen] encoded 50 tokens in 0.00s
+[Qwen] perf start · prompt=261 chars · lock=0.000s · tokenize=50 tok/0.002s · thermal=fair · footprint=2506 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 50 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=62, prompt.count=50) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 50 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=62, prompt.count=50) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=50 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=50 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=50 tok · LCP candidate=62 · reused=0 · mode=mlx-fresh · batches=1 · 0.301s · 165.9 tok/s · footprint=2559 MB (Δ+53)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.22s (2 chars)
+[Qwen] perf first token · TTFT=0.528s · after-prefill=0.225s
+[Qwen] streaming · 40 chunks
+[Qwen] perf complete · output=62 tok · generation=2.983s/20.78 tok/s · steady-decode=61 tok/2.894s/21.07 tok/s · TTFT=0.528s · total=3.511s · stop=eos_or_max · thermal=fair · footprint=2429 MB (Δ-77)
+[Qwen] generate() finished — 62 chunks, 3.51s total
+[smoke] qwen35-4b-4bit · long_list · prompt=50 reused=0 out=62 · prefill=0.301s ttft=0.528s decode=21.07 tok/s · stop=eos_or_max
+  >>> Hydrogen (H), Helium (He), Lithium (Li), Beryllium (Be), Boron (B), Carbon (C), Nitrogen (N), Oxygen (O), Fluorine (F), Neon (Ne), Sodium (Na), and Magnesium (Mg).
+[Qwen] generate() prompt=215 chars, maxTokens=160
+[Qwen] encoded 42 tokens in 0.00s
+[Qwen] perf start · prompt=215 chars · lock=0.000s · tokenize=42 tok/0.001s · thermal=fair · footprint=2422 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 42 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=112, prompt.count=42) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 42 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=112, prompt.count=42) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=42 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=42 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=42 tok · LCP candidate=112 · reused=0 · mode=mlx-fresh · batches=1 · 0.269s · 156.4 tok/s · footprint=2538 MB (Δ+116)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.20s (1 chars)
+[Qwen] perf first token · TTFT=0.465s · after-prefill=0.196s
+[Qwen] streaming · 40 chunks
+[Qwen] streaming · 80 chunks
+[Qwen] perf complete · output=91 tok · generation=4.099s/22.20 tok/s · steady-decode=90 tok/4.023s/22.37 tok/s · TTFT=0.465s · total=4.564s · stop=eos_or_max · thermal=fair · footprint=2433 MB (Δ+11)
+[Qwen] generate() finished — 91 chunks, 4.56s total
+[smoke] qwen35-4b-4bit · multiturn_1 · prompt=42 reused=0 out=91 · prefill=0.269s ttft=0.465s decode=22.37 tok/s · stop=eos_or_max
+  >>> Vilnius has been continuously inhabited since the 10th century and became the capital of the Grand Duchy of Lithuania in 1323. It later served as the capital of the Polish-Lithuanian Commonwealth until 1795, when it was occupied by the Russian Empire. The city was liberated by the Soviet Union in 1991, marking the end of over 120 years of foreign rule.
+[Qwen] generate() prompt=680 chars, maxTokens=96
+[Qwen] encoded 154 tokens in 0.00s
+[Qwen] perf start · prompt=680 chars · lock=0.000s · tokenize=154 tok/0.003s · thermal=fair · footprint=2427 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache HIT: reusing 133/154 prompt tokens, prefilling 21 new · cache=32L[KVCacheSimple/MambaCache] off=0…134
+[Qwen] cache HIT: reusing 133/154 prompt tokens, prefilling 21 new · cache=32L[KVCacheSimple/MambaCache] off=0…134
+  [provider] generateTokens ← input=21 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…134, hit=true
+[Qwen] generateTokens ← input=21 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…134, hit=true
+[Qwen] perf prefill · prompt=154 tok · LCP candidate=133 · reused=133 · mode=mlx-reuse · batches=1 · 0.187s · 112.3 tok/s · footprint=2488 MB (Δ+62)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.16s (1 chars)
+[Qwen] perf first token · TTFT=0.354s · after-prefill=0.164s
+[Qwen] streaming · 40 chunks
+[Qwen] perf complete · output=52 tok · generation=3.166s/16.43 tok/s · steady-decode=51 tok/3.084s/16.54 tok/s · TTFT=0.354s · total=3.520s · stop=eos_or_max · thermal=fair · footprint=2429 MB (Δ+2)
+[Qwen] generate() finished — 52 chunks, 3.52s total
+[smoke] qwen35-4b-4bit · multiturn_2 · prompt=154 reused=133 out=52 · prefill=0.187s ttft=0.354s decode=16.54 tok/s · stop=eos_or_max
+  >>> Vilnius became the capital of the Grand Duchy of Lithuania in 1323. It officially served as the capital of the Polish-Lithuanian Commonwealth from 1569 until the partitions of Poland in 1795.
+[Qwen] generate() prompt=163 chars, maxTokens=64
+[Qwen] encoded 34 tokens in 0.00s
+[Qwen] perf start · prompt=163 chars · lock=0.000s · tokenize=34 tok/0.002s · thermal=fair · footprint=2427 MB
+[Qwen] sampler · temp=0.00 · top-p=1.00 · top-k=0 · presence=0.00
+  [provider] cache MISS: full prefill 34 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=206, prompt.count=34) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+[Qwen] cache MISS: full prefill 34 tokens — LCP<cached.count (prompt diverged) (LCP=23, cached.count=206, prompt.count=34) · cache=32L[KVCacheSimple/MambaCache] off=0…0
+  [provider] generateTokens ← input=34 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] generateTokens ← input=34 tokens, cache=32L[KVCacheSimple/MambaCache] off=0…0, hit=false
+[Qwen] perf prefill · prompt=34 tok · LCP candidate=206 · reused=0 · mode=mlx-fresh · batches=1 · 0.252s · 134.8 tok/s · footprint=2518 MB (Δ+91)
+[Qwen] stream opened — awaiting first token…
+[Qwen] first token after 0.18s (7 chars)
+[Qwen] perf first token · TTFT=0.438s · after-prefill=0.184s
+[Qwen] streaming · 40 chunks
+[Qwen] perf complete · output=64 tok · generation=3.320s/19.28 tok/s · steady-decode=63 tok/3.280s/19.21 tok/s · TTFT=0.438s · total=3.758s · stop=eos_or_max · thermal=fair · footprint=2426 MB (Δ-2)
+[Qwen] generate() finished — 64 chunks, 3.76s total
+[smoke] qwen35-4b-4bit · raw_thinking · prompt=34 reused=0 out=64 · prefill=0.252s ttft=0.438s decode=19.21 tok/s · stop=eos_or_max
+  >>> <think>
+  >>> Thinking Process:
+  >>> 
+  >>> 1.  **Analyze the Request:**
+  >>>     *   Question: "Is 91 prime?"
+  >>>     *   Constraint: Answer in two or three sentences.
+  >>>     *   Style: Concise, factual.
+  >>> 
+  >>> 2.  **Determine the Fact:**
+  >>>    
+[smoke] raw_thinking contains </think> or reasoning text: true
+[smoke] raw_thinking stripReasoning → 208 chars
+[smoke] round-trip OK   23 tok · Hello , world . Is it ? Yes ! I 'm sure they 're right , it 's fine .
+[smoke] round-trip OK   19 tok · {"name": "search", "arguments": {"query": "Vilnius , Lithuania"}}
+[smoke] round-trip OK   25 tok · Don't stop — it's 5 p.m. in São Paulo; naïve café résumé 東京 🚀.
+[Qwen] unloaded + drained MLX pool
+[smoke] wrote /Users/jasontitus/experiments/mcpzim-wt-mlx/tools/mlx-upgrade-2026-11/ab/qwen-quant/A-3.json

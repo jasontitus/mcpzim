@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import XCTest
+import MCPZimKit
 @testable import MCPZimChatMac
 
 @MainActor
@@ -46,6 +47,70 @@ final class TTSNormalizationTests: XCTestCase {
             normalized,
             "Continue on Hamilton Drive for 0 point 2 miles, then turn onto Main Street"
         )
+    }
+}
+
+/// Each engine's single text entry point must run the shared normalizer
+/// with its own profile. `speak`/`speakChunk` call exactly these functions:
+/// Kokoro `speak`/`speakChunk`/warm-up/benchmark → `prepForTTS`; Supertonic
+/// `speak` → `speakChunk` → `spokenText`; System `speakChunk` (protocol
+/// default) → `speak` → `spokenText`.
+final class EngineSpeechTextTests: XCTestCase {
+    private let markdownAnswer = "## Reign\n- **Henry VIII** ruled c. 1509–1547 [1]; see [this](https://x.org/a)."
+
+    func testKokoroEntryPointUsesKokoroProfile() {
+        XCTAssertEqual(KokoroTTSService.prepForTTS(markdownAnswer),
+                       SpeechTextNormalizer.normalize(markdownAnswer, for: .kokoro))
+        XCTAssertEqual(KokoroTTSService.prepForTTS(markdownAnswer),
+                       "Reign.\nHenry the Eighth ruled circa 1509 to 1547; see this.")
+    }
+
+    func testSupertonicEntryPointNormalizesMarkdownAndNumerals() {
+        XCTAssertEqual(Supertonic3TTSService.spokenText(markdownAnswer),
+                       "Reign.\nHenry the Eighth ruled circa 1509 to 1547; see this.")
+        XCTAssertEqual(Supertonic3TTSService.spokenText("**"), "")
+    }
+
+    func testSystemEntryPointOnlyCleansMarkup() {
+        XCTAssertEqual(SystemTTSService.spokenText(markdownAnswer),
+                       "Reign.\nHenry VIII ruled c. 1509–1547; see this.")
+    }
+
+    func testRouteBugFixesReachTheKokoroPath() {
+        XCTAssertEqual(KokoroTTSService.prepForTTS("the US Senate in the World War I-era"),
+                       "the US Senate in the World War One era")
+        XCTAssertEqual(KokoroTTSService.prepForTTS("[Kokoro](/kˈOkəɹO/) (test)"),
+                       "[Kokoro](/kˈOkəɹO/), test")
+    }
+}
+
+@MainActor
+final class NarrationLanguageTests: XCTestCase {
+    private final class MetadataReader: ZimReader, @unchecked Sendable {
+        let metadata: ZimMetadata
+        init(language: String) { metadata = ZimMetadata(name: "w", language: language) }
+        var kind: ZimKind { .wikipedia }
+        var hasFullTextIndex: Bool { false }
+        var hasTitleIndex: Bool { false }
+        var hasRoutingData: Bool { false }
+        func read(path: String) throws -> ZimEntry? { nil }
+        func readMainPage() throws -> ZimEntry? { nil }
+    }
+
+    func testNarratedArchiveLanguageComesFromZimMetadata() {
+        let library = [
+            ChatSession.LibraryEntry(url: URL(fileURLWithPath: "/z/wikipedia_fr_all_maxi.zim"),
+                                     reader: MetadataReader(language: "fra")),
+            ChatSession.LibraryEntry(url: URL(fileURLWithPath: "/z/wikipedia_en_all_maxi.zim"),
+                                     reader: MetadataReader(language: "eng")),
+        ]
+        let fr = ChatSession.speechLanguage(forZim: "wikipedia_fr_all_maxi.zim", in: library)
+        XCTAssertEqual(fr, "fr")
+        XCTAssertEqual(SpeechLanguagePolicy.route(contentLanguage: fr), .system(languageCode: "fr"))
+        let en = ChatSession.speechLanguage(forZim: "wikipedia_en_all_maxi.zim", in: library)
+        XCTAssertEqual(SpeechLanguagePolicy.route(contentLanguage: en), .neural)
+        XCTAssertNil(ChatSession.speechLanguage(forZim: "missing.zim", in: library))
+        XCTAssertNil(ChatSession.speechLanguage(forZim: nil, in: library))
     }
 }
 

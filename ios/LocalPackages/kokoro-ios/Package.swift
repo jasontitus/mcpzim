@@ -16,10 +16,10 @@ let package = Package(
     ),
   ],
   dependencies: [
-    // Upstream pins exact 0.30.2 which conflicts with
-    // Swift-gemma4-core's 0.31+ requirement. Loosen to a range —
-    // CastCircle does the same in its vendored copy and the call
-    // sites are compatible from 0.29 onward.
+    // Upstream pins exact 0.30.2, which conflicts with the vendored
+    // mlx-swift-lm's `.upToNextMinor` requirement (0.33.x since
+    // 2026-11-26). Keep this open-ended so the app resolves ONE
+    // mlx-swift; the call sites are compatible from 0.29 through 0.33.
     .package(url: "https://github.com/ml-explore/mlx-swift", from: "0.29.1"),
     // .package(url: "https://github.com/mlalma/eSpeakNGSwift", from: "1.0.1"),
     .package(url: "https://github.com/mlalma/MisakiSwift", from: "1.0.4"),

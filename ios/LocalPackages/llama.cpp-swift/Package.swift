@@ -3,7 +3,7 @@
 // Wrapper SPM package over the upstream llama.cpp XCFramework.
 //
 // Vendored from:
-//   PrismML-Eng/llama.cpp release tag `prism-b12220-41c86f7` (2026-11-25).
+//   PrismML-Eng/llama.cpp release tag `prism-b12232-f702476` (2026-11-25).
 //   This build supplies the Q1_0_g128 Metal path for the phone's Bonsai 27B
 //   1-bit model and the PQ2_0 + Hadamard-activation runtime that Ternary
 //   Bonsai 2.5 27B (Mac) requires. It REJECTS the legacy Prism Q2_0 layout

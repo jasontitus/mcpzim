@@ -70,7 +70,7 @@ These are the next bars to push if we need more headroom:
    require re-loading the container; (b) native tool-call event parsing
    (the `.toolCall` case we currently ignore is a placeholder waiting for
    real wiring); (c) prompt-caching / prefix reuse across turns.
-6. **CoreKiwix.xcframework > 14.2.0** — libzim has per-release perf
+6. **CoreKiwix.xcframework** (refreshed 2026-11-26 to 14.2.1-2 / libzim 9.7.0) — libzim has per-release perf
    improvements (cluster-cache tuning is on their roadmap). Refresh the
    vendored framework periodically.
 7. **Kiwix-shared ZIMs via Files** — see README; need security-scoped
