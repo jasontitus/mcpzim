@@ -179,7 +179,9 @@ public enum SourceBoundAnswer {
                             || (term.contains(" ") && sentence.lowercased().contains(term))
                     }
                 }.count
-                if !broad && covered < keywords.count { continue }
+                // A cause-of-death assertion already establishes the subject
+                // and relation. It can use "succumbed" instead of "die".
+                if contract?.relation != .causeOfDeath && !broad && covered < keywords.count { continue }
                 var score = weighted.reduce(0.0) { sum, term in
                     sum + (words.contains(ArticleHeuristics.stem(term.term)) ? Double(term.weight) : 0)
                 }

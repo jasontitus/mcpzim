@@ -4,13 +4,18 @@ import Foundation
 /// of a relationship: an authorship question needs a subject, an authorship
 /// assertion and an identifiable work, not an incidental occurrence of 'write'.
 public struct EvidenceQuestion: Equatable, Sendable {
-    public enum Relation: String, Sendable { case authoredWorks, birthplace }
+    public enum Relation: String, Sendable { case authoredWorks, birthplace, causeOfDeath }
     public let relation: Relation
     public let workKind: String?
     private let permitsArticleSubject: Bool
+    private var deathSubject: String? = nil
 
     public static func parse(_ question: String) -> EvidenceQuestion? {
         let q = question.lowercased()
+        if let subject = causeOfDeathSubject(q) {
+            return .init(relation: .causeOfDeath, workKind: nil,
+                         permitsArticleSubject: true, deathSubject: subject)
+        }
         if q.range(of: #"\bwhere\b"#, options: .regularExpression) != nil,
            q.range(of: #"\bborn\b"#, options: .regularExpression) != nil {
             let relativeOrMultiple = q.range(of: #"['’]s\b|\b(?:mother|father|parents|brother|sister|son|daughter|wife|husband|and|or)\b"#, options: .regularExpression) != nil
@@ -21,6 +26,60 @@ public struct EvidenceQuestion: Equatable, Sendable {
         let kinds = ["play", "book", "novel", "poem", "song", "essay", "story"]
         let words = Set(ArticleHeuristics.questionKeywords(q).map(ArticleHeuristics.stem))
         return .init(relation: .authoredWorks, workKind: kinds.first { words.contains($0) }, permitsArticleSubject: true)
+    }
+
+    private static func causeOfDeathSubject(_ question: String) -> String? {
+        let patterns = [
+            #"how\s+did\s+(.+?)\s+(?:die|pass away)"#,
+            #"what\s+did\s+(.+?)\s+die\s+(?:of|from)"#,
+            #"what\s+(?:was|is)\s+the\s+cause\s+of\s+death\s+(?:of|for)\s+(.+?)"#,
+            #"what\s+(?:was|is)\s+(his|her|their|the)\s+cause\s+of\s+death"#,
+            #"what\s+(?:was|is)\s+(.+?)['’]s\s+cause\s+of\s+death"#,
+            #"what\s+caused\s+(.+?)(?:['’]s)?\s+death"#,
+        ]
+        for pattern in patterns {
+            guard let regex = RegexCache.shared.compiled(
+                #"^\s*(?:(?:and|so)\s+)?"# + pattern + #"[?.!\s]*$"#),
+                let match = regex.firstMatch(in: question, range: NSRange(question.startIndex..., in: question)),
+                let range = Range(match.range(at: 1), in: question) else { continue }
+            return String(question[range])
+        }
+        return nil
+    }
+
+    private func acceptsDeathCause(sentence: String, preceding: [String], article: String,
+                                   topic: String, section: String) -> Bool {
+        guard let requested = deathSubject else { return false }
+        let person = topic.replacingOccurrences(of: #"\s+\([^()]+\)$"#, with: "", options: .regularExpression)
+        let surname = person.split(separator: " ").last.map(String.init) ?? person
+        let contextualSubjects = ["he", "she", "they", "him", "his", "her", "them", "their", "the"]
+        guard contextualSubjects.contains(requested) || [person, surname].contains(
+            where: { EntityResolutionPolicy.sameTitle($0, requested) }) else { return false }
+
+        let isBiography = EntityResolutionPolicy.sameTitle(article, topic)
+        let names = (isBiography ? [person, surname] : [person])
+            .map(NSRegularExpression.escapedPattern(for:))
+        let namedActor = "(?:" + names.joined(separator: "|") + ")"
+        // A first sentence under Death belongs to the biography subject.
+        // Elsewhere require a named assertion, or a pronoun immediately
+        // after a sentence that states the subject's death.
+        let deathHeading = section.range(of: #"(?i)^(?:(?:illness|later years|final years) and )?death$"#,
+                                         options: .regularExpression) != nil
+        let followsNamedDeath = preceding.last?.range(
+            of: "(?i)^" + namedActor
+                + #"\s+(?:died|passed away)\b(?:(?!\b(?:and|but|while|when|whose)\b)[^;])*[.]$"#,
+            options: .regularExpression) != nil
+        let anchored = isBiography && ((preceding.isEmpty && deathHeading) || followsNamedDeath)
+        let actor = anchored ? "(?:" + namedActor + "|he|she|they)" : namedActor
+        let possessive = anchored ? "(?:" + namedActor + "['’]s|his|her|their)" : namedActor + "['’]s"
+        let date = #"(?:\s+on\s+(?:\p{L}+\s+\d{1,2},?\s+\d{3,4}|\d{1,2}\s+\p{L}+\s+\d{3,4}))?,?"#
+        let assertion = #"(?:(?:died|passed away)"# + date
+            + #"\s+(?:of|from|due to|as a result of)|succumbed to|was killed by)"#
+        let causalPhrase = "(?i)^(?:" + actor + #"\s+"# + assertion
+            + "|" + possessive + #"\s+death\s+(?:was caused by|resulted from)|the cause of\s+"#
+            + possessive + #"\s+death\s+was)\s+"#
+        return sentence.range(of: causalPhrase + #"(?!(?:unknown|undetermined|unspecified)\b)\S"#,
+                              options: .regularExpression) != nil
     }
 
     public static func lemma(_ word: String) -> String {
@@ -37,6 +96,10 @@ public struct EvidenceQuestion: Equatable, Sendable {
     /// cannot borrow the article subject merely by occurring in its article.
     func accepts(sentence: String, preceding: [String], article: String,
                  topic: String, section: String) -> Bool {
+        if relation == .causeOfDeath {
+            return acceptsDeathCause(sentence: sentence, preceding: preceding, article: article,
+                                     topic: topic, section: section)
+        }
         let names = [topic, topic.split(separator: " ").last.map(String.init) ?? topic]
             .map(NSRegularExpression.escapedPattern(for:))
         let subject = "(?:" + names.joined(separator: "|") + ")"

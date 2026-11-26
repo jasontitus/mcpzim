@@ -46,6 +46,7 @@ tools/fine-tune/*.jsonl
 tools/fine-tune/logs/
 tools/fine-tune/ft-out-*/
 *.gguf
+!ios/MCPZimChat/Resources/Bonsai-27B-Q1-MCPZim-LoRA-step64.gguf
 
 # logpipe: raw device logs + built corpus contain user queries/GPS — keep local
 eval/corpus/raw/

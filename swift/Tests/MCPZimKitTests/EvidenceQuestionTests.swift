@@ -2,6 +2,41 @@ import XCTest
 @testable import MCPZimKit
 
 final class EvidenceQuestionTests: XCTestCase {
+    func testDeathFollowUpSelectsTheCauseRatherThanGermanTitles() {
+        let topic = "Benjamin Franklin"
+        let cause = "Franklin died from a pleuritic attack at his home in Philadelphia on April 17, 1790, at age 84."
+        let distractors: [SourceBoundAnswer.Passage] = [
+            .init(article: topic, section: "Newspaperman",
+                  text: "In 1732, he published Die Philadelphische Zeitung."),
+            .init(article: topic, section: "Musical endeavors",
+                  text: "Richard Strauss used the glass harmonica in Die Frau ohne Schatten."),
+            .init(article: topic, section: "Family",
+                  text: "His son died of smallpox. Franklin died in Philadelphia."),
+        ]
+        let passages = distractors + [.init(article: topic, section: "Death", text: cause)]
+        for question in ["How did he die?", "How did Benjamin Franklin die?",
+                         "What did Franklin die of?", "What was his cause of death?"] {
+            let reply = SourceBoundAnswer.answer(question: question, topic: topic, passages: passages)
+            XCTAssertEqual(reply.text, cause, question)
+            XCTAssertEqual(reply.excerpts.first?.passageIndex, 3, question)
+            XCTAssertFalse(SourceBoundAnswer.answer(question: question, topic: topic,
+                passages: distractors).hasEvidence, question)
+        }
+        XCTAssertFalse(SourceBoundAnswer.answer(question: "How did his son die?",
+            topic: topic, passages: passages).hasEvidence)
+    }
+
+    func testCauseOfDeathWithAnchoredPronounKeepsTheUncertainty() {
+        let cause = "He died of what his doctor suspected was pneumonia."
+        let topic = "Mira Patel"
+        let reply = SourceBoundAnswer.answer(question: "What was Mira Patel's cause of death?",
+            topic: topic, passages: [.init(article: topic, section: "Death", text: cause)])
+        XCTAssertEqual(reply.text, cause)
+        XCTAssertFalse(SourceBoundAnswer.answer(question: "How did she die?", topic: topic,
+            passages: [.init(article: topic, section: "Family",
+                             text: "Her father was a teacher. He died of pneumonia.")]).hasEvidence)
+    }
+
     let topic = "George Bernard Shaw"
     let works = "He wrote more than sixty plays, including major works such as Man and Superman (1902), Pygmalion (1913) and Saint Joan (1923)."
     func reply(_ question: String, _ text: String, section: String = "lead") -> SourceBoundAnswer.Reply {
