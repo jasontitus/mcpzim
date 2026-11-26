@@ -733,6 +733,7 @@ enum ProbeDiscussCLI {
         let isBonsai = !isQwenReference && (lowerGGUF.contains("bonsai") || runtime == "mlx")
         let isTernaryBonsai = isBonsai
             && (lowerGGUF.contains("ternary") || lowerGGUF.contains("q2_0"))
+        let isBonsai25 = isTernaryBonsai && lowerGGUF.contains("2.5")
         let isLFM = lowerGGUF.contains("lfm")
         let template: any ModelTemplate
         if isBonsai || isQwenReference || lowerGGUF.contains("qwen") {
@@ -794,18 +795,21 @@ enum ProbeDiscussCLI {
             let llamaProvider = LlamaCppProvider(
             id: modelID,
             displayName: isTernaryBonsai
-                ? "Bonsai 27B Ternary (2-bit · Metal · Mac)"
+                ? (isBonsai25 ? "Bonsai 2.5 27B Ternary (2-bit · Metal · Mac)"
+                              : "Bonsai 27B Ternary (2-bit · Metal · Mac)")
                 : (isBonsai
                 ? "Bonsai 27B (1-bit · Metal)"
                 : "Local conversation model (\((gguf as NSString).lastPathComponent))"),
             huggingFaceRepo: isBonsai
                 ? (isTernaryBonsai
-                    ? "prism-ml/Ternary-Bonsai-27B-gguf"
+                    ? (isBonsai25 ? "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+                                  : "prism-ml/Ternary-Bonsai-27B-gguf")
                     : "prism-ml/Bonsai-27B-gguf")
                 : "sliderforthewin/lfm2.5-8b-a1b-ft-GGUF",
             ggufFilename: (gguf as NSString).lastPathComponent,
             expectedGGUFBytes: isTernaryBonsai
-                ? 7_165_121_600 : (isBonsai ? 3_803_452_480 : nil),
+                ? (isBonsai25 ? 7_253_354_848 : 7_165_121_600)
+                : (isBonsai ? 3_803_452_480 : nil),
             localGGUFPath: gguf,
             replyTokensFloor: isTernaryBonsai
                 ? 1024 : (isBonsai ? 512 : 1024),

@@ -4,7 +4,7 @@ Durable notes on every working build + run incantation in this repo. Update this
 
 ## First-time setup after a fresh clone
 
-The prebuilt `llama.xcframework` (~626 MB, 6 platform slices) isn't
+The prebuilt `llama.xcframework` (~871 MB, 7 platform slices) isn't
 checked in. Bonsai's Q1/Q2 formats require Prism ML's llama.cpp fork;
 the upstream release framework does not contain those kernels. Restore
 the pinned runtime once:
@@ -12,7 +12,7 @@ the pinned runtime once:
 ```sh
 git clone https://github.com/PrismML-Eng/llama.cpp /tmp/prism-llama.cpp
 cd /tmp/prism-llama.cpp
-git checkout 62061f9   # prism-b9591; keep in sync with Package.swift
+git checkout prism-b12220-41c86f7   # keep in sync with Package.swift
 bash build-xcframework.sh
 
 cd /path/to/mcpzim
@@ -23,8 +23,27 @@ rsync -a --delete \
 
 Without this, SPM fails to resolve `LlamaCppSwift` and the iOS build
 errors out on `import llama`. An upstream framework may compile but will
-reject Bonsai's `Q1_0_g128`/`Q2_0_g128` tensors at load time. See
+reject Bonsai's `Q1_0_g128`/`PQ2_0` tensors at load time, and a pre-b12220
+Prism build loads Bonsai 2.5's Hadamard-rotated weights silently but emits
+garbage. Since 2026-11-25 the code also uses the b10816+
+`llama_sampler_init_penalties(n_vocab, …)` signature, so an older framework
+fails to compile. Back up the existing framework before replacing it (it is
+not in git). See
 `ios/LocalPackages/llama.cpp-swift/README.md` for the upgrade procedure.
+
+## Firebase config (gitignored, one-time per clone)
+
+`ios/MCPZimChat/GoogleService-Info.plist` is untracked (GitHub secret alert,
+e393b11d), and pulling that commit deletes the local copy. A missing plist
+fails the build with `Build input file cannot be found: …GoogleService-Info.plist`.
+Restore it from Firebase (needs `firebase login`):
+
+```sh
+firebase apps:sdkconfig IOS 1:140100820743:ios:96d51d5d1179735ff46fa2 \
+  --project tiltastech-zimfo -o ios/MCPZimChat/GoogleService-Info.plist
+```
+
+Don't copy another app's plist — the BUNDLE_ID must be `com.tiltastech.zimfo`.
 
 ## Metal Toolchain (Xcode 26+, one-time)
 

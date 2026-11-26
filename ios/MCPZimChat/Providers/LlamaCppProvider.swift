@@ -1236,16 +1236,12 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
             llama_sampler_chain_add(sp, llama_sampler_init_greedy())
         } else {
             if presencePenalty != 0 {
-                #if MCPZIM_LLAMA_UPSTREAM
-                // b10816 adds n_vocab and requires an explicit history size.
-                // Only the isolated upstream A/B build sets this condition.
+                // Since b10816 (pinned Prism b12220) this takes n_vocab and an
+                // explicit history size; the full context window matches the
+                // old `-1` ("whole context") behaviour.
                 llama_sampler_chain_add(sp, llama_sampler_init_penalties(
                     llama_vocab_n_tokens(vocab), Int32(contextTokens),
                     1.0, 0.0, Float(presencePenalty)))
-                #else
-                llama_sampler_chain_add(sp, llama_sampler_init_penalties(
-                    -1, 1.0, 0.0, Float(presencePenalty)))
-                #endif
             }
             if topK > 0 {
                 llama_sampler_chain_add(sp, llama_sampler_init_top_k(Int32(topK)))

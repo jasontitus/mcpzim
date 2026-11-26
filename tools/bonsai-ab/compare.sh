@@ -9,7 +9,7 @@
 #
 # Legs (default: all three runnable ones):
 #   q1-gguf      Bonsai-27B-Q1_0.gguf        · llama.cpp   (phone class)
-#   ternary-gguf Ternary-Bonsai-27B-Q2_0.gguf · llama.cpp  (Mac class)
+#   ternary-gguf Ternary-Bonsai-2.5-27B-PQ2_0.gguf · llama.cpp (Mac class)
 #   ternary-mlx  prism-ml/Ternary-Bonsai-27B-mlx-2bit · MLX (Mac class)
 #   q1-mlx       prism-ml/Bonsai-27B-mlx-1bit · MLX (phone class) —
 #                needs the PrismML-Eng/mlx-swift `prism` fork pin
@@ -42,7 +42,7 @@ fi
 
 HF_HUB="$HOME/Library/Caches/huggingface/hub"
 Q1_GGUF="$HF_HUB/models--prism-ml--Bonsai-27B-gguf/snapshots/main/Bonsai-27B-Q1_0.gguf"
-TERNARY_GGUF="$HF_HUB/models--prism-ml--Ternary-Bonsai-27B-gguf/snapshots/main/Ternary-Bonsai-27B-Q2_0.gguf"
+TERNARY_GGUF="$HF_HUB/models--prism-ml--Ternary-Bonsai-2.5-27B-GGUF/snapshots/main/Ternary-Bonsai-2.5-27B-PQ2_0.gguf"
 
 # q1-mlx is NOT in the defaults: it needs the PrismML-Eng/mlx-swift fork
 # (revision e40e0a57a) pinned in mlx-swift-lm + kokoro-ios — retired after

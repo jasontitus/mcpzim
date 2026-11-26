@@ -3,11 +3,11 @@
 // Wrapper SPM package over the upstream llama.cpp XCFramework.
 //
 // Vendored from:
-//   PrismML-Eng/llama.cpp branch `prism`, commit 62061f9
-//   (`prism-b9591`). This build supplies the tested Q1_0_g128 Metal path for
-//   Bonsai 27B and the fork-only Q2_0_g128 path used by the Mac ternary model.
-//   Stock llama.cpp now supports Bonsai Q1, but its Q2 format is group-64 and
-//   is not interchangeable with Prism's existing group-128 GGUF.
+//   PrismML-Eng/llama.cpp release tag `prism-b12220-41c86f7` (2026-11-25).
+//   This build supplies the Q1_0_g128 Metal path for the phone's Bonsai 27B
+//   1-bit model and the PQ2_0 + Hadamard-activation runtime that Ternary
+//   Bonsai 2.5 27B (Mac) requires. It REJECTS the legacy Prism Q2_0 layout
+//   (ggml type id 42) — v1 ternary must use Ternary-Bonsai-27B-PQ2_0.gguf.
 //
 // The XCFramework ships iOS device + iOS sim + macOS + visionOS (device+sim)
 // + tvOS (device+sim) slices with Metal embedded via
@@ -25,9 +25,8 @@
 //   6. Rebuild the app — any newly-renamed C symbols will surface as
 //      compile errors against our `LlamaCppProvider.swift` wrapper.
 //
-// Keep the exact commit pinned until a controlled Q1 benchmark and Q2 model
-// migration are complete. An arbitrary upstream XCFramework is not compatible
-// with the existing Prism group-128 ternary GGUF.
+// Keep the exact tag pinned. Older engines (e.g. the previous 62061f9 pin)
+// load Bonsai 2.5's Hadamard-rotated weights without error and emit garbage.
 
 import PackageDescription
 

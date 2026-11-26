@@ -1827,22 +1827,23 @@ public final class ChatSession {
             gemma, gemmaText, gemma3_4b, qwen3_4b, qwen35_4b, qwen3_1_7b,
         ]
         #if os(macOS)
-        // Quality-oriented Bonsai operating point for Macs. This is the
-        // publisher's native packed ternary Q2_0_g128 build, not a generic
-        // low-bit requant: our pinned Prism llama.cpp XCFramework contains
-        // the matching Q2_0 Metal kernels and Qwen 3.5 hybrid architecture.
-        // The exact 7,165,121,600-byte size is pinned so an interrupted
-        // multi-GB download can never be mistaken for a loadable GGUF.
-        // Prism measures ~8.4 GB peak at 4K with uncompressed KV; Q4 KV and
-        // a 32K allocation keep this comfortable on the development Mac but
-        // far beyond iOS's per-process memory budget.
+        // Quality-oriented Bonsai operating point for Macs: Ternary Bonsai
+        // 2.5 27B (Qwen3.8-27B base, Hadamard-rotated ternary weights), in
+        // Prism's PQ2_0 packing — the format Prism benchmarks on Metal. Needs
+        // the pinned Prism b12220 XCFramework (Hadamard activation runtime;
+        // older engines load these weights silently and emit garbage). The
+        // 2026-11-25 Mac grid scored 27/32 vs v1 ternary's 24/32 at identical
+        // decode speed (tools/llama-smoke/GRID_RESULTS_BONSAI25_TERNARY_27B_MAC.md).
+        // The exact byte size is pinned so an interrupted multi-GB download
+        // can never be mistaken for a loadable GGUF. Same footprint class as
+        // v1 ternary (7.25 vs 7.17 GB) — far beyond iOS's per-process budget.
         let ternaryBonsai27b = LlamaCppProvider(
             id: Self.ternaryBonsai27BModelID,
-            displayName: "Bonsai 27B Ternary (2-bit · Metal · Mac)",
-            huggingFaceRepo: "prism-ml/Ternary-Bonsai-27B-gguf",
-            ggufFilename: "Ternary-Bonsai-27B-Q2_0.gguf",
-            expectedGGUFBytes: 7_165_121_600,
-            expectedGGUFSHA256: "868c11714cf8fe47f5ec9eeb2be0ab1a337112886f92ee0ede6b855c4fa31757",
+            displayName: "Bonsai 2.5 27B Ternary (2-bit · Metal · Mac)",
+            huggingFaceRepo: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+            ggufFilename: "Ternary-Bonsai-2.5-27B-PQ2_0.gguf",
+            expectedGGUFBytes: 7_253_354_848,
+            expectedGGUFSHA256: "103a11c94324029d8bae3f8152f30bba414730064cfb77438f8589db72e1aa85",
             replyTokensFloor: 1024,
             approximateMemoryMB: 9000,
             contextTokens: 32768,
