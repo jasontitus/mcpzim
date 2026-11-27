@@ -146,7 +146,9 @@ mem_cmd() {
     exit 2
   fi
   local count
-  count=$(grep -oE "mem=[0-9.]+ MB" "$SYSLOG" | wc -l | tr -d ' ')
+  # `|| true`: under pipefail a buffer with no readings makes grep exit 1,
+  # which would end the script here, before the explanation below.
+  count=$({ grep -oE "mem=[0-9.]+ MB" "$SYSLOG" || true; } | wc -l | tr -d ' ')
   if [ "$count" -eq 0 ]; then
     echo "buffer at $SYSLOG has no mem=... readings yet." >&2
     exit 2

@@ -55,8 +55,15 @@ case "${1:-deploy}" in
     echo "== install =="
     installed=0
     for i in $(seq 1 20); do
-      out=$(xcrun devicectl device install app --device "$DEVICE" "$APP" 2>&1)
-      echo "$out" | grep -q "Complete\|installed" && { echo "install ok"; installed=1; break; }
+      # Success needs BOTH a zero exit and the success text: devicectl's
+      # failure messages also contain "installed" ("…cannot be installed
+      # because its integrity could not be verified"), so the text alone
+      # reported a rejected build as "install ok" and went on to launch
+      # whatever was already on the phone.
+      if out=$(xcrun devicectl device install app --device "$DEVICE" "$APP" 2>&1) \
+         && echo "$out" | grep -q "Complete\|installed"; then
+        echo "install ok"; installed=1; break
+      fi
       echo "$out" | grep -q "locked" || { echo "$out" | tail -3; exit 2; }
       echo "  device locked — retrying in 15s ($i/20)"; sleep 15
     done

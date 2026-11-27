@@ -62,6 +62,49 @@ if state == 'alive':
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("app NOT RUNNING", result.stdout)
 
+    def run_deploy(self, install_output, install_status):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mock = root / "xcrun"
+            mock.write_text("""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if 'install' in args:
+    print(os.environ['INSTALL_OUTPUT'])
+    sys.exit(int(os.environ['INSTALL_STATUS']))
+if 'launch' in args:
+    print('Launched application with com.tiltastech.zimfo bundle identifier.')
+    sys.exit(0)
+if 'processes' in args:
+    print('PID Executable Path')
+    print('1193 /private/var/containers/MCPZimChat.app/MCPZimChat')
+sys.exit(0)
+""")
+            mock.chmod(0o755)
+            sleep = root / "sleep"
+            sleep.write_text("#!/bin/sh\nexit 0\n")
+            sleep.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                       MCPZIM_WATCH_SECS="5", MCPZIM_APP_PATH=str(root / "MCPZimChat.app"),
+                       INSTALL_OUTPUT=install_output, INSTALL_STATUS=str(install_status))
+            return subprocess.run(["bash", str(SCRIPT), "deploy"], env=env,
+                                  capture_output=True, text=True, timeout=20)
+
+    def test_successful_install_is_launched_and_watched(self):
+        result = self.run_deploy("App installed:\n  bundleID: com.tiltastech.zimfo", 0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("install ok", result.stdout)
+        self.assertIn("RESULT: OK", result.stdout)
+
+    def test_rejected_install_is_not_reported_as_installed(self):
+        # devicectl's failure text contains the word "installed"; only the exit
+        # status tells a rejected build from a landed one.
+        result = self.run_deploy(
+            "ERROR: This app cannot be installed because its integrity could not be verified.", 1)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("install ok", result.stdout)
+        self.assertNotIn("RESULT: OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

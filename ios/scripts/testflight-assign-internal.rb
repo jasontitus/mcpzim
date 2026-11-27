@@ -42,8 +42,22 @@ def app_store_token(key_id:, issuer_id:, key_path:)
 end
 
 class AppStoreConnect
-  def initialize(token)
-    @token = token
+  # App Store Connect tokens live 20 minutes (the API's maximum), but waiting
+  # for a build to process can take longer, so mint a fresh one every 10.
+  TOKEN_REFRESH_SECONDS = 600
+  # One dropped connection in a 15-minute poll must not abort the run: by then
+  # the upload has been accepted and only this assignment is outstanding.
+  TRANSIENT_ERRORS = [
+    Net::OpenTimeout, Net::ReadTimeout, SocketError, EOFError, IOError,
+    Errno::ECONNRESET, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
+    Errno::ETIMEDOUT, Errno::EPIPE, OpenSSL::SSL::SSLError
+  ].freeze
+  MAX_ATTEMPTS = 4
+
+  def initialize(&token_factory)
+    @token_factory = token_factory
+    @token = nil
+    @minted_at = nil
   end
 
   def get(path, query = {})
@@ -56,15 +70,39 @@ class AppStoreConnect
 
   private
 
+  def token
+    if @token.nil? || Time.now - @minted_at > TOKEN_REFRESH_SECONDS
+      @token = @token_factory.call
+      @minted_at = Time.now
+    end
+    @token
+  end
+
+  def perform(uri, request)
+    attempt = 0
+    begin
+      attempt += 1
+      Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+    rescue *TRANSIENT_ERRORS => e
+      if attempt >= MAX_ATTEMPTS
+        abort_with("App Store Connect #{request.method} #{uri.path} failed after #{attempt} attempts: #{e.class}: #{e.message}")
+      end
+
+      warn "testflight: #{request.method} #{uri.path} hit #{e.class} (#{e.message}); retrying in 5s"
+      sleep 5
+      retry
+    end
+  end
+
   def request(request_class, path, query: {}, body: nil)
     uri = URI.join(API_ORIGIN, path)
     uri.query = URI.encode_www_form(query) unless query.empty?
     request = request_class.new(uri)
-    request["Authorization"] = "Bearer #{@token}"
+    request["Authorization"] = "Bearer #{token}"
     request["Content-Type"] = "application/json"
     request.body = JSON.generate(body) if body
 
-    response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+    response = perform(uri, request)
     parsed = response.body.nil? || response.body.empty? ? {} : JSON.parse(response.body)
     return parsed if response.is_a?(Net::HTTPSuccess)
 
@@ -91,7 +129,7 @@ issuer_id = ENV["ASC_ISSUER_ID"] || abort_with("ASC_ISSUER_ID is not set")
 key_path = ENV["ASC_KEY_PATH"] || abort_with("ASC_KEY_PATH is not set")
 abort_with("App Store Connect key not found at #{key_path}") unless File.file?(key_path)
 
-client = AppStoreConnect.new(app_store_token(key_id: key_id, issuer_id: issuer_id, key_path: key_path))
+client = AppStoreConnect.new { app_store_token(key_id: key_id, issuer_id: issuer_id, key_path: key_path) }
 
 apps = client.get("/v1/apps", "filter[bundleId]" => bundle_id, "limit" => 10).fetch("data", [])
 app = one_matching(apps, "app #{bundle_id}") { |item| item.dig("attributes", "bundleId") == bundle_id }

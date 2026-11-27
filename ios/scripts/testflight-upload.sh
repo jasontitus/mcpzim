@@ -60,7 +60,7 @@ fi
 # environment variables still win: the config is loaded only when none of the
 # three API-key variables were supplied by the caller.
 ASC_CONFIG="${MCPZIM_ASC_CONFIG:-$HOME/.config/zimfo/testflight.env}"
-AUTH_SOURCE="Xcode account"
+AUTH_SOURCE="environment variables"
 if [[ -z "${ASC_KEY_PATH:-}" && -z "${ASC_KEY_ID:-}" \
       && -z "${ASC_ISSUER_ID:-}" && -f "$ASC_CONFIG" ]]; then
   # shellcheck source=/dev/null
@@ -228,11 +228,25 @@ run_xcodebuild \
 echo "testflight: upload submitted · Zimfo $MARKETING_VERSION ($BUILD_NUMBER)"
 echo "testflight: archive retained at $ARCHIVE_PATH"
 
+# Everything below runs AFTER App Store Connect accepted the build. A failure
+# here must never read as a failed upload: re-running the upload would re-submit
+# a build number that already exists. So assignment problems get their own
+# message and exit code (3) instead of the generic `set -e` exit.
 if [[ "${MCPZIM_SKIP_INTERNAL_ASSIGNMENT:-0}" != "1" ]]; then
   INTERNAL_GROUP="${MCPZIM_INTERNAL_GROUP:-InternalTesters}"
-  ASC_KEY_PATH="$ASC_KEY_PATH" \
-    ASC_KEY_ID="$ASC_KEY_ID" \
-    ASC_ISSUER_ID="$ASC_ISSUER_ID" \
-    MCPZIM_PROCESSING_TIMEOUT="${MCPZIM_PROCESSING_TIMEOUT:-900}" \
-    ruby "$SCRIPT_DIR/testflight-assign-internal.rb" "$BUILD_NUMBER" "$INTERNAL_GROUP"
+  if [[ "$AUTH_COUNT" -ne 3 ]]; then
+    # Xcode-account uploads have no API key for the App Store Connect API
+    # (and the ASC_* variables are unset, which `set -u` would trip over).
+    echo "testflight: internal-group assignment skipped — it needs the App Store Connect API key." >&2
+    echo "testflight: assign build $BUILD_NUMBER to $INTERNAL_GROUP in App Store Connect." >&2
+  elif ! ASC_KEY_PATH="$ASC_KEY_PATH" \
+         ASC_KEY_ID="$ASC_KEY_ID" \
+         ASC_ISSUER_ID="$ASC_ISSUER_ID" \
+         MCPZIM_PROCESSING_TIMEOUT="${MCPZIM_PROCESSING_TIMEOUT:-900}" \
+         ruby "$SCRIPT_DIR/testflight-assign-internal.rb" "$BUILD_NUMBER" "$INTERNAL_GROUP"; then
+    echo "testflight: THE UPLOAD WAS ACCEPTED — only the internal-group assignment failed. Do NOT upload again." >&2
+    echo "testflight: retry just the assignment (with the same ASC_KEY_PATH / ASC_KEY_ID / ASC_ISSUER_ID):" >&2
+    echo "  ruby \"$SCRIPT_DIR/testflight-assign-internal.rb\" \"$BUILD_NUMBER\" \"$INTERNAL_GROUP\"" >&2
+    exit 3
+  fi
 fi
