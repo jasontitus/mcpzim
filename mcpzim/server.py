@@ -8,6 +8,7 @@ streetzim ZIM adds routing and geocoding tools.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 from mcp.server.fastmcp import FastMCP
@@ -41,9 +42,35 @@ class ServerState:
         return None
 
 
-def build_server(library: Library, *, name: str = "mcpzim") -> FastMCP:
-    """Return a FastMCP instance whose tools reflect the contents of ``library``."""
-    mcp = FastMCP(name)
+# get_article page size. Whole Wikipedia articles run to hundreds of KB of
+# text, which silently evicts everything else from a local model's context
+# window; hand back a bounded page plus the offset to continue from instead.
+DEFAULT_ARTICLE_CHARS = 20_000
+_MAX_SEARCH_LIMIT = 50
+_MAX_GEOCODE_LIMIT = 50
+
+
+def build_server(
+    library: Library,
+    *,
+    name: str = "mcpzim",
+    host: str | None = None,
+    port: int | None = None,
+) -> FastMCP:
+    """Return a FastMCP instance whose tools reflect the contents of ``library``.
+
+    ``host``/``port`` only matter for the HTTP transports. They have to be
+    given here rather than patched onto ``server.settings`` afterwards: FastMCP
+    decides at construction time whether to restrict the accepted ``Host``
+    header to loopback names, so a server built for 127.0.0.1 and then rebound
+    to 0.0.0.0 answers every LAN client with ``421 Invalid Host header``.
+    """
+    settings: dict = {}
+    if host is not None:
+        settings["host"] = host
+    if port is not None:
+        settings["port"] = port
+    mcp = FastMCP(name, **settings)
     state = ServerState(library=library, router=RouterCache(), geocoder=Geocoder())
 
     _register_core_tools(mcp, state)
@@ -84,7 +111,7 @@ def _register_core_tools(mcp: FastMCP, state: ServerState) -> None:
 
         Each hit includes the source ZIM, path, title and a short snippet.
         """
-        limit = max(1, min(int(limit), 50))
+        limit = _clamp(limit, 1, _MAX_SEARCH_LIMIT)
         wanted = _parse_kind(kind)
         hits: list[dict] = []
         for zim in library:
@@ -95,22 +122,46 @@ def _register_core_tools(mcp: FastMCP, state: ServerState) -> None:
         return {"query": query, "count": len(hits), "hits": hits}
 
     @mcp.tool()
-    def get_article(path: str, zim: str | None = None) -> dict:
+    def get_article(
+        path: str,
+        zim: str | None = None,
+        max_chars: int = DEFAULT_ARTICLE_CHARS,
+        offset: int = 0,
+    ) -> dict:
         """Fetch a single article by path, as plain text ready for reading.
 
+        Long articles come back one page at a time: when ``truncated`` is true,
+        call again with ``offset`` set to the returned ``next_offset`` to read
+        on.
+
         Args:
-            path: the ZIM entry path (as returned in search results, e.g.
-                ``A/Aspirin``).
+            path: the ZIM entry path exactly as returned in search results
+                (e.g. ``Aspirin``).
             zim: optional filename or path of the ZIM to read from. If
                 omitted, all loaded ZIMs are tried in scan order.
+            max_chars: most characters of text to return (default 20000);
+                0 means the whole article.
+            offset: character position to start from (default 0).
         """
-        targets = [library.find_by_path(zim)] if zim else list(library)
-        targets = [t for t in targets if t is not None]
+        if zim:
+            target = library.find_by_path(zim)
+            if target is None:
+                raise RuntimeError(
+                    f"unknown zim {zim!r}; loaded: {[z.path.name for z in library]}"
+                )
+            targets = [target]
+        else:
+            targets = list(library)
+        if not targets:
+            raise RuntimeError("no ZIM files are loaded")
         for target in targets:
             article = fetch_article(target, path)
             if article is not None:
-                return article.to_dict()
-        raise RuntimeError(f"no entry for path={path!r} in {[t.path.name for t in targets]}")
+                return _paginate(article.to_dict(), max_chars, offset)
+        raise RuntimeError(
+            f"no entry for path={path!r} in {[t.path.name for t in targets]}; "
+            "use the exact path from a search result"
+        )
 
     @mcp.tool()
     def get_main_page(zim: str | None = None) -> dict:
@@ -157,9 +208,9 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
                 thousands of points; off by default — ``turn_by_turn`` and
                 ``roads`` already carry the useful signal).
         """
-        target = state.find_streetzim(zim)
-        if target is None:
-            raise RuntimeError("no streetzim ZIM with routing data is loaded")
+        _check_coord("origin", origin_lat, origin_lon)
+        _check_coord("destination", dest_lat, dest_lon)
+        target = _require_streetzim(state, zim)
         graph = state.router.graph_for(target)
         route = plan_route(target, graph, origin_lat, origin_lon, dest_lat, dest_lon)
         if route is None:
@@ -178,10 +229,10 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
             kinds: optional list of streetzim types to restrict to
                 (e.g. ``["addr"]`` for addresses, ``["place", "poi"]``).
         """
-        target = state.find_streetzim(zim)
-        if target is None:
-            raise RuntimeError("no streetzim ZIM is loaded")
-        places = state.geocoder.search(target, query, limit=int(limit), kinds=kinds)
+        target = _require_streetzim(state, zim)
+        places = state.geocoder.search(
+            target, query, limit=_clamp(limit, 1, _MAX_GEOCODE_LIMIT), kinds=kinds
+        )
         return {
             "zim": target.path.name,
             "query": query,
@@ -205,9 +256,7 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         ``plan_driving_route``. Pass ``include_polyline=True`` to also get the
         full route polyline (off by default; it can be thousands of points).
         """
-        target = state.find_streetzim(zim)
-        if target is None:
-            raise RuntimeError("no streetzim ZIM is loaded")
+        target = _require_streetzim(state, zim)
         geocoder = state.geocoder
         ohits = geocoder.search(target, origin, limit=1)
         dhits = geocoder.search(target, destination, limit=1)
@@ -226,11 +275,58 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         return resp
 
 
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(int(value), high))
+
+
+def _check_coord(label: str, lat: float, lon: float) -> None:
+    """Reject coordinates that can't be a WGS84 point (swapped, NaN, ...)."""
+    if not (math.isfinite(lat) and math.isfinite(lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise RuntimeError(
+            f"{label} ({lat}, {lon}) is not a valid latitude/longitude; "
+            "latitude must be within -90..90 and longitude within -180..180"
+        )
+
+
+def _require_streetzim(state: ServerState, zim: str | None) -> OpenZim:
+    target = state.find_streetzim(zim)
+    if target is None:
+        available = [z.path.name for z in state.library.streetzims]
+        if zim is not None and available:
+            raise RuntimeError(f"{zim!r} is not a loaded streetzim ZIM with routing data; choose one of {available}")
+        raise RuntimeError("no streetzim ZIM with routing data is loaded")
+    return target
+
+
+def _paginate(article: dict, max_chars: int, offset: int) -> dict:
+    """Window ``article['text']`` to ``max_chars`` from ``offset``.
+
+    Prefers to end a page on a line break (when one falls in the last fifth of
+    the window) so a continuation doesn't resume mid-sentence.
+    """
+    text: str = article["text"]
+    total = len(text)
+    offset = _clamp(offset, 0, total)
+    max_chars = int(max_chars)
+    end = total if max_chars <= 0 else min(total, offset + max_chars)
+    if end < total:
+        cut = text.rfind("\n", offset + (end - offset) * 4 // 5, end)
+        if cut > offset:
+            end = cut + 1
+    article["text"] = text[offset:end]
+    article["total_chars"] = total
+    article["offset"] = offset
+    article["truncated"] = end < total
+    if end < total:
+        article["next_offset"] = end
+    return article
+
+
 def _parse_kind(kind: str | None) -> ZimKind | None:
-    if kind is None:
+    if kind is None or not kind.strip():
         return None
     try:
-        return ZimKind(kind.lower())
+        return ZimKind(kind.strip().lower())
     except ValueError as e:
         raise RuntimeError(
             f"unknown kind {kind!r}; choose one of {[k.value for k in ZimKind]}"

@@ -160,15 +160,62 @@ def _decode(data: bytes | memoryview) -> str:
     return bytes(data).decode("utf-8", errors="replace")
 
 
+_MAX_REDIRECT_HOPS = 8
+
+
 def _resolve_entry(archive, entry):
-    """Follow redirects and return the final entry + its item."""
-    if getattr(entry, "is_redirect", False):
-        try:
-            entry = entry.get_redirect_entry()
-        except Exception:  # noqa: BLE001
-            pass
+    """Follow redirects and return the final entry + its item.
+
+    A redirect's target can itself be a redirect, so walk the chain (bounded,
+    so a redirect loop in a damaged archive can't spin forever). Raises if the
+    chain doesn't land on a real item.
+    """
+    for _ in range(_MAX_REDIRECT_HOPS):
+        if not getattr(entry, "is_redirect", False):
+            break
+        entry = entry.get_redirect_entry()
     item = entry.get_item()
     return entry, item
+
+
+def _path_candidates(path: str) -> list[str]:
+    """Spellings of ``path`` worth trying, most literal first.
+
+    LLM callers routinely hand back a path that is *almost* what search
+    returned: a leading slash, the pre-2021 ``A/`` / ``C/`` namespace prefix on
+    an archive that uses the new scheme, or a human title with spaces where the
+    entry path has underscores.
+    """
+    out: list[str] = []
+
+    def add(p: str) -> None:
+        if p and p not in out:
+            out.append(p)
+
+    add(path)
+    stripped = path.strip().lstrip("/")
+    add(stripped)
+    if len(stripped) > 2 and stripped[1] == "/" and stripped[0] in "AC":
+        add(stripped[2:])
+    for p in list(out):
+        add(p.replace(" ", "_"))
+    return out
+
+
+def _find_entry(archive, path: str):
+    """Entry for ``path`` (tolerating near-miss spellings) or its title; None if absent."""
+    candidates = _path_candidates(path)
+    for cand in candidates:
+        try:
+            return archive.get_entry_by_path(cand)
+        except Exception:  # noqa: BLE001 – libzim raises KeyError / RuntimeError.
+            continue
+    for cand in candidates:
+        try:
+            return archive.get_entry_by_title(cand)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
 
 def fetch_article(zim: OpenZim, path: str) -> Article | None:
@@ -182,16 +229,16 @@ def fetch_article(zim: OpenZim, path: str) -> Article | None:
 
     archive = zim.archive
     with zim.lock:
+        entry = _find_entry(archive, path)
+        if entry is None:
+            return None
         try:
-            entry = archive.get_entry_by_path(path)
-        except Exception:
-            try:
-                entry = archive.get_entry_by_title(path)
-            except Exception:
-                return None
-        entry, item = _resolve_entry(archive, entry)
-        raw = bytes(item.content)
-        mime = item.mimetype
+            entry, item = _resolve_entry(archive, entry)
+            raw = bytes(item.content)
+            mime = item.mimetype
+        except Exception as exc:  # noqa: BLE001 – dangling redirect / damaged cluster.
+            log.warning("could not read %r from %s: %s", path, zim.path.name, exc)
+            return None
 
     if _is_html(mime):
         text = html_to_text(_decode(raw))
@@ -223,14 +270,23 @@ def fetch_main_page(zim: OpenZim) -> Article | None:
     with zim.lock:
         if not getattr(archive, "has_main_entry", True):
             return None
-        entry = archive.main_entry
-        entry, item = _resolve_entry(archive, entry)
-        raw = bytes(item.content)
-        mime = item.mimetype
+        try:
+            entry = archive.main_entry
+            entry, item = _resolve_entry(archive, entry)
+            raw = bytes(item.content)
+            mime = item.mimetype
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not read main page of %s: %s", zim.path.name, exc)
+            return None
         path = getattr(item, "path", "")
         title = getattr(entry, "title", "Main page")
 
-    text = html_to_text(_decode(raw)) if _is_html(mime) else _decode(raw)
+    if _is_html(mime):
+        text = html_to_text(_decode(raw))
+    elif mime.startswith("text/") or mime == "application/json":
+        text = _decode(raw)
+    else:
+        text = f"[binary content: {mime}, {len(raw)} bytes]"
     return Article(
         zim=zim.path.name,
         path=path,
@@ -275,8 +331,25 @@ def _searcher_for(zim: OpenZim):
     return searcher
 
 
+def _estimated_matches(search) -> int:
+    # python-libzim 4 renamed the camelCase result accessors to snake_case.
+    fn = getattr(search, "get_estimated_matches", None) or search.getEstimatedMatches
+    return int(fn())
+
+
+def _result_paths(search, count: int) -> list[str]:
+    fn = getattr(search, "get_results", None) or search.getResults
+    # libzim < 4 yields entry paths; libzim >= 4 yields SearchResult objects
+    # for full-text search (suggestions still yield plain paths).
+    return [r if isinstance(r, str) else r.path for r in fn(0, count)]
+
+
 def search_zim(zim: OpenZim, query: str, limit: int) -> list[SearchHit]:
     """Run a full-text (or title-prefix) search against a single ZIM."""
+    query = (query or "").strip()
+    if not query or limit <= 0:
+        return []
+
     from libzim.search import Query
     from libzim.suggestion import SuggestionSearcher
 
@@ -286,21 +359,24 @@ def search_zim(zim: OpenZim, query: str, limit: int) -> list[SearchHit]:
         if getattr(archive, "has_fulltext_index", False):
             try:
                 search = _searcher_for(zim).search(Query().set_query(query))
-                total = int(search.getEstimatedMatches())
-                for path in search.getResults(0, min(limit, total)):
+                for path in _result_paths(search, min(limit, _estimated_matches(search))):
                     hits.append(_hit_for(zim, path, query, want_snippet=len(hits) < _SNIPPET_PARSE_CAP))
                 if hits:
                     return hits
-            except Exception:  # noqa: BLE001
-                log.debug("full-text search failed on %s", zim.path.name, exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                # A failure here is not "no matches" — say so where an operator
+                # will see it, then fall through to the title index.
+                log.warning("full-text search failed on %s: %s", zim.path.name, exc)
+                log.debug("full-text search traceback", exc_info=True)
+                hits = []
         if getattr(archive, "has_title_index", False):
             try:
                 suggest = SuggestionSearcher(archive).suggest(query)
-                total = int(suggest.getEstimatedMatches())
-                for path in suggest.getResults(0, min(limit, total)):
+                for path in _result_paths(suggest, min(limit, _estimated_matches(suggest))):
                     hits.append(_hit_for(zim, path, query, want_snippet=len(hits) < _SNIPPET_PARSE_CAP))
-            except Exception:  # noqa: BLE001
-                log.debug("suggest search failed on %s", zim.path.name, exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("title search failed on %s: %s", zim.path.name, exc)
+                log.debug("title search traceback", exc_info=True)
     return hits
 
 

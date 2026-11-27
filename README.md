@@ -95,7 +95,9 @@ pip install mcpzim               # once published
 pip install -e .
 ```
 
-`libzim` is a native wheel; prebuilt wheels exist for macOS (x86_64/arm64),
+Both `libzim` 3.x and 4.x are supported (4.0 renamed the search accessors),
+and `mcp` is held to the 1.x line (2.x removed the `FastMCP` API this server is
+built on). `libzim` is a native wheel; prebuilt wheels exist for macOS (x86_64/arm64),
 Linux (x86_64/aarch64, glibc and musl) and Windows x64. On other platforms pip
 will build from source and you'll need a C++ toolchain.
 
@@ -109,6 +111,11 @@ mcpzim                           # stdio transport (Claude Desktop / Code)
 mcpzim ~/zims/wikipedia.zim ~/zims/streetzim_ma.zim   # explicit paths
 mcpzim --transport streamable-http --host 0.0.0.0 --port 8765  # LAN
 ```
+
+The HTTP transports bind to `127.0.0.1` by default and only answer requests
+addressed to a loopback name. Binding another address (as in the LAN example)
+serves anyone who can reach it, with no authentication — the server logs a
+warning when you do.
 
 Add to `~/.config/claude-desktop/claude_desktop_config.json` (or the
 equivalent for your MCP client):
@@ -132,7 +139,7 @@ Always available:
 | --- | --- |
 | `list_libraries` | Inventory: list every ZIM with kind, title, language, and the aggregate capabilities (`general_knowledge`, `medical`, `maps`, ...). Call this first. |
 | `search` | Full-text search across every ZIM (uses libzim's Xapian index when present, falls back to title-prefix suggestions). Accepts an optional `kind` filter. |
-| `get_article` | Fetch an entry by path; HTML is stripped of navbox / infobox / script cruft so the LLM sees clean text. |
+| `get_article` | Fetch an entry by path; HTML is stripped of navbox / infobox / script cruft so the LLM sees clean text. Long articles are paged (`max_chars`, default 20000; `0` = everything): when `truncated` is true, call again with `offset` = the returned `next_offset`. |
 | `get_main_page` | Main page of one ZIM, or of every loaded ZIM. |
 
 Only present when a streetzim ZIM with routing data is loaded:
@@ -177,7 +184,7 @@ inside the archive. Out of the box:
                   "get_article", "list_libraries", "maps", "medical",
                   "plan_route", "search"]}
 
-> route_from_places {"origin": "Boston Common", "destination": "Fenway Park"}
+> route_from_places {"origin": "Boston Common", "destination": "Fenway Park", "include_polyline": true}
 {"origin_resolved": {"name": "Boston Common", "lat": 42.3554, "lon": -71.0655, ...},
  "destination_resolved": {"name": "Fenway Park", "lat": 42.3467, "lon": -71.0972, ...},
  "distance_km": 3.27, "duration_min": 9.4,

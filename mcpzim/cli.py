@@ -12,6 +12,7 @@ from .library import scan_paths
 from .server import build_server
 
 DEFAULT_ZIM_DIR_ENV = "ZIM_DIR"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -57,9 +58,16 @@ def _resolve_paths(cli_paths: list[Path]) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    level = logging.getLevelName(str(args.log_level).upper())
+    if not isinstance(level, int):
+        parser.error(
+            f"invalid log level {args.log_level!r} (from --log-level or MCPZIM_LOG); "
+            "choose DEBUG, INFO, WARNING, ERROR or CRITICAL"
+        )
     logging.basicConfig(
-        level=args.log_level.upper(),
+        level=level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,  # stdout is reserved for the stdio MCP transport.
     )
@@ -78,14 +86,18 @@ def main(argv: list[str] | None = None) -> int:
             ", ".join(f"{z.path.name}[{z.kind.value}]" for z in library),
         )
 
-    server = build_server(library)
     if args.transport == "stdio":
-        server.run(transport="stdio")
+        build_server(library).run(transport="stdio")
     else:
-        # FastMCP reads host/port from its settings object.
-        server.settings.host = args.host
-        server.settings.port = args.port
-        server.run(transport=args.transport)
+        if args.host not in _LOOPBACK_HOSTS:
+            logging.warning(
+                "serving on %s:%d with no authentication — anyone who can reach "
+                "this address can read the loaded ZIMs",
+                args.host,
+                args.port,
+            )
+        # Host/port must reach FastMCP's constructor (see build_server).
+        build_server(library, host=args.host, port=args.port).run(transport=args.transport)
     return 0
 
 

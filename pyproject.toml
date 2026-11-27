@@ -18,7 +18,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    "mcp[cli]>=1.2",
+    # mcp 2.x removed mcp.server.fastmcp (renamed MCPServer, changed APIs);
+    # stay on the 1.x line until the server is ported.
+    "mcp[cli]>=1.2,<2",
     "libzim>=3.4",
     "beautifulsoup4>=4.12",
 ]

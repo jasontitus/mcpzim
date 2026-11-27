@@ -216,9 +216,13 @@ class Library:
         return [z for z in self._zims if z.kind == ZimKind.STREETZIM and z.info.has_routing]
 
     def find_by_path(self, path_str: str) -> OpenZim | None:
-        target = Path(path_str).resolve()
+        target = Path(path_str).expanduser().resolve()
         for z in self._zims:
             if z.path.resolve() == target or z.path.name == path_str:
+                return z
+        # Agents often drop the extension or quote the archive's Name metadata.
+        for z in self._zims:
+            if path_str in (z.path.stem, z.info.name):
                 return z
         return None
 
@@ -281,6 +285,25 @@ def _iter_zim_files(p: Path) -> Iterable[Path]:
         return
     if p.is_dir():
         # First pass: direct .zim children.
-        yield from sorted(p.glob("*.zim"))
+        yield from _zim_children(p)
         # Second pass: one level deeper (e.g. ~/zims/wikipedia/foo.zim).
-        yield from sorted(p.glob("*/*.zim"))
+        for sub in _sorted_children(p):
+            if sub.is_dir():
+                yield from _zim_children(sub)
+
+
+def _sorted_children(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:  # unreadable subdirectory, vanished mount, ...
+        log.warning("cannot list %s: %s", directory, exc)
+        return []
+
+
+def _zim_children(directory: Path) -> Iterable[Path]:
+    # Suffix match is case-insensitive (``Wikipedia.ZIM`` off a FAT/exFAT stick
+    # is still a ZIM) and skips dotfiles such as macOS ``._foo.zim`` resource
+    # forks, which share the suffix but aren't archives.
+    for child in _sorted_children(directory):
+        if child.suffix.lower() == ".zim" and not child.name.startswith(".") and child.is_file():
+            yield child
