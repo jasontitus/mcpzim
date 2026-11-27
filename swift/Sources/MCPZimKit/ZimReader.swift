@@ -93,11 +93,17 @@ public protocol ZimReader: AnyObject, Sendable {
     func readMainPage() throws -> ZimEntry?
     func searchFullText(query: String, limit: Int) throws -> [ZimSearchHit]
     func searchTitles(query: String, limit: Int) throws -> [ZimSearchHit]
+    /// Whether `path` exists, without reading it. Layout probes must use
+    /// this: `read` materialises the whole entry, and some probed entries
+    /// (a country's spatial routing index) are hundreds of MB.
+    func hasEntry(path: String) -> Bool
 }
 
 public extension ZimReader {
     func searchFullText(query: String, limit: Int) throws -> [ZimSearchHit] { [] }
     func searchTitles(query: String, limit: Int) throws -> [ZimSearchHit] { [] }
+    /// Fallback for readers with no cheaper existence check.
+    func hasEntry(path: String) -> Bool { ((try? read(path: path)) ?? nil) != nil }
 
     /// Best available search: full-text first, then title suggestions.
     func search(query: String, limit: Int) throws -> [ZimSearchHit] {

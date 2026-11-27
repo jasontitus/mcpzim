@@ -107,10 +107,7 @@ public enum ArticleSections {
         var sections: [ArticleSection] = []
         // Lead = everything before the first h2/h3.
         let leadEndIdx = markers.first?.headingStart ?? html.endIndex
-        // Browser title and article h1 are metadata, not the first sentence.
-        // Keeping them produced “Duet Duet A duet…” in exact source excerpts.
-        let leadHTML = removeBlock(removeBlock(String(html[..<leadEndIdx]), tag: "head"), tag: "h1")
-        let leadText = stripHTML(leadHTML)
+        let leadText = Self.leadText(fromLeadHTML: String(html[..<leadEndIdx]))
         if !leadText.isEmpty {
             sections.append(ArticleSection(title: "", level: 0, text: leadText))
         }
@@ -225,6 +222,14 @@ public enum ArticleSections {
 
     /// Remove `<tag>…</tag>` blocks (outermost pairs). Crude but fine
     /// for tags that never nest (script/style/nav/video/audio).
+    /// Plain text of an article's lead HTML (everything before the first
+    /// h2/h3). The browser title and the article h1 are metadata, not the
+    /// first sentence; keeping them produced "Duet Duet A duet…" in source
+    /// excerpts and search snippets.
+    static func leadText(fromLeadHTML html: String) -> String {
+        stripHTML(removeBlock(removeBlock(html, tag: "head"), tag: "h1"))
+    }
+
     private static func removeBlock(_ html: String, tag: String) -> String {
         regexReplace(
             html, "<\(tag)\\b[^>]*>[\\s\\S]*?</\(tag)>", " ",

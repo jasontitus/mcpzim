@@ -40,8 +40,7 @@ public struct Route: Sendable {
 ///
 /// - Cost of a single edge (seconds) = `distance_m / (speed_kmh / 3.6)`.
 /// - Admissible heuristic assumes no road is faster than the graph's true
-///   max edge speed (capped at the JS viewer's 100 km/h), giving
-///   `haversine / (ceiling/3.6)`.
+///   max edge speed, giving `haversine / (max/3.6)`.
 public func aStar(graph: SZRGGraph, origin: Int, goal: Int) -> Route? {
     guard !Task.isCancelled, origin >= 0, goal >= 0,
           origin < graph.numNodes, goal < graph.numNodes else { return nil }
@@ -61,8 +60,11 @@ public func aStar(graph: SZRGGraph, origin: Int, goal: Int) -> Route? {
     let goalLat = graph.lat[goal]
     let goalLon = graph.lon[goal]
     // Tighter ceiling on slow (city) graphs = stronger h = fewer pops;
-    // still admissible because no edge is faster than the graph max.
-    let speedCeilingMps = min(100.0, max(1.0, graph.maxSpeedKmh)) / 3.6
+    // admissible because no edge is faster than the graph max. Do NOT cap
+    // this at a "typical" top speed: with 110–130 km/h motorway edges a
+    // 100 km/h ceiling overestimates the remaining time, and A* then
+    // returns the slower direct road instead of the motorway.
+    let speedCeilingMps = max(1.0, graph.maxSpeedKmh) / 3.6
 
     func heuristic(_ node: Int) -> Double {
         haversineMeters(graph.lat[node], graph.lon[node], goalLat, goalLon) / speedCeilingMps
@@ -199,8 +201,11 @@ private func reconstructRoute(
 // heuristic ceiling, greedy weights, pop limits, and crow-distance
 // thresholds as the viewer, so on-device routes match the map UI.
 
-/// Nearest graph node to (lat, lon) by squared e7 distance — linear scan
-/// over the eager node table (matches the JS `nearestNode`).
+/// Nearest graph node to (lat, lon) — linear scan over the eager node
+/// table by equirectangular squared distance. Longitude differences are
+/// scaled by cos(lat) (a degree of longitude at 60°N is half a degree of
+/// latitude on the ground; unscaled, the scan prefers a node 100 m north
+/// over one 60 m east) and wrapped across the antimeridian.
 public func nearestNodeSpatial(index: SZCIIndex, lat: Double, lon: Double) -> Int {
     // lat/lon arrive from LLM-controlled MCP args; the Int32 conversion traps
     // beyond ~±214.7°, so reject out-of-range coords up front (the caller
@@ -212,10 +217,13 @@ public func nearestNodeSpatial(index: SZCIIndex, lat: Double, lon: Double) -> In
     var bestDist = Double.infinity
     var i = 0
     let n = nodes.count
+    let cosLat = cos(lat * .pi / 180)
     while i + 1 < n {
         // Int64: an Int32 diff traps on antimeridian-spanning data (>214.7°).
         let dlat = Double(Int64(nodes[i]) - Int64(latE7))
-        let dlon = Double(Int64(nodes[i + 1]) - Int64(lonE7))
+        var dlonRaw = abs(Double(Int64(nodes[i + 1]) - Int64(lonE7)))
+        if dlonRaw > 1.8e9 { dlonRaw = 3.6e9 - dlonRaw }   // shorter way round
+        let dlon = dlonRaw * cosLat
         let d = dlat * dlat + dlon * dlon
         if d < bestDist { bestDist = d; best = i / 2 }
         i += 2
@@ -340,9 +348,16 @@ func aStarSpatial(
         let dist = Double(pe.speedDist & 0x00FFFFFF) / 10.0
         let seconds = dist * 3.6 / speed
         totalMeters += dist
+        // A zero-length geom decodes to `[]` (non-nil): fall back to the
+        // edge's end node rather than appending nothing and leaving a hole
+        // in the line. Orient by the nearer endpoint, as the monolithic
+        // path does, in case the stored geometry runs target → source.
         if let pts = try? await graph.decodeGeomForEdge(
-                sourceNode: pe.source, geomLocal: pe.geomLocal) {
-            polyline.append(contentsOf: pts.dropFirst())
+                sourceNode: pe.source, geomLocal: pe.geomLocal),
+           let first = pts.first, let last = pts.last {
+            let prev = coord(pe.source)
+            let forward = distSq(first, prev) <= distSq(last, prev)
+            polyline.append(contentsOf: (forward ? pts : Array(pts.reversed())).dropFirst())
         } else {
             polyline.append(coord(thisNode))
         }

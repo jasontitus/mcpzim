@@ -435,6 +435,14 @@ public extension SZCIIndex {
             let namesBytes = Int(SZRGInt.readUInt32LE(raw, at: 20))
             let numCells = Int(SZRGInt.readUInt32LE(raw, at: 24))
             let cellScale = SZRGInt.readInt32LE(raw, at: 28)
+            // cells per degree. `cellForNode` narrows lat*scale/1e7 to Int32,
+            // which traps once scale is large enough to push a cell
+            // coordinate past ±2^31 — and a non-positive scale maps every
+            // node to one bogus cell. Real builds use single or double
+            // digits; reject anything a crafted index could abuse.
+            guard cellScale >= 1, cellScale <= 100_000 else {
+                throw SZCIError.truncated("SZCI cell scale \(cellScale) out of range")
+            }
 
             // Each declared-size field below drives a loop over an
             // attacker-controllable count. Validate the total bytes

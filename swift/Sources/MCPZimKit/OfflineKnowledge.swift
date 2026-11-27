@@ -135,7 +135,11 @@ public struct OfflineKnowledge: Sendable {
             return .article(.init(zim: hit.zim, path: hit.path, title: hit.title))
         }
         try Task.checkCancellation()
-        let hits = try await service.search(query: topic, limit: 8, kind: .wikipedia)
+        // Every article archive, not just Wikipedia: a library holding only
+        // mdwiki must still offer fuzzy matches. Map archives are excluded —
+        // their entries are viewer pages, not articles.
+        let hits = try await service.search(query: topic, limit: 8, kind: nil)
+            .filter { $0.kind == .wikipedia || $0.kind == .mdwiki }
         var seen = Set<String>()
         let candidates = hits.filter {
             !$0.title.lowercased().contains("(disambiguation)") && seen.insert($0.zim + "\n" + $0.path).inserted
@@ -152,7 +156,12 @@ public struct OfflineKnowledge: Sendable {
     }
 
     public static func needsLiveData(_ question: String) -> Bool {
-        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population)|is .+ open)\b"#,
+        // "Is X open" is an opening-hours question when it is a yes/no
+        // question ending in "open" or in "open on/at/until/late/…"
+        // ("Is the Louvre open?", "Are banks open on Sundays?"). Matching
+        // "is … open" anywhere refused "What is an open cluster?" and "Who
+        // is the winner of the US Open?".
+        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s.+\sopen(?:\s+(?:on|at|until|till|late|tomorrow|this)\b.*)?\s*[?.!]*\s*$"#,
                        options: .regularExpression) != nil
     }
 

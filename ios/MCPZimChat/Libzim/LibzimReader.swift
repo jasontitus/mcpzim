@@ -84,6 +84,10 @@ public final class LibzimReader: ZimReader, @unchecked Sendable {
         return ZimEntry(path: raw.path, title: raw.title, mimetype: raw.mimetype, content: raw.content)
     }
 
+    public func hasEntry(path: String) -> Bool {
+        archive.hasEntry(path)
+    }
+
     public func readMainPage() throws -> ZimEntry? {
         guard let raw = archive.readMainPage() else { return nil }
         return ZimEntry(path: raw.path, title: raw.title, mimetype: raw.mimetype, content: raw.content)

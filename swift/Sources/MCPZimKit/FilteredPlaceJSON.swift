@@ -15,7 +15,7 @@ enum FilteredPlaceJSON {
     }
 
     static func matching(_ data: Data, query: String) throws -> [[String: Any]] {
-        let q = query.lowercased()
+        let q = Geocoder.matchKey(query)
         guard !q.isEmpty else { return [] }
         return try data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
@@ -35,7 +35,7 @@ enum FilteredPlaceJSON {
                 let matches: [[String: Any]] = try autoreleasepool {
                     guard let rows = try JSONSerialization.jsonObject(with: batch) as? [[String: Any]]
                     else { throw Failure.malformed }
-                    return rows.filter { (($0["n"] as? String) ?? "").lowercased().contains(q) }
+                    return rows.filter { Geocoder.matchKey(($0["n"] as? String) ?? "").contains(q) }
                 }
                 guard result.count + matches.count <= 5_000 else { throw Failure.tooManyMatches }
                 result.append(contentsOf: matches)

@@ -437,7 +437,11 @@ public struct SZRGGraph: Sendable {
         let lons = self.lon
         for i in 0..<numNodes {
             let dLat = lats[i] - lat
-            let dLon = (lons[i] - lon) * cosLat
+            // Wrap across the antimeridian: 179.9999 and -179.9995 are 60 m
+            // apart, not 360° (Fiji, Chukotka, the Aleutians).
+            var dLonDeg = abs(lons[i] - lon)
+            if dLonDeg > 180 { dLonDeg = 360 - dLonDeg }
+            let dLon = dLonDeg * cosLat
             let d = dLat * dLat + dLon * dLon
             if d < bestD { bestD = d; best = i }
         }

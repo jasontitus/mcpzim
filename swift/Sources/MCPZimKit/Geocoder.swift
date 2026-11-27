@@ -58,27 +58,55 @@ public enum Geocoder {
     /// crashed Kiwix Desktop on "find". The non-ASCII bucket now spreads
     /// across one chunk per distinct leading codepoint.
     public static func normalizePrefix(_ query: String) -> String {
-        let lowered = query.lowercased().replacingOccurrences(of: " ", with: "_")
-        guard let c0 = lowered.first else { return "__" }
+        // Work on Unicode scalars, not Characters: the writer keys on
+        // codepoints, and a grapheme cluster can be a non-ASCII Character
+        // whose FIRST scalar is ASCII — "İ".lowercased() is "i" + U+0307,
+        // decomposed "é" is "e" + U+0301. Keying those as "u69" / "u65"
+        // names buckets no writer ever emits, so "İstanbul" could not be
+        // geocoded at all.
+        let scalars = Array(
+            query.lowercased().replacingOccurrences(of: " ", with: "_")
+                .unicodeScalars.prefix(2))
+        guard let s0 = scalars.first else { return "__" }
         // Non-ASCII → codepoint hex bucket (matches writer _prefix_key).
-        if !c0.isASCII, let scalar = c0.unicodeScalars.first {
-            return "u" + String(scalar.value, radix: 16)
-        }
-        // ASCII path: alnum or '_' kept; anything else → '_'.
-        func asciiNorm(_ ch: Character) -> Character {
-            if ch == "_" { return "_" }
-            if ch.isASCII && (ch.isLetter || ch.isNumber) { return ch }
+        if !s0.isASCII { return "u" + String(s0.value, radix: 16) }
+        // ASCII path: [a-z0-9_] kept; anything else (incl. a non-ASCII
+        // second scalar) → '_'.
+        func asciiNorm(_ u: Unicode.Scalar) -> Character {
+            let v = u.value
+            if v == 0x5F || (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x7A) {
+                return Character(u)
+            }
             return "_"
         }
-        var prefix = String(asciiNorm(c0))
-        if lowered.count >= 2 {
-            let c1 = lowered[lowered.index(lowered.startIndex, offsetBy: 1)]
-            // 2nd char non-ASCII → collapse to '_' (bucket keyed by c0).
-            prefix.append(c1.isASCII ? asciiNorm(c1) : "_")
-        } else {
-            prefix.append("_")
-        }
-        return prefix
+        return String([asciiNorm(s0), scalars.count > 1 ? asciiNorm(scalars[1]) : "_"])
+    }
+
+    /// Chunk keys worth trying for a query, most literal first. The writer
+    /// strips diacritics before keying (NFKD), so "École" is filed under
+    /// "ec" and "Zürich" under "zu" — but older builds, and scripts NFKD
+    /// leaves alone, key on the raw codepoint. Trying both spellings costs
+    /// one extra manifest lookup and makes the lookup independent of which
+    /// writer produced the ZIM.
+    public static func prefixCandidates(_ query: String) -> [String] {
+        let literal = normalizePrefix(query)
+        let folded = normalizePrefix(matchKey(query))
+        return literal == folded ? [literal] : [literal, folded]
+    }
+
+    /// Case- and diacritic-insensitive form used to compare a typed or
+    /// dictated name against record names: "Montreal" must find "Montréal",
+    /// "Zurich" "Zürich". ASCII names (the bulk of every index) take the
+    /// cheap path and only pay for `lowercased()`.
+    public static func matchKey(_ text: String) -> String {
+        let lower = text.lowercased()
+        if lower.utf8.allSatisfy({ $0 < 0x80 }) { return lower }
+        return lower.folding(options: [.diacriticInsensitive], locale: nil)
+    }
+
+    /// True when two names are the same ignoring case and diacritics.
+    public static func sameName(_ a: String, _ b: String) -> Bool {
+        matchKey(a) == matchKey(b)
     }
 
     /// Sub-bucket hash used when a search-data chunk was split into
@@ -156,11 +184,13 @@ public enum Geocoder {
     }
 
     /// Filter a decoded `search-data/{prefix}.json` chunk for records whose
-    /// name contains `query` (case-insensitive). Score = earliest match index
-    /// then shortest name, matching the Python implementation.
+    /// name contains `query` (case- and diacritic-insensitive). Score =
+    /// earliest match index, then shortest name, then file order — matching
+    /// the Python implementation. An empty `kinds` set means "no filter",
+    /// like `nil`; a non-positive `limit` returns nothing.
     public static func rank(records: [[String: Any]], query: String, limit: Int, kinds: Set<String>? = nil) -> [Place] {
-        let q = query.lowercased()
-        if q.isEmpty { return [] }
+        let q = matchKey(query)
+        if q.isEmpty || limit <= 0 { return [] }
         // Score first, build `Place`s only for the winners: a broad substring
         // query can match thousands of records and only `limit` survive the
         // sort — constructing a full Place (11 field extractions) per match
@@ -169,8 +199,8 @@ public enum Geocoder {
         for (i, rec) in records.enumerated() {
             guard let name = rec["n"] as? String, !name.isEmpty else { continue }
             let kind = (rec["t"] as? String) ?? ""
-            if let wanted = kinds, !wanted.contains(kind) { continue }
-            let lower = name.lowercased()
+            if let wanted = kinds, !wanted.isEmpty, !wanted.contains(kind) { continue }
+            let lower = matchKey(name)
             guard let range = lower.range(of: q) else { continue }
             scored.append((
                 offset: lower.distance(from: lower.startIndex, to: range.lowerBound),
@@ -180,7 +210,10 @@ public enum Geocoder {
         }
         scored.sort { a, b in
             if a.offset != b.offset { return a.offset < b.offset }
-            return a.length < b.length
+            if a.length != b.length { return a.length < b.length }
+            // `sort` is not stable; without this, equal names ("Main Street"
+            // in several towns) come back in a different order run to run.
+            return a.index < b.index
         }
         return scored.prefix(limit).map { entry in
             let rec = records[entry.index]
