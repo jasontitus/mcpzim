@@ -66,7 +66,45 @@ final class CatalogParsingTests: XCTestCase {
         XCTAssertTrue(WikipediaZimCatalog.parse(html: html).isEmpty)
     }
 
+    /// Kiwix renamed the Simple English family to `wikipedia_en-simple_all_*`
+    /// in 2026-09; the old spelling may linger alongside it for a while.
+    func testWikipediaParserAcceptsRenamedSimpleFamilyAndPicksNewest() throws {
+        let html = """
+        <a href="wikipedia_en_simple_all_nopic_2026-05.zim">wikipedia_en_simple_all_nopic_2026-05.zim</a>     2026-05-10 22:45  937M
+        <a href="wikipedia_en-simple_all_nopic_2026-09.zim">wikipedia_en-simple_all_nopic_2026-09.zim</a>     2026-09-28 01:12  1.0G
+        <a href="wikipedia_en-simple_all_maxi_2026-09.zim">wikipedia_en-simple_all_maxi_2026-09.zim</a>      2026-09-27 21:51  2.9G
+        """
+        let items = WikipediaZimCatalog.parse(html: html)
+        let nopic = try XCTUnwrap(items.first { $0.id == "wikipedia.simple.nopic" })
+        XCTAssertEqual(nopic.filename, "wikipedia_en-simple_all_nopic_2026-09.zim")
+        XCTAssertEqual(nopic.sizeLabel, "1.0 GB")
+        XCTAssertNotNil(items.first { $0.id == "wikipedia.simple.maxi" })
+    }
+
     // MARK: StreetZIM landing page (maps)
+
+    /// Current card shape: the title links to a region page and the
+    /// archive.org URL rides in `data-fallback` behind a download proxy.
+    func testStreetZimParserReadsProxiedCardsWithLinkedTitles() throws {
+        let html = """
+        <div class="map-card">
+          <div class="map-card-head">
+            <div class="map-card-title"><a href="/maps/samoa-tonga/">Samoa &amp; Tonga</a></div>
+            <div class="map-card-size">41 MB</div>
+          </div>
+          <p class="map-card-desc">Upolu, Savai&#x02bb;i and Tongatapu &mdash; S&atilde;o Tom&eacute; is elsewhere.</p>
+          <div class="map-card-links">
+            <a class="btn btn-primary" href="https://streetzim-build-proxy.example.workers.dev/osm-samoa-tonga-2026-11-13.zim" data-fallback="https://archive.org/download/streetzim-samoa-tonga/osm-samoa-tonga-2026-11-13.zim">Download</a>
+          </div>
+        </div>
+        """
+        let item = try XCTUnwrap(StreetZimCatalog.parse(html: html).first)
+        XCTAssertEqual(item.id, "map.samoa-tonga")
+        XCTAssertEqual(item.title, "Samoa & Tonga")
+        XCTAssertEqual(item.url.absoluteString,
+                       "https://archive.org/download/streetzim-samoa-tonga/osm-samoa-tonga-2026-11-13.zim")
+        XCTAssertEqual(item.detail, "Upolu, Savai\u{02BB}i and Tongatapu — São Tomé is elsewhere.")
+    }
 
     private let streetZimSample = """
         <div class="map-card">
