@@ -24,6 +24,25 @@ final class Gemma4ToolFormatTests: XCTestCase {
         XCTAssertEqual(Gemma4ToolFormat.formatValue(3.14), "3.14")
     }
 
+    /// `NSNumber(1) as? Bool` succeeds, so numbers that arrive as NSNumber
+    /// (anything decoded by JSONSerialization) must be told apart from real
+    /// booleans by type, not by value — a result count of 1 is not `true`.
+    func testNSNumberZeroAndOneStayNumeric() throws {
+        XCTAssertEqual(Gemma4ToolFormat.formatValue(NSNumber(value: 1)), "1")
+        XCTAssertEqual(Gemma4ToolFormat.formatValue(NSNumber(value: 0)), "0")
+        let decoded = try JSONSerialization.jsonObject(
+            with: Data(#"{"count":1,"lat":0,"total":2}"#.utf8)
+        )
+        XCTAssertEqual(Gemma4ToolFormat.formatValue(decoded), "{count:1,lat:0,total:2}")
+    }
+
+    func testJSONDecodedBooleansStayBoolean() throws {
+        let decoded = try JSONSerialization.jsonObject(
+            with: Data(#"{"open":true,"closed":false}"#.utf8)
+        )
+        XCTAssertEqual(Gemma4ToolFormat.formatValue(decoded), "{closed:false,open:true}")
+    }
+
     func testNestedObjectKeysSorted() {
         let v: [String: Any] = ["zed": 1, "alpha": "one", "mid": [true, 2]]
         XCTAssertEqual(

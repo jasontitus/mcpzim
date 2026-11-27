@@ -27,16 +27,18 @@ public enum Gemma4ToolFormat {
     public static func formatValue(_ value: Any) -> String {
         if value is NSNull { return "null" }
         if let s = value as? String { return "<|\"|>\(s)<|\"|>" }
-        if let b = value as? Bool { return b ? "true" : "false" }
+        // NSNumber first, discriminated by its CF type: `as? Bool` succeeds
+        // for ANY NSNumber holding 0 or 1, so a JSONSerialization-decoded
+        // `"count": 1` or `"lat": 0` would otherwise render as `true`/`false`
+        // and the model would read a boolean where the tool returned a number.
+        // (A native Swift Bool bridges to CFBoolean, so it still lands here.)
         if let n = value as? NSNumber {
-            // NSNumber's boolean-ness is already handled above via `as? Bool`,
-            // but NSNumber carrying a Bool can still slip through on some
-            // bridges — check one more time so booleans never render as 0/1.
             if CFGetTypeID(n) == CFBooleanGetTypeID() {
                 return n.boolValue ? "true" : "false"
             }
             return n.stringValue
         }
+        if let b = value as? Bool { return b ? "true" : "false" }
         if let arr = value as? [Any] {
             return "[" + arr.map(formatValue).joined(separator: ",") + "]"
         }
