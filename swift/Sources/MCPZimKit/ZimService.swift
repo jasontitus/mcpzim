@@ -71,10 +71,17 @@ public struct NearPlacesResult: Sendable {
     /// fell inside the radius. Sorted descending is the caller's job.
     public let breakdown: [String: Int]
     public let results: [(place: Place, distanceMeters: Double)]
-    public init(totalInRadius: Int, breakdown: [String: Int], results: [(place: Place, distanceMeters: Double)]) {
+    /// True when the search was NOT performed in full: the map is too large
+    /// to scan every record for a query with no specific kind, so an empty
+    /// result means "not searched", not "nothing here". Callers must not
+    /// report it as zero places.
+    public let scanSkipped: Bool
+    public init(totalInRadius: Int, breakdown: [String: Int], results: [(place: Place, distanceMeters: Double)],
+                scanSkipped: Bool = false) {
         self.totalInRadius = totalInRadius
         self.breakdown = breakdown
         self.results = results
+        self.scanSkipped = scanSkipped
     }
 }
 
@@ -1255,7 +1262,12 @@ public actor DefaultZimService: ZimService {
                     centerLat: lat, centerLon: lon, radiusMeters: radiusM,
                     requireWiki: hasWiki, hits: &hits)
             }
-            return summarize(hits: hits, limit: limit)
+            let summary = summarize(hits: hits, limit: limit)
+            guard hits.isEmpty else { return summary }
+            return NearPlacesResult(totalInRadius: summary.totalInRadius,
+                                    breakdown: summary.breakdown,
+                                    results: summary.results,
+                                    scanSkipped: true)
         }
         log("nearPlaces full scan: \(manifest.count) chunk(s) in \(pair.name)")
         let prefixes = manifest.isEmpty ? [] : Array(manifest.keys)

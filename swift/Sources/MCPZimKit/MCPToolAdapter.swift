@@ -523,11 +523,13 @@ public actor MCPToolAdapter {
             let inv = try await service.inventory()
             return Self.encodeInventory(inv)
         case "search":
-            let query = (args["query"] as? String) ?? ""
+            guard let query = Self.stringArg(args["query"]) else {
+                return ["error": "search needs a non-empty `query` (a few short keywords, e.g. {\"query\": \"aspirin\"})."]
+            }
             // Clamp to the schema bounds ("minimum":1,"maximum":50) before
             // any arithmetic — an unclamped model-supplied `limit` near
             // Int.max would trap the `* 2` overfetch below (DS4 medium).
-            let requestedLimit = max(1, min(50, (args["limit"] as? Int) ?? 10))
+            let requestedLimit = max(1, min(50, Self.intArg(args["limit"]) ?? 10))
             let kindString = args["kind"] as? String
             let kind = kindString.flatMap { ZimKind(rawValue: $0) }
             // Over-fetch BM25 candidates when a reranker is wired up
@@ -581,10 +583,34 @@ public actor MCPToolAdapter {
                 },
             ]
         case "get_article_section":
-            let path = (args["path"] as? String) ?? ""
+            // The tool description (and the host prompt) say "pass `title`
+            // OR `path`", but this read only `path`: a title-only call looked
+            // up path "" and returned "not found: ".
+            guard let path = Self.stringArg(args["path"]) else {
+                guard Self.stringArg(args["title"]) != nil else {
+                    return ["error": "get_article_section needs a `title` (e.g. \"Palo Alto\") or a `path` from a search hit."]
+                }
+                var forwarded = args
+                forwarded.removeValue(forKey: "path")
+                if Self.stringArg(args["section"]) == nil { forwarded["section"] = "lead" }
+                return try await dispatch(tool: "get_article_by_title", args: forwarded)
+            }
             let section = (args["section"] as? String) ?? ""
             let zim = args["zim"] as? String
-            let hit = try await service.articleSection(path: path, section: section, zim: zim)
+            let hit: (zim: String, title: String, section: ArticleSection)
+            do {
+                hit = try await service.articleSection(path: path, section: section, zim: zim)
+            } catch ZimServiceError.notFound(let what) where what.hasPrefix("section ") {
+                // Tell the model what it CAN ask for instead of a bare miss.
+                let parsed = try? await service.articleSections(path: path, zim: zim)
+                let titles = (parsed?.sections ?? []).map { $0.title.isEmpty ? "lead" : $0.title }
+                return [
+                    "error": "No section matching \"\(section)\" in \(parsed?.title ?? path). "
+                        + "Pick one of `available_sections`, or pass section \"lead\" "
+                        + "for the introduction.",
+                    "available_sections": titles,
+                ]
+            }
             var out: [String: Any] = [
                 "zim": hit.zim,
                 "path": path,
@@ -635,21 +661,43 @@ public actor MCPToolAdapter {
             let rows = try await service.zimInfo(zim: zim)
             return ["count": rows.count, "streetzims": rows]
         case "plan_driving_route":
+            // A missing or mistyped coordinate used to default to 0 and
+            // route from the graph node nearest (0, 0).
+            if Self.coordOutOfRange(args["origin_lat"], args["origin_lon"]) {
+                return Self.outOfRangeError(tool: "plan_driving_route", latKey: "origin_lat", lonKey: "origin_lon", args: args)
+            }
+            if Self.coordOutOfRange(args["dest_lat"], args["dest_lon"]) {
+                return Self.outOfRangeError(tool: "plan_driving_route", latKey: "dest_lat", lonKey: "dest_lon", args: args)
+            }
+            guard let origin = Self.coordPair(args["origin_lat"], args["origin_lon"]),
+                  let dest = Self.coordPair(args["dest_lat"], args["dest_lon"])
+            else {
+                return [
+                    "error": "plan_driving_route needs numeric `origin_lat`, `origin_lon`, "
+                        + "`dest_lat` and `dest_lon`. To route between place names, "
+                        + "call `route_from_places(origin, destination)` instead.",
+                ]
+            }
             let req = RouteRequest(
-                originLat: (args["origin_lat"] as? Double) ?? 0,
-                originLon: (args["origin_lon"] as? Double) ?? 0,
-                destLat: (args["dest_lat"] as? Double) ?? 0,
-                destLon: (args["dest_lon"] as? Double) ?? 0,
+                originLat: origin.lat,
+                originLon: origin.lon,
+                destLat: dest.lat,
+                destLon: dest.lon,
                 zim: args["zim"] as? String
             )
             let route = try await service.planDrivingRoute(req)
             return Self.encodeRoute(route)
         case "geocode":
+            guard let geocodeQuery = Self.stringArg(args["query"]) else {
+                return ["error": "geocode needs a non-empty `query` (a place or address)."]
+            }
+            // Clamp like every other tool: a negative limit trapped in the
+            // ranker's `prefix(limit)`, a huge one overflowed `limit * 8`.
             let places = try await service.geocode(
-                query: (args["query"] as? String) ?? "",
-                limit: (args["limit"] as? Int) ?? 5,
+                query: geocodeQuery,
+                limit: max(1, min(50, Self.intArg(args["limit"]) ?? 5)),
                 zim: args["zim"] as? String,
-                kinds: args["kinds"] as? [String]
+                kinds: Self.stringList(args["kinds"])
             )
             return ["count": places.count, "results": places.map(Self.encodePlace)]
         case "locate":
@@ -659,7 +707,9 @@ public actor MCPToolAdapter {
             // render shape so the host's PlacesWebView draws a pin + popup.
             // Prefer place/POI matches over `addr` (a bare "Burbank" must not
             // bind to a "Burbank Drive"); fall back to an all-kinds pass.
-            let locateQuery = (args["place"] as? String) ?? ""
+            guard let locateQuery = Self.stringArg(args["place"]) ?? Self.stringArg(args["name"]) else {
+                return ["error": "locate needs a non-empty `place` (the name of the place to show)."]
+            }
             let locateZim = args["zim"] as? String
             var locateHits = try await service.geocode(
                 query: locateQuery, limit: 1, zim: locateZim, kinds: ["place", "poi"]
@@ -684,7 +734,9 @@ public actor MCPToolAdapter {
                 )
             )
         case "show_map":
-            let place = (args["place"] as? String) ?? ""
+            guard let place = Self.stringArg(args["place"]) else {
+                return ["error": "show_map needs a non-empty `place`."]
+            }
             let zim = args["zim"] as? String
             // Prefer place-kinds (city/town/village/POI) over addr
             // (which tends to match a bare "Burbank" to a Silicon
@@ -714,16 +766,19 @@ public actor MCPToolAdapter {
                 "polyline": [[hit.lat, hit.lon]],
             ] as [String: Any]
         case "near_named_place":
-            let place = (args["place"] as? String) ?? ""
-            let radius = max(0.05, min(100, (args["radius_km"] as? Double) ?? 1.0))
-            let limit = max(1, min(50, (args["limit"] as? Int) ?? 25))
+            guard let place = Self.stringArg(args["place"]) else {
+                return ["error": "near_places needs a center — a `place` name or numeric `lat`/`lon`."]
+            }
+            let radius = max(0.05, min(100, Self.doubleArg(args["radius_km"]) ?? 1.0))
+            let limit = max(1, min(50, Self.intArg(args["limit"]) ?? 25))
             let combined = try await service.nearNamedPlace(
                 place: place,
                 radiusKm: radius,
                 limit: limit,
-                kinds: args["kinds"] as? [String],
+                kinds: Self.stringList(args["kinds"]),
                 zim: args["zim"] as? String
             )
+            if let skipped = Self.scanSkippedError(combined.result) { return skipped }
             let excerpts = await fetchWikiExcerpts(for: combined.result)
             return Self.encodeNearPlaces(
                 query: place,
@@ -745,8 +800,15 @@ public actor MCPToolAdapter {
             // NEVER geocode a coordinate string (that returned "could not
             // resolve 37.44124,-122.15530" and zero results). A genuine
             // place NAME is geocoded only when we have no coords.
-            var centerLat = args["lat"] as? Double
-            var centerLon = args["lon"] as? Double
+            // `(0, 0)` is the placeholder models emit when they have no fix,
+            // not a center: treat it as absent so a `place` given alongside it
+            // still wins and the GPS fallback below still runs.
+            if Self.coordOutOfRange(args["lat"], args["lon"]) {
+                return Self.outOfRangeError(tool: "near_places", latKey: "lat", lonKey: "lon", args: args)
+            }
+            let explicit = Self.coordPair(args["lat"], args["lon"])
+            var centerLat = explicit?.lat
+            var centerLon = explicit?.lon
             let placeArg = (args["place"] as? String)?
                 .trimmingCharacters(in: .whitespaces) ?? ""
             if centerLat == nil || centerLon == nil {
@@ -756,6 +818,10 @@ public actor MCPToolAdapter {
                     var forwarded = args                           // genuine place name
                     forwarded["place"] = placeArg
                     return try await dispatch(tool: "near_named_place", args: forwarded)
+                } else if let here = await hostLocation() {
+                    // The schema promises "omit `place` to search around the
+                    // user": honour it with the host GPS fix.
+                    centerLat = here.lat; centerLon = here.lon
                 }
             }
             // Validate coords up front. Without this, a model that passes
@@ -775,14 +841,16 @@ public actor MCPToolAdapter {
                         + (args.keys.sorted().joined(separator: ", ")) + ")",
                 ]
             }
-            let radius = max(0.05, min(100, (args["radius_km"] as? Double) ?? 1.0))
-            let limit = max(1, min(50, (args["limit"] as? Int) ?? 25))
+            let radius = max(0.05, min(100, Self.doubleArg(args["radius_km"]) ?? 1.0))
+            let limit = max(1, min(50, Self.intArg(args["limit"]) ?? 25))
+            let kinds = Self.stringList(args["kinds"])
             let result = try await service.nearPlaces(
                 lat: lat, lon: lon, radiusKm: radius,
-                limit: limit, kinds: args["kinds"] as? [String],
+                limit: limit, kinds: kinds,
                 zim: args["zim"] as? String,
                 hasWiki: (args["has_wiki"] as? Bool) ?? false
             )
+            if let skipped = Self.scanSkippedError(result) { return skipped }
             let excerpts = await fetchWikiExcerpts(for: result)
             return Self.encodeNearPlaces(
                 origin: ["lat": lat, "lon": lon],
@@ -791,9 +859,14 @@ public actor MCPToolAdapter {
                 excerpts: excerpts
             )
         case "route_from_places":
+            guard let routeOrigin = Self.stringArg(args["origin"]) ?? Self.stringArg(args["from"]),
+                  let routeDestination = Self.stringArg(args["destination"]) ?? Self.stringArg(args["to"])
+            else {
+                return ["error": "route_from_places needs non-empty `origin` and `destination` place names."]
+            }
             let result = try await service.routeFromPlaces(
-                origin: (args["origin"] as? String) ?? "",
-                destination: (args["destination"] as? String) ?? "",
+                origin: routeOrigin,
+                destination: routeDestination,
                 zim: args["zim"] as? String
             )
             var body = Self.encodeRoute(result.route)
@@ -881,30 +954,41 @@ public actor MCPToolAdapter {
     private func sanitizeOptionalZimArg(
         _ args: [String: Any]
     ) async throws -> [String: Any] {
-        guard let z = args["zim"] as? String, !z.isEmpty else {
-            return args
-        }
+        guard let raw = args["zim"] else { return args }
+        // Empty / non-string values need no inventory lookup to drop.
+        guard let z = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !z.isEmpty
+        else { return Self.sanitizeZim(args, loadedZimNames: []) }
         let inv = try await service.inventory()
         return Self.sanitizeZim(args, loadedZimNames: inv.zims.map(\.name))
     }
 
     /// Pure logic split out so tests can exercise it without
-    /// having to mock an async `inventory()` call. Same contract:
-    /// returns `args` untouched when `zim` is absent or matches a
-    /// loaded ZIM (exact, then case-insensitive); returns a copy
-    /// with the `zim` key removed otherwise.
+    /// having to mock an async `inventory()` call. Returns `args`
+    /// untouched when `zim` is absent or names a loaded ZIM exactly;
+    /// rewrites a case-insensitive match to the loaded ZIM's real name
+    /// (the service compares names exactly, so passing the model's
+    /// casing through still failed with "unknown zim"); and removes
+    /// the key when it is empty, not a string, or names nothing
+    /// loaded — an empty pin otherwise reached `article(zim: "")` and
+    /// reported a false "no article titled …".
     static func sanitizeZim(
         _ args: [String: Any], loadedZimNames: [String]
     ) -> [String: Any] {
-        guard let z = args["zim"] as? String, !z.isEmpty else {
-            return args
-        }
-        if loadedZimNames.contains(z) { return args }
-        let zLower = z.lowercased()
-        if loadedZimNames.contains(where: { $0.lowercased() == zLower }) {
-            return args
-        }
+        guard let raw = args["zim"] else { return args }
         var copy = args
+        let z = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !z.isEmpty {
+            if loadedZimNames.contains(z) {
+                copy["zim"] = z
+                return copy
+            }
+            let zLower = z.lowercased()
+            if let canonical = loadedZimNames.first(where: { $0.lowercased() == zLower }) {
+                copy["zim"] = canonical
+                return copy
+            }
+        }
         copy.removeValue(forKey: "zim")
         return copy
     }
@@ -966,7 +1050,7 @@ public actor MCPToolAdapter {
             return ["error": "article_overview requires a non-empty `title`."]
         }
         let zim = args["zim"] as? String
-        let maxSections = max(1, min(10, (args["max_sections"] as? Int) ?? 5))
+        let maxSections = max(1, min(10, Self.intArg(args["max_sections"]) ?? 5))
         var resolved: (zim: String, path: String, title: String, sections: [ArticleSection])
         do {
             resolved = try await ArticleHeuristics.sectionsByTitle(
@@ -1768,6 +1852,10 @@ public actor MCPToolAdapter {
                 )
                 return [
                     "strategy": "dedicated_relations_article",
+                    // `title` too: the answer boundary and the fast-path
+                    // grounding label read `title`, so without it the
+                    // relations article was invisible ("the article").
+                    "title": resolved.title,
                     "resolved_title": resolved.title,
                     "zim": resolved.zim,
                     "path": resolved.path,
@@ -1885,8 +1973,8 @@ public actor MCPToolAdapter {
     ) async throws -> [String: Any] {
         let requestedKind = (args["kind"] as? String)
             .flatMap(ZimKind.init(rawValue:))
-        let limit = max(1, min(8, (args["limit"] as? Int) ?? 6))
-        let requestedOffset = max(0, (args["offset"] as? Int) ?? 0)
+        let limit = max(1, min(8, Self.intArg(args["limit"]) ?? 6))
+        let requestedOffset = max(0, Self.intArg(args["offset"]) ?? 0)
         let inventory = try await service.inventory()
         let encyclopedias = inventory.zims.filter {
             $0.kind == .wikipedia || $0.kind == .mdwiki
@@ -1973,22 +2061,24 @@ public actor MCPToolAdapter {
     }
 
     private func dispatchNearbyStories(args: [String: Any]) async throws -> [String: Any] {
-        guard let lat = args["lat"] as? Double,
-              let lon = args["lon"] as? Double,
-              !(lat == 0 && lon == 0)
-        else {
+        if Self.coordOutOfRange(args["lat"], args["lon"]) {
+            return Self.outOfRangeError(tool: "nearby_stories", latKey: "lat", lonKey: "lon", args: args)
+        }
+        var center = Self.coordPair(args["lat"], args["lon"])
+        if center == nil { center = await hostLocation() }
+        guard let (lat, lon) = center else {
             return [
-                "error": "nearby_stories requires numeric `lat` and `lon`. For a "
-                    + "named place, call `nearby_stories_at_place(place=…)` "
-                    + "instead.",
+                "error": "nearby_stories needs numeric `lat` and `lon` (or a GPS "
+                    + "fix from the host). For a named place, call "
+                    + "`nearby_stories(place: …)` instead.",
             ]
         }
-        let radius = (args["radius_km"] as? Double) ?? 2.0
-        let maxStories = max(1, min(10, (args["max_stories"] as? Int) ?? 4))
-        let kinds = args["kinds"] as? [String]
+        let radius = max(0.05, min(100, Self.doubleArg(args["radius_km"]) ?? 2.0))
+        let maxStories = max(1, min(10, Self.intArg(args["max_stories"]) ?? 4))
+        let kinds = Self.stringList(args["kinds"])
         let zim = args["zim"] as? String
         let excludeNames = Set(
-            ((args["exclude_names"] as? [String]) ?? []).map {
+            (Self.stringList(args["exclude_names"]) ?? []).map {
                 $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             })
         return try await buildNearbyStories(
@@ -2001,16 +2091,15 @@ public actor MCPToolAdapter {
     }
 
     private func dispatchNearbyStoriesAtPlace(args: [String: Any]) async throws -> [String: Any] {
-        let place = (args["place"] as? String) ?? ""
-        guard !place.isEmpty else {
-            return ["error": "nearby_stories_at_place requires a non-empty `place`."]
+        guard let place = Self.stringArg(args["place"]) else {
+            return ["error": "nearby_stories needs a non-empty `place`, or numeric `lat`/`lon`."]
         }
-        let radius = (args["radius_km"] as? Double) ?? 2.0
-        let maxStories = max(1, min(10, (args["max_stories"] as? Int) ?? 4))
-        let kinds = args["kinds"] as? [String]
+        let radius = max(0.05, min(100, Self.doubleArg(args["radius_km"]) ?? 2.0))
+        let maxStories = max(1, min(10, Self.intArg(args["max_stories"]) ?? 4))
+        let kinds = Self.stringList(args["kinds"])
         let zim = args["zim"] as? String
         let excludeNames = Set(
-            ((args["exclude_names"] as? [String]) ?? []).map {
+            (Self.stringList(args["exclude_names"]) ?? []).map {
                 $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             })
         // Reuse the streetzim geocode path used by near_named_place — fans
@@ -2041,7 +2130,11 @@ public actor MCPToolAdapter {
         excludeNames: Set<String>
     ) async throws -> [String: Any] {
         let overfetch = max(maxStories * 3, maxStories + 3)
-        let nearby = try await service.nearPlaces(
+        let preferredStoryKinds = [
+            "museum", "historic", "attraction",
+            "landmark", "monument", "park",
+        ]
+        var nearby = try await service.nearPlaces(
             lat: lat, lon: lon,
             radiusKm: radius,
             limit: overfetch,
@@ -2049,6 +2142,18 @@ public actor MCPToolAdapter {
             zim: zim,
             hasWiki: true
         )
+        // A kind-less pass on a map too large to scan returns nothing without
+        // looking; the story kinds are served from the category index.
+        if nearby.scanSkipped, nearby.results.isEmpty, kinds == nil {
+            nearby = try await service.nearPlaces(
+                lat: lat, lon: lon,
+                radiusKm: radius,
+                limit: overfetch,
+                kinds: preferredStoryKinds,
+                zim: zim,
+                hasWiki: true
+            )
+        }
         func isExcluded(_ place: Place, names: Set<String>) -> Bool {
             let name = place.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             let wikiTitle = (place.wiki ?? "").split(separator: ":", maxSplits: 1).last
@@ -2064,10 +2169,7 @@ public actor MCPToolAdapter {
 
 
         func streetMapFallback(excluding names: Set<String>) async throws -> [[String: Any]] {
-            let preferredKinds = kinds ?? [
-                "museum", "historic", "attraction",
-                "landmark", "monument", "park",
-            ]
+            let preferredKinds = kinds ?? preferredStoryKinds
             var places = try await service.nearPlaces(
                 lat: lat, lon: lon,
                 radiusKm: radius,
@@ -2208,30 +2310,29 @@ public actor MCPToolAdapter {
     /// carries an honest walking-time estimate and points the model at
     /// `route_from_places` when the user wants an actual route.
     private func dispatchDistanceTo(args: [String: Any]) async throws -> [String: Any] {
-        // Origin: explicit from_lat/from_lon, else the host GPS fix.
-        var fromLat = args["from_lat"] as? Double
-        var fromLon = args["from_lon"] as? Double
-        if fromLat == nil || fromLon == nil {
-            if let provider = hostStateProvider {
-                let snap = await provider()
-                if let loc = snap.currentLocation {
-                    fromLat = loc.lat
-                    fromLon = loc.lon
-                }
-            }
+        // Origin: explicit from_lat/from_lon, else the host GPS fix. A
+        // `(0, 0)` placeholder counts as absent, so the GPS fallback runs.
+        if Self.coordOutOfRange(args["from_lat"], args["from_lon"]) {
+            return Self.outOfRangeError(tool: "distance_to", latKey: "from_lat", lonKey: "from_lon", args: args)
         }
-        guard let oLat = fromLat, let oLon = fromLon,
-              !(oLat == 0 && oLon == 0)
-        else {
+        if Self.coordOutOfRange(args["lat"], args["lon"]) {
+            return Self.outOfRangeError(tool: "distance_to", latKey: "lat", lonKey: "lon", args: args)
+        }
+        var fromPair = Self.coordPair(args["from_lat"], args["from_lon"])
+        if fromPair == nil { fromPair = await hostLocation() }
+        guard let (oLat, oLon) = fromPair else {
             return [
                 "error": "distance_to needs the user's GPS fix (or explicit "
                     + "`from_lat`+`from_lon`) as the origin. Neither is available.",
             ]
         }
 
-        // Target: explicit lat/lon, else geocode the `place` string.
-        var tLat = args["lat"] as? Double
-        var tLon = args["lon"] as? Double
+        // Target: explicit lat/lon, else geocode the `place` string. A
+        // `(0, 0)` placeholder must not beat a real `place` — that measured
+        // the distance to Null Island and labelled it with the place name.
+        let explicitTarget = Self.coordPair(args["lat"], args["lon"])
+        var tLat = explicitTarget?.lat
+        var tLon = explicitTarget?.lon
         var resolvedPlace: Place?
         let placeName = (args["place"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2285,20 +2386,12 @@ public actor MCPToolAdapter {
     }
 
     private func dispatchWhatIsHere(args: [String: Any]) async throws -> [String: Any] {
-        var lat = args["lat"] as? Double
-        var lon = args["lon"] as? Double
-        if lat == nil || lon == nil {
-            if let provider = hostStateProvider {
-                let snap = await provider()
-                if let loc = snap.currentLocation {
-                    lat = loc.lat
-                    lon = loc.lon
-                }
-            }
+        if Self.coordOutOfRange(args["lat"], args["lon"]) {
+            return Self.outOfRangeError(tool: "what_is_here", latKey: "lat", lonKey: "lon", args: args)
         }
-        guard let resolvedLat = lat, let resolvedLon = lon,
-              !(resolvedLat == 0 && resolvedLon == 0)
-        else {
+        var here = Self.coordPair(args["lat"], args["lon"])
+        if here == nil { here = await hostLocation() }
+        guard let (resolvedLat, resolvedLon) = here else {
             return [
                 "error": "what_is_here needs either explicit `lat`+`lon` or a "
                     + "host-supplied GPS fix. Neither is available.",
@@ -2383,7 +2476,7 @@ public actor MCPToolAdapter {
         guard let route = snap.activeRoute else {
             return [
                 "error": "No active driving route. Plan one first with "
-                    + "`route_from_places` or `plan_driving_route`.",
+                    + "`route_from_places`.",
             ]
         }
         guard let loc = snap.currentLocation else {
@@ -2837,9 +2930,10 @@ public actor MCPToolAdapter {
     """#.data(using: .utf8)!
 
     private static let articleSectionSchema: Data = #"""
-    {"type":"object","required":["path","section"],"properties":{
-        "path":{"type":"string","description":"ZIM entry path (e.g. A/Aspirin)."},
-        "section":{"type":"string","description":"Section title from `list_article_sections`. Use 'lead' (or omit-equivalent) for the intro paragraph."},
+    {"type":"object","properties":{
+        "title":{"type":"string","description":"Article title (e.g. \"Palo Alto\"). Pass this OR `path`."},
+        "path":{"type":"string","description":"ZIM entry path from a search hit (e.g. A/Aspirin). Pass this OR `title`."},
+        "section":{"type":"string","description":"Section title (see `available_sections` from `article_overview`). Omit or pass 'lead' for the introduction."},
         "zim":{"type":"string","description":"Optional: restrict to this ZIM filename."}
     }}
     """#.data(using: .utf8)!
@@ -2914,13 +3008,124 @@ public actor MCPToolAdapter {
                 ("radius_km", ["type": "number", "default": 1.0,
                                "minimum": 0.05, "maximum": 100.0,
                                "description": "Search radius. 0.5 ≈ walking distance, 2–5 ≈ neighborhood."]),
-                ("limit", ["type": "integer", "default": 10,
+                ("limit", ["type": "integer", "default": 25,
                            "minimum": 1, "maximum": 50]),
                 ("kinds", kindsSchema(vocabulary: vocabulary)),
                 ("zim", ["type": "string",
                          "description": "Specific streetzim filename, else try them all."]),
             ]
         )
+    }
+
+    /// An unperformed search must not read as "nothing nearby": on a map too
+    /// large to scan every record, a query with no specific kind returns no
+    /// rows without having looked. Ask for a kind instead.
+    static func scanSkippedError(_ result: NearPlacesResult) -> [String: Any]? {
+        guard result.scanSkipped, result.results.isEmpty else { return nil }
+        return [
+            "error": "This offline map is too large to list every kind of place at "
+                + "once. Ask for a specific kind of place — for example restaurants, "
+                + "cafes, parks, museums or pharmacies.",
+        ]
+    }
+
+    // MARK: - Argument coercion
+    //
+    // Tool arguments come from small models and several parsers: the Gemma 4
+    // parser hands back native Swift `Int` for `radius_km:5` (and
+    // `(5 as Any) as? Double` is nil), JSON decoders hand back NSNumber, and
+    // models regularly quote numbers ("37.44") or send one string where the
+    // schema says array (`"kinds":"pharmacy"`). Reading with a bare
+    // `as? Double` / `as? [String]` silently dropped all of those to the
+    // default — a 1 km search instead of 5, every POI instead of pharmacies.
+
+    /// A finite number from Double / Int / NSNumber / numeric String.
+    /// A native Swift `Bool` is not a number.
+    static func doubleArg(_ value: Any?) -> Double? {
+        guard let value, type(of: value) != Bool.self else { return nil }
+        if let d = value as? Double { return d.isFinite ? d : nil }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String,
+           let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+           d.isFinite {
+            return d
+        }
+        return nil
+    }
+
+    /// An integer from any `doubleArg` shape, rounded; nil when out of range.
+    static func intArg(_ value: Any?) -> Int? {
+        guard let value, type(of: value) != Bool.self else { return nil }
+        if let i = value as? Int { return i }
+        if let d = doubleArg(value), abs(d) < 9e15 { return Int(d.rounded()) }
+        return nil
+    }
+
+    /// A list of non-empty strings from an array (non-strings dropped) or a
+    /// single string (comma-separated). Nil when nothing usable remains.
+    /// Use only for keyword lists — never for titles, which contain commas
+    /// ("Washington, D.C.").
+    static func stringList(_ value: Any?) -> [String]? {
+        let items: [String]
+        if let array = value as? [Any] {
+            items = array.compactMap { $0 as? String }
+        } else if let s = value as? String {
+            items = s.split(separator: ",").map(String.init)
+        } else {
+            return nil
+        }
+        let cleaned = items
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// A usable WGS84 coordinate pair, or nil when either half is missing,
+    /// non-numeric, the `(0, 0)` placeholder models emit when they have no
+    /// fix, or out of range. Callers treat nil as "not supplied" and fall
+    /// back to a place name or the host GPS fix.
+    static func coordPair(_ lat: Any?, _ lon: Any?) -> (lat: Double, lon: Double)? {
+        guard let la = doubleArg(lat), let lo = doubleArg(lon),
+              !(la == 0 && lo == 0), abs(la) <= 90, abs(lo) <= 180
+        else { return nil }
+        return (la, lo)
+    }
+
+    /// True when the caller supplied numbers that cannot be a coordinate
+    /// (|lat| > 90 or |lon| > 180) — typically lat/lon swapped. Reported as
+    /// an error instead of being guessed at or treated as "no coordinates".
+    static func coordOutOfRange(_ lat: Any?, _ lon: Any?) -> Bool {
+        guard let la = doubleArg(lat), let lo = doubleArg(lon) else { return false }
+        return abs(la) > 90 || abs(lo) > 180
+    }
+
+    static func outOfRangeError(tool: String, latKey: String, lonKey: String, args: [String: Any]) -> [String: Any] {
+        let la = doubleArg(args[latKey]).map { String($0) } ?? "?"
+        let lo = doubleArg(args[lonKey]).map { String($0) } ?? "?"
+        return [
+            "error": "\(tool): (\(latKey)=\(la), \(lonKey)=\(lo)) is not a valid "
+                + "coordinate — `\(latKey)` must be within -90…90 and `\(lonKey)` "
+                + "within -180…180. Check whether they are swapped.",
+        ]
+    }
+
+    /// The host's current GPS fix, when one is wired up and real.
+    private func hostLocation() async -> (lat: Double, lon: Double)? {
+        guard let provider = hostStateProvider,
+              let loc = await provider().currentLocation
+        else { return nil }
+        return Self.coordPair(loc.lat, loc.lon)
+    }
+
+    /// Trimmed, non-empty string argument.
+    static func stringArg(_ value: Any?) -> String? {
+        guard let s = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty else { return nil }
+        return s
     }
 
     /// Parse a `"lat,lon"` string (e.g. "37.44124,-122.15530") into coords,
@@ -2954,7 +3159,7 @@ public actor MCPToolAdapter {
                 ("radius_km", ["type": "number", "default": 1.0,
                                "minimum": 0.05, "maximum": 100.0,
                                "description": "Search radius in km. 0.5 ≈ walking distance, 2–5 ≈ neighborhood."]),
-                ("limit", ["type": "integer", "default": 10,
+                ("limit", ["type": "integer", "default": 25,
                            "minimum": 1, "maximum": 50,
                            "description": "Max results, sorted nearest first."]),
                 ("kinds", kindsSchema(vocabulary: vocabulary)),

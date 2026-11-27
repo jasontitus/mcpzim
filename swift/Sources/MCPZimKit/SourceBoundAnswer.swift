@@ -279,9 +279,14 @@ public enum SourceBoundAnswer {
             }
             return [Passage(article: title, library: library, text: text)]
         case "compare_articles":
-            return ((result["articles"] as? [[String: Any]]) ?? []).flatMap {
-                passages(toolName: "article_overview", result: $0)
+            if let articles = result["articles"] as? [[String: Any]] {
+                return articles.flatMap { passages(toolName: "article_overview", result: $0) }
             }
+            // Dedicated relations article ("North Korea–South Korea
+            // relations"): one article's sections at the top level.
+            var single = result
+            if single["title"] == nil { single["title"] = result["resolved_title"] }
+            return passages(toolName: "article_overview", result: single)
         default: return []
         }
     }

@@ -2627,6 +2627,86 @@ public enum IntentRouter {
         return line
     }
 
+    /// Deterministic reply for a `distance_to` result. The host discards
+    /// model prose, so without this the user saw "Results below." with
+    /// nothing below, or "I don't see an answer…".
+    public static func synthesizeDistanceToReply(
+        fullResult: [String: Any]
+    ) -> String {
+        if let err = fullResult["error"] as? String, !err.isEmpty {
+            return err
+        }
+        guard let meters = replyNumber(fullResult["distance_m"]) else {
+            return "I couldn't work out how far that is."
+        }
+        let target = (fullResult["target"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "It"
+        let distance = meters < 1000
+            ? "\(Int(meters.rounded())) m"
+            : String(format: "%.1f km", meters / 1000)
+        var line = "\(target) is about \(distance)"
+        if let direction = fullResult["direction"] as? String, !direction.isEmpty {
+            line += " \(direction) of you"
+        } else {
+            line += " from you"
+        }
+        line += " in a straight line"
+        if let walk = replyNumber(fullResult["walk_minutes_estimate"]), walk > 0 {
+            let minutes = Int(walk.rounded())
+            line += minutes < 90
+                ? " — roughly \(minutes) min on foot"
+                : String(format: " — roughly %.1f hours on foot", walk / 60)
+        }
+        return line + "."
+    }
+
+    /// Deterministic reply for a `route_status` result (progress along the
+    /// active route, or the route's totals when there is no GPS fix yet).
+    public static func synthesizeRouteStatusReply(
+        fullResult: [String: Any]
+    ) -> String {
+        if let err = fullResult["error"] as? String, !err.isEmpty {
+            return err
+        }
+        let destination = (fullResult["destination_name"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "your destination"
+        func minutesText(_ minutes: Double) -> String {
+            let total = max(0, Int(minutes.rounded()))
+            return total < 60 ? "\(total) min" : "\(total / 60) h \(total % 60) min"
+        }
+        if let km = replyNumber(fullResult["remaining_km"]) {
+            var line = String(format: "About %.1f km", km)
+            if let minutes = replyNumber(fullResult["remaining_minutes"]) {
+                line += " and \(minutesText(minutes))"
+            }
+            line += " to \(destination)"
+            if let pct = replyNumber(fullResult["progress_pct"]), pct > 0 {
+                line += " (\(Int(pct.rounded()))% of the way)"
+            }
+            line += "."
+            if let next = fullResult["next_step"] as? String, !next.isEmpty {
+                line += " Next: \(next)."
+            }
+            return line
+        }
+        if let km = replyNumber(fullResult["total_km"]) {
+            var line = "The route to \(destination) is " + String(format: "%.1f km", km)
+            if let minutes = replyNumber(fullResult["total_minutes"]) {
+                line += ", about \(minutesText(minutes))"
+            }
+            return line + ". I don't have a GPS fix yet, so I can't tell how far along you are."
+        }
+        return "I couldn't read the progress of the current route."
+    }
+
+    /// Numeric field from a tool payload (Int, Double or NSNumber).
+    private static func replyNumber(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d.isFinite ? d : nil }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue.isFinite ? n.doubleValue : nil }
+        return nil
+    }
+
     /// Trim `text` to at most one or two complete sentences (up to
     /// `maxChars`). Keeps the ending punctuation when we cut on a
     /// sentence boundary; falls back to a hard cut + ellipsis if no

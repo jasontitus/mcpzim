@@ -4047,6 +4047,12 @@ public final class ChatSession {
                 text = IntentRouter.synthesizeNearbyStoriesReply(args: item.args, fullResult: item.result)
             case "near_named_place", "near_places", "locate":
                 text = IntentRouter.synthesizePlacesReply(toolName: item.name, args: item.args, fullResult: item.result)
+            case "distance_to":
+                text = IntentRouter.synthesizeDistanceToReply(fullResult: item.result)
+            case "route_status":
+                text = IntentRouter.synthesizeRouteStatusReply(fullResult: item.result)
+            case "what_is_here":
+                text = IntentRouter.synthesizeWhatIsHereReply(fullResult: item.result)
             case "search":
                 let hits = (item.result["hits"] as? [[String: Any]]) ?? []
                 let choices = hits.prefix(6).compactMap { hit -> DiscoveryThread? in
@@ -6148,6 +6154,10 @@ public final class ChatSession {
                     fullResult: fullResult
                 )
                 updateAssistant(synth.isEmpty ? "Location below." : synth)
+            } else if intent.toolName == "distance_to" {
+                updateAssistant(IntentRouter.synthesizeDistanceToReply(fullResult: fullResult))
+            } else if intent.toolName == "route_status" {
+                updateAssistant(IntentRouter.synthesizeRouteStatusReply(fullResult: fullResult))
             } else {
                 updateAssistant("Results below.")
             }
@@ -6866,7 +6876,10 @@ public final class ChatSession {
                 out["by_category"] = Array(categories.prefix(12))
             }
             return out
-        case "get_article":
+        case "get_article", "get_article_section", "get_article_by_title":
+            // The section tools return a whole section (a headingless
+            // article is one "lead" holding the entire body), and the
+            // untrimmed tool turn is replayed into every later prompt.
             // Gemma 4 E2B has a 32 K-token context — ~96 KB of text — so we
             // can comfortably pass a ~24 KB article (~6 K tokens) and still
             // leave room for the system turn, tool declarations, and reply.
