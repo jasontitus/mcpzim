@@ -168,7 +168,11 @@ public enum ReferenceResolver {
         let wordCount = words.count
 
         let opener = continuationOpeners.first { startsWithWord(lower, $0) }
-        let hasPronoun = words.contains { singularPronouns.contains($0) }
+        // A relative "that" ("the bridge THAT collapsed in Baltimore") opens
+        // a clause about the turn's own subject; it is not an anaphor.
+        let hasPronoun = words.indices.contains {
+            singularPronouns.contains(words[$0]) && !isRelativeThat(words, at: $0)
+        }
         let isShort = wordCount > 0 && wordCount <= 6
         // A turn is a continuation if it's a short opener, carries a pronoun,
         // names a list slot, or is a subjectless elliptical question.
@@ -205,7 +209,14 @@ public enum ReferenceResolver {
         // (real capture 2026-07-02 — it fell through to the pinned
         // discussion and re-answered from the WRONG article). A unique
         // stemmed content-word match against an item's name binds it.
-        if !focus.lastList.isEmpty {
+        //
+        // Name and descriptive picks (1b, 2) only apply while the list is
+        // still the thing in hand. Unlike an ordinal ("the third one"), a
+        // bare noun ("tell me about the chapel") is an ordinary topic
+        // request once the conversation has moved on: two turns after
+        // "churches near me", it must not reopen King's Chapel.
+        let listInHand = focus.listIsInHand
+        if listInHand {
             if let pick = namePick(words: words, focus: focus) {
                 return ResolvedReference(
                     binding: pick,
@@ -218,7 +229,7 @@ public enum ReferenceResolver {
         // ---- 2. Descriptive selector ("the older one", "the church") ------
         // Match "the <noun>" anywhere in the turn, so "tell me about the
         // cathedral" works, not just turns that literally start with "the".
-        if words.contains("the"), !focus.lastList.isEmpty {
+        if words.contains("the"), listInHand {
             let matches = descriptiveMatches(words, focus: focus)
             if matches.count == 1 {
                 return ResolvedReference(
@@ -243,7 +254,14 @@ public enum ReferenceResolver {
         // from/around it. Gated on a locational cue so "are we there yet?"
         // doesn't bind. ("here" is deictic — left to the GPS-based what_is_here
         // / near-me paths.)
-        if words.contains("there") {
+        // Existential "is there a coffee shop nearby?" / "are there any
+        // pharmacies around?" asks about the user's surroundings; it is not
+        // the locative "there". Only a turn with a SECOND "there" ("is there
+        // a cafe near there?") still points at the remembered place.
+        let thereCount = words.filter { $0 == "there" }.count
+        let existentialThere = thereCount == 1 && firstMatch(lower, pattern:
+            #"\b((?:is|are|was|were|will)\s+there|there\s+(?:is|are|was|were))\b"#) != nil
+        if words.contains("there"), !existentialThere {
             let locational = ["near", "around", "nearby", "close", "how far",
                               "distance", "how long", "walk", "drive",
                               "directions", "route", "get to"]
@@ -262,7 +280,7 @@ public enum ReferenceResolver {
         // a content-word hit on a unique thread label binds to that thread.
         // (With a list present, selectors mean list items — handled above; a
         // populated list also makes article-style drift threads unlikely.)
-        if focus.lastList.isEmpty, !focus.openThreads.isEmpty,
+        if !listInHand, !focus.openThreads.isEmpty,
            let t = matchOpenThread(words: words, focus: focus) {
             return ResolvedReference(
                 binding: .thread(t.asEntity(turn: focus.turn)),
@@ -306,8 +324,11 @@ public enum ReferenceResolver {
 
         // ---- 4. Subjectless elliptical question → primary entity ----------
         // "why?", "how old?", "and?" carry no subject of their own. If we have
-        // an active entity and the turn is short, bind it.
-        if isShort, let primary = focus.primaryEntity {
+        // an active entity and the turn is short, bind it. Small talk
+        // addressed to the assistant ("who are you?", "what can you do?")
+        // is not an elliptical question about the subject.
+        if isShort, let primary = focus.primaryEntity,
+           !addressesAssistant(lower) {
             let isElliptical = ellipticalStems.contains { startsWithWord(lower, $0) }
                 || opener != nil
             // Guard: a short turn that introduces its OWN proper subject
@@ -770,6 +791,26 @@ public enum ReferenceResolver {
         return false
     }
 
+    /// "the bridge THAT collapsed", "the scientist THAT discovered
+    /// penicillin": a determiner-led noun phrase, then "that", then more
+    /// words. Keeps the demonstrative readings — "who built that", "tell me
+    /// about that bridge", "the name of that river".
+    private static func isRelativeThat(_ words: [String], at i: Int) -> Bool {
+        guard words[i] == "that", i >= 2, i + 1 < words.count else { return false }
+        let heads: Set<String> = [
+            "of", "about", "in", "on", "at", "to", "for", "with", "from", "by",
+            "is", "was", "did", "does", "like", "and", "or",
+        ]
+        if heads.contains(words[i - 1]) { return false }
+        return words[max(0, i - 4) ..< (i - 1)].contains { ["the", "a", "an"].contains($0) }
+    }
+
+    /// Small talk addressed to the assistant rather than about the subject.
+    private static func addressesAssistant(_ lower: String) -> Bool {
+        firstMatch(lower, pattern:
+            #"^((?:who|what)\s+are\s+you|how\s+are\s+you|what\s+can\s+you\s+do|what(?:'s|\s+is)\s+your\s+name|who\s+(?:made|built|created|trained)\s+you|are\s+you)\b"#) != nil
+    }
+
     private static func startsWithWord(_ text: String, _ phrase: String) -> Bool {
         if text == phrase { return true }
         return text.hasPrefix(phrase + " ")
@@ -785,8 +826,11 @@ public enum ReferenceResolver {
         if selectors.contains(normalized) { return true }
 
         let wrappers = [
-            "tell me about", "what about", "how about", "show me",
-            "pick", "choose", "open", "directions to",
+            "tell me about", "tell me more about", "more about", "what about",
+            "how about", "show me", "pick", "choose", "open", "read",
+            "and", "directions to", "take me to", "navigate to", "route to",
+            "get me to", "how do i get to", "how far is", "how far away is",
+            "where is", "where's",
         ]
         return wrappers.contains { wrapper in
             selectors.contains { normalized == "\(wrapper) \($0)" }

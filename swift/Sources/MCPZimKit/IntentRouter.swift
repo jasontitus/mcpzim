@@ -365,8 +365,27 @@ public enum IntentRouter {
         // through to the generic `<X> in|near|at <Y>` pattern below
         // — it would gladly classify "me" as a place.
         if let m = match(lower, pattern: #"^(.+?)\s+(?:near|around)\s+(me|here)$"#) {
+            // The capture is everything before "near me", so request
+            // wrappers must come off before it is used as the kind: "Is
+            // there a pharmacy near me?" searched for the kind "is there a
+            // pharmacy". A question that still leads with a question word
+            // ("how far is the hospital near me") is not a category search.
+            let rawKind = m[0]
+                .replacingOccurrences(of:
+                    #"^(?:(?:is|are)\s+there\s+|find\s+(?:me\s+)?|show\s+me\s+|i\s+(?:need|want)\s+|i'?m\s+looking\s+for\s+|looking\s+for\s+|more\s+)?(?:(?:a|an|the|any|some)\s+)?"#,
+                    with: "", options: .regularExpression)
+                .replacingOccurrences(of:
+                    #"^(?:what|which)\s+(.+?)\s+(?:are|is)$"#,
+                    with: "$1", options: .regularExpression)
+            let lead = rawKind.split(separator: " ").first.map(String.init) ?? ""
+            let questionLeads: Set<String> = [
+                "what", "what's", "where", "which", "how", "who", "why", "when",
+                "is", "are", "can", "could", "do", "does", "tell",
+                "anything", "something", "everything",
+            ]
+            if rawKind.isEmpty || questionLeads.contains(lead) { return nil }
             guard let here = currentLocation else { return nil }
-            let kind = placeCategoryFollowup(m[0]) ?? singularize(m[0])
+            let kind = placeCategoryFollowup(rawKind) ?? singularize(rawKind)
             return DirectIntent(toolName: "near_places", args: [
                 "lat":       .double(here.lat),
                 "lon":       .double(here.lon),
@@ -402,11 +421,41 @@ public enum IntentRouter {
                 "anything", "something", "everything", "it", "that", "this",
                 "my", "your", "the",
             ]
+            // An explicit anchor ("closest airport to Yosemite", "nearest
+            // pharmacy in Palo Alto") is not a GPS search: a known category
+            // searches around the named place; anything else ("the closest
+            // planet to the sun") is not a map query at all, so hand it to
+            // the model. A generic "place to eat" keeps the GPS search.
+            let deicticAnchors: Set<String> = [
+                "the area", "this area", "the neighborhood", "this neighborhood",
+                "the neighbourhood", "this neighbourhood", "town", "the city",
+                "this city", "the vicinity",
+            ]
+            var gpsKind = rawKind
+            if !skip.contains(firstWord),
+               let anchored = match(rawKind, pattern:
+                #"^(.+?)\s+(?:to|in|near|around|from|at)\s+(.+)$"#),
+               !["place", "places", "spot", "spots", "somewhere"].contains(anchored[0])
+            {
+                if deicticAnchors.contains(anchored[1]) {
+                    // "nearby restaurants in the area" is still a GPS search.
+                    gpsKind = anchored[0]
+                } else {
+                    // "to my hotel" names no geocodable place; let the model ask.
+                    guard let kind = placeCategoryFollowup(anchored[0]),
+                          !["my", "our", "your", "his", "her", "their"].contains(
+                            anchored[1].split(separator: " ").first.map(String.init) ?? "")
+                    else { return nil }
+                    return DirectIntent(toolName: "near_named_place", args: [
+                        "place": .string(anchored[1]), "kinds": .array([.string(kind)]),
+                        "radius_km": .double(defaultRadiusKm)])
+                }
+            }
             if !skip.contains(firstWord) {
                 // A real category — anchor on GPS, or bail to the LLM if we
                 // have no fix (never guess "me"/"here" as a place).
                 guard let here = currentLocation else { return nil }
-                let kind = singularize(rawKind)
+                let kind = singularize(gpsKind)
                 return DirectIntent(toolName: "near_places", args: [
                     "lat":       .double(here.lat),
                     "lon":       .double(here.lon),
@@ -684,6 +733,8 @@ public enum IntentRouter {
                 "my", "our", "your", "here", "now", "next",
                 "this", "that", "these", "those", "it",
                 "his", "her", "their", "him", "them",
+                // "who are you?" is small talk, not an article titled "you".
+                "you", "yourself", "you're",
             ]
             if navPronouns.contains(firstWord) { return nil }
             // Subject must have at least one content character — "what
@@ -778,7 +829,13 @@ public enum IntentRouter {
         if let corrected = stripCorrectionPrefix(lower) {
             // Re-route the corrected words (handles "I meant directions
             // to X", "I was asking about bars in SF", etc.).
-            if let inner = classify(corrected, currentLocation: currentLocation) {
+            // Keep the conversation context: "no, I meant the second one"
+            // is a list pick, and a correction in encyclopedia mode stays
+            // in encyclopedia mode. `corrected` is strictly shorter, so the
+            // recursion terminates.
+            if let inner = classify(
+                corrected, currentLocation: currentLocation,
+                focus: focus, mode: mode) {
                 return inner
             }
             // Otherwise treat the restatement as a bare article subject,
@@ -1066,14 +1123,17 @@ public enum IntentRouter {
               pair.allSatisfy({ $0.kind == .topic })
         else { return nil }
 
-        let pairCues = [
-            " each", "each ", "both", "between the two", "the two wars",
-            "those two", "which war", "which one", "compared with",
-            "compared to",
-        ]
-        guard pairCues.contains(where: { lower.contains($0) }) else {
-            return nil
-        }
+        // Whole-word cues: a substring "each " matched "teach me", "reach",
+        // "beach", re-running the comparison for unrelated questions.
+        guard matches(lower, pattern:
+            #"\b(?:each|both)\b|between the two|the two wars|those two|\bwhich (?:war|one)\b|compared (?:with|to)"#)
+        else { return nil }
+        // Only while the compared pair is still the subject in hand. After
+        // "tell me about the Treaty of Versailles" the pair is history; a
+        // later "both" belongs to the new topic (same rule as "the other one").
+        guard let primary = focus.primaryEntity?.matchKey,
+              pair.contains(where: { $0.matchKey == primary })
+        else { return nil }
 
         // These are synthesis questions over the facts already fetched. A
         // new retrieval adds latency/context but no evidence the model lacks.
@@ -1250,11 +1310,24 @@ public enum IntentRouter {
     /// run then poisons downstream title extraction. Longest runs collapse
     /// first so "what were the what were the" loses one full trigram
     /// instead of producing "what were the were the".
+    private static let stutterEchoWords: Set<String> = [
+        "the", "a", "an", "of", "to", "in", "on", "at", "and", "or", "is",
+        "was", "were", "are", "what", "who", "when", "where", "why", "how",
+        "about", "tell", "me", "i", "it", "that", "this", "my", "for",
+    ]
+
     public static func collapseStutter(_ text: String) -> String {
         var tokens = text.split(separator: " ").map(String.init)
         for n in stride(from: 4, through: 1, by: -1) {
             var i = 0
             while i + 2 * n <= tokens.count {
+                // A single repeated CONTENT word is usually a real name
+                // ("Duran Duran", "Bora Bora", "Walla Walla"), not stutter;
+                // only function words echo when dictation stumbles.
+                if n == 1, !Self.stutterEchoWords.contains(tokens[i].lowercased()) {
+                    i += 1
+                    continue
+                }
                 if Array(tokens[i ..< i + n]) == Array(tokens[i + n ..< i + 2 * n]) {
                     tokens.removeSubrange(i + n ..< i + 2 * n)
                     // Stay at i: a triple repeat needs another pass here.
@@ -1464,7 +1537,9 @@ public enum IntentRouter {
         let proximityWords = ["near", "around", "nearby", "close by",
                               "close to", "what's close"]
         let routeWords = ["directions", "route", "how do i get",
-                          "get to", "how long"]
+                          "get to", "how long", "take me to",
+                          "take me there", "navigate to", "navigate there",
+                          "get me to"]
         let isLocational = (distanceWords + proximityWords + routeWords)
             .contains { lower.contains($0) }
         if isLocational {

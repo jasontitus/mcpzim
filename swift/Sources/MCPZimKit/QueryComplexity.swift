@@ -58,6 +58,17 @@ public extension QueryComplexity {
         if navigationalSignals.contains(where: { lower.contains($0) }) {
             return .navigational
         }
+        // "Is there a coffee shop nearby?" / "pharmacy close by" — the
+        // router answers these from GPS, so they must trigger the location
+        // request. Matched only as a trailing phrase: "the nearby Andromeda
+        // galaxy" is astronomy, not a map query.
+        let bare = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "?.!"))
+        if [" nearby", " near by", " close by"].contains(where: { bare.hasSuffix($0) })
+            || bare == "nearby"
+            || lower.contains("close to me")
+        {
+            return .navigational
+        }
 
         // Explanatory signals: multi-step reasoning or multi-entity
         // synthesis, typically answerable only by reading across

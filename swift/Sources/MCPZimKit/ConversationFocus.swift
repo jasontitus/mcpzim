@@ -262,6 +262,21 @@ public struct ConversationFocus: Equatable, Sendable {
     /// The subject a bare "it"/"that"/elliptical follow-up resolves to.
     public var primaryEntity: FocusEntity? { entities.first }
 
+    /// Turn on which `lastList` was last replaced.
+    public private(set) var lastListTurn: Int = 0
+
+    /// Whether the last list is still what the user is looking at: shown on
+    /// this turn or the previous one, or still holding the current primary
+    /// entity (the user picked from it and kept going). Ordinal picks ("the
+    /// third one") use the list regardless; this gates the looser name and
+    /// noun matches, which otherwise hijack fresh topics many turns later.
+    public var listIsInHand: Bool {
+        guard !lastList.isEmpty else { return false }
+        if turn - lastListTurn <= 1 { return true }
+        guard let primary = primaryEntity?.matchKey else { return false }
+        return lastList.contains { $0.matchKey == primary }
+    }
+
     /// Most-recent entity of a given kind (e.g. the active place even if a
     /// topic was discussed more recently).
     public func mostRecent(kind: FocusEntity.Kind) -> FocusEntity? {
@@ -282,6 +297,7 @@ public struct ConversationFocus: Equatable, Sendable {
         entities = []
         lastList = []
         lastListKind = .listing
+        lastListTurn = 0
         openThreads = []
         turn = 0
         topicDiscoveryOffsets = [:]
@@ -316,6 +332,7 @@ public struct ConversationFocus: Equatable, Sendable {
     ) {
         lastList = items
         lastListKind = kind
+        lastListTurn = turn
         if let head = items.first { remember(head) }
     }
 

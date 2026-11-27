@@ -347,8 +347,13 @@ public enum ArticleSections {
         }
         rx("\\(\\s*listen\\s*\\)", "", ci: true)            // "(listen)"
         rx("english pronunciation:?", "", ci: true)         // label
-        rx("/[^/\\n]*\(ipa)[^/\\n]*/", "")                  // /ˈkæl…/ slash IPA
-        rx("\\[[^\\]\\n]*\(ipa)[^\\]\\n]*\\]", "")           // [neˈβaða] foreign IPA
+        // A transcription is short and its slashes are not glued to letters
+        // or digits. Unbounded, the slash pattern spanned whole sentences
+        // between two ordinary slashes ("200 km/h … Malmö, … Dragør … 160
+        // km/h") because æ/ø/ʻ/diacritics are ordinary letters in many
+        // languages, and deleted everything in between.
+        rx("(?<![\\p{L}\\p{N}])/[^/\\n]{0,60}\(ipa)[^/\\n]{0,60}/(?![\\p{L}\\p{N}])", "")  // /ˈkæl…/ slash IPA
+        rx("\\[[^\\]\\n]{0,60}\(ipa)[^\\]\\n]{0,60}\\]", "")  // [neˈβaða] foreign IPA
         rx("\\b\\p{L}+:\\s*(?=[);])", "")                   // dangling "Spanish:" before ) or ;
         rx("\\(\\s*[;,]\\s*", "(")                           // "( ; X" → "(X"
         rx("\\s*[;,]\\s*\\)", ")")                           // "X ; )" → "X)"
