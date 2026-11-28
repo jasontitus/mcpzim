@@ -1600,9 +1600,15 @@ public final class ChatSession {
 
     /// What to say when a location-relative question arrives with no fix.
     private func missingLocationReply() -> String {
-        LocationFetcher.isAuthorizationDenied
+        #if !canImport(UIKit)
+        // The Mac build never subscribes to location fixes, so "allow it and
+        // ask again" (and the iOS Settings path) could never help there.
+        return "Zimfo on the Mac doesn't use your location. Name the place instead (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+        #else
+        return LocationFetcher.isAuthorizationDenied
             ? "I need your location for that, but location access is turned off for Zimfo. Turn it on in the Settings app under Privacy & Security → Location Services, or name the place (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
             : "I don't have a location fix yet. If you were just asked for location access, allow it and ask again — or name the place (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+        #endif
     }
 
     /// Block the caller for up to `maxWait` seconds to let an
@@ -3027,7 +3033,13 @@ public final class ChatSession {
             // an empty library and tells the user to rephrase. Say what is
             // actually missing. (`service` is nil only in test sessions.)
             if service != nil, !library.contains(where: \.isEnabled) {
-                let message = "No offline library is loaded yet. Open Settings (gear icon) → Get offline content to add Wikipedia or a map, then ask again."
+                let message = library.isEmpty
+                    ? "No offline library is loaded yet. Open Settings (gear icon) → Get offline content to add Wikipedia or a map, then ask again."
+                    : "All your offline files are turned off. Turn one on in Settings (gear icon) → Library, then ask again."
+                // These one-turn stashes would otherwise outlive the turn
+                // they were meant for (the normal path consumes them below).
+                pendingFactoidPredicate = nil
+                pendingDisambiguation = nil
                 updateAssistant(message)
                 debug(message, category: "Assistant")
                 return
@@ -3076,6 +3088,8 @@ public final class ChatSession {
                 options: [.regularExpression, .caseInsensitive]) != nil
             if complexity == .navigational, currentLocation == nil,
                asksRelativeToUser || (asksNearby && !focusPlaceHasCoordinates) {
+                pendingFactoidPredicate = nil
+                pendingDisambiguation = nil
                 let message = missingLocationReply()
                 updateAssistant(message)
                 debug(message, category: "Assistant")
