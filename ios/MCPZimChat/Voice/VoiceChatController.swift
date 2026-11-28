@@ -65,6 +65,8 @@ public final class VoiceChatController {
     /// construct it only after the user's utterance has been submitted.
     @ObservationIgnored private var ttsStorage: TTSService?
     public private(set) var activeVoiceName = "Selecting voice…"
+    /// The voice notice a "Not sent" message temporarily replaced.
+    @ObservationIgnored private var noticeBeforeRefusal: String?
     public private(set) var voiceFallbackReason: String? {
         didSet {
             if let voiceFallbackReason, voiceFallbackReason != oldValue {
@@ -791,6 +793,10 @@ public final class VoiceChatController {
         guard session.messages.count > messagesBeforeSend else {
             log("session.send ignored the utterance — re-arming microphone")
             // Say why, or every utterance vanishes while the mic re-arms.
+            // Keep any voice notice it replaces, to restore on the next send.
+            if voiceFallbackReason?.hasPrefix("Not sent") != true {
+                noticeBeforeRefusal = voiceFallbackReason
+            }
             voiceFallbackReason = session.isSwitchingModel || session.setupState != .ready
                 ? "Not sent — Zimfo is still loading its model. Try again in a moment."
                 : "Not sent — the previous answer is still running. Try again in a moment."
@@ -798,7 +804,10 @@ public final class VoiceChatController {
             resumeListeningAfterCycle()
             return
         }
-        if voiceFallbackReason?.hasPrefix("Not sent") == true { voiceFallbackReason = nil }
+        if voiceFallbackReason?.hasPrefix("Not sent") == true {
+            voiceFallbackReason = noticeBeforeRefusal
+            noticeBeforeRefusal = nil
+        }
         beginTTSPreparationIfSafe()
         pendingAssistantIndex = max(0, session.messages.count - 1)
         watchForReply()

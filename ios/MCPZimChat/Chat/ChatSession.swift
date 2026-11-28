@@ -1584,7 +1584,8 @@ public final class ChatSession {
         // `from` is an accepted alias for `origin`: a model that named its
         // start that way must not have it silently replaced by GPS.
         if routingTools.contains(toolName),
-           out["origin"] == nil, out["from"] == nil,
+           out["origin"] == nil,
+           ((out["from"] as? String)?.trimmingCharacters(in: .whitespaces).isEmpty ?? true),
            out["origin_lat"] == nil, out["origin_lon"] == nil {
             out["origin"] = coord
         }
@@ -1603,7 +1604,7 @@ public final class ChatSession {
         #if !canImport(UIKit)
         // The Mac build never subscribes to location fixes, so "allow it and
         // ask again" (and the iOS Settings path) could never help there.
-        return "Zimfo on the Mac doesn't use your location. Name the place instead (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+        return "Zimfo's chat on the Mac can't use your location. Name the place instead (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
         #else
         return LocationFetcher.isAuthorizationDenied
             ? "I need your location for that, but location access is turned off for Zimfo. Turn it on in the Settings app under Privacy & Security → Location Services, or name the place (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
@@ -2388,23 +2389,20 @@ public final class ChatSession {
         }
     }
 
-    private static func resolveBookmark(_ blob: Data) -> (url: URL, isStale: Bool)? {
+    /// `quiet` is for background re-checks: never mount a volume or show UI
+    /// (an unmounted network share could otherwise stall the main actor).
+    private static func resolveBookmark(_ blob: Data, quiet: Bool = false) -> (url: URL, isStale: Bool)? {
         var isStale = false
+        var options: URL.BookmarkResolutionOptions = quiet ? [.withoutUI, .withoutMounting] : []
         #if os(macOS)
-        let url = try? URL(
-            resolvingBookmarkData: blob,
-            options: [.withSecurityScope],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        )
-        #else
-        let url = try? URL(
-            resolvingBookmarkData: blob,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        )
+        options.insert(.withSecurityScope)
         #endif
+        let url = try? URL(
+            resolvingBookmarkData: blob,
+            options: options,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
         return url.map { ($0, isStale) }
     }
 
@@ -2415,7 +2413,7 @@ public final class ChatSession {
         guard !dormantBookmarks.isEmpty, !paths.isEmpty else { return }
         dormantBookmarks.removeAll { dormant in
             let path = dormant.path
-                ?? Self.resolveBookmark(dormant.blob)?.url.standardizedFileURL.path
+                ?? Self.resolveBookmark(dormant.blob, quiet: true)?.url.standardizedFileURL.path
             guard let path else { return false }
             return paths.contains(path)
         }
@@ -3035,7 +3033,7 @@ public final class ChatSession {
             if service != nil, !library.contains(where: \.isEnabled) {
                 let message = library.isEmpty
                     ? "No offline library is loaded yet. Open Settings (gear icon) → Get offline content to add Wikipedia or a map, then ask again."
-                    : "All your offline files are turned off. Turn one on in Settings (gear icon) → Library, then ask again."
+                    : "All your offline files are turned off. Turn one on in Settings (gear icon) → Loaded ZIMs, then ask again."
                 // These one-turn stashes would otherwise outlive the turn
                 // they were meant for (the normal path consumes them below).
                 pendingFactoidPredicate = nil
@@ -3054,7 +3052,14 @@ public final class ChatSession {
             // session (airplane mode, no GPS) — otherwise every
             // navigational turn stalls the full 4 s before prefill
             // (PERFORMANCE_REVIEW.md D7).
-            if complexity == .navigational, currentLocation == nil,
+            // iOS only: the Mac build never subscribes to fixes, so asking for
+            // permission there only produced a prompt and a 4 s wait.
+            #if canImport(UIKit)
+            let canWaitForLocation = true
+            #else
+            let canWaitForLocation = false
+            #endif
+            if canWaitForLocation, complexity == .navigational, currentLocation == nil,
                !LocationFetcher.isAuthorizationDenied,
                !locationFixTimedOut {
                 debug("location needed — requesting permission/fix after transcription",
@@ -3078,8 +3083,17 @@ public final class ChatSession {
             // answer to that in the ZIM passages I found".
             // A trailing "nearby" with a mapped place in focus ("is there a
             // cafe nearby?" after looking up the Louvre) is still answerable
-            // offline: the router searches around that place.
-            let focusPlaceHasCoordinates = focus.mostRecent(kind: .place)?.lat != nil
+            // offline — but only when the router actually anchors the search
+            // on that place; other shapes ("cafes nearby", "anything
+            // interesting nearby") would fall into a loop that can't succeed.
+            let routerAnchorsOnFocus: Bool = {
+                guard focus.mostRecent(kind: .place)?.lat != nil,
+                      let intent = IntentRouter.classify(
+                          text, currentLocation: nil, focus: focus, mode: conversationMode)
+                else { return false }
+                return ["near_places", "nearby_stories"].contains(intent.toolName)
+                    && intent.args["lat"] != nil
+            }()
             let asksRelativeToUser = text.range(
                 of: #"\b(?:near me|around me|near here|around here|close to me|closest to me|nearest to me|where am i|my location)\b"#,
                 options: [.regularExpression, .caseInsensitive]) != nil
@@ -3087,7 +3101,7 @@ public final class ChatSession {
                 of: #"\b(?:nearby|near by|close by)\s*[?.!]*\s*$"#,
                 options: [.regularExpression, .caseInsensitive]) != nil
             if complexity == .navigational, currentLocation == nil,
-               asksRelativeToUser || (asksNearby && !focusPlaceHasCoordinates) {
+               asksRelativeToUser || (asksNearby && !routerAnchorsOnFocus) {
                 pendingFactoidPredicate = nil
                 pendingDisambiguation = nil
                 let message = missingLocationReply()

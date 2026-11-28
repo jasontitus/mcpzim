@@ -83,17 +83,15 @@ public actor ZimfoContext {
     /// When `_lastLocation` was last set by a live fix in THIS process. The
     /// value loaded from disk carries no time and may be from another city.
     private var lastLocationUpdatedAt: Date?
-    /// Oldest live fix the tool adapter may treat as "where the user is".
-    public static let toolLocationMaxAge: TimeInterval = 15 * 60
-
-    /// The last fix if it came from this process within
-    /// `toolLocationMaxAge`; nil otherwise (cold start, permission revoked,
-    /// no fix for a while). Tools that search "near the user" must not fall
-    /// back to a persisted fix from wherever the user was days ago.
+    /// The last fix if it came from a live fix in this process; nil on a
+    /// cold start whose only location is the one persisted to disk. Tools
+    /// that search "near the user" must not fall back to a fix from wherever
+    /// the user was days ago. No age limit: CoreLocation sends no updates
+    /// while the user stands still (25 m filter, auto-pause), so a fix only
+    /// "ages" by the user not moving — the same rule ChatSession's own
+    /// `currentLocation` follows.
     public var recentLocation: ActiveRoute.Coordinate? {
-        guard let at = lastLocationUpdatedAt,
-              Date().timeIntervalSince(at) <= Self.toolLocationMaxAge else { return nil }
-        return _lastLocation
+        lastLocationUpdatedAt == nil ? nil : _lastLocation
     }
 
     /// Monotonic change counter for `activeRoute`. Lets extensions (which

@@ -250,7 +250,7 @@ if [[ "${MCPZIM_SKIP_INTERNAL_ASSIGNMENT:-0}" != "1" ]]; then
     if [[ "$assign_status" -eq 4 ]]; then
       # App Store Connect rejected the build (processing FAILED/INVALID, or
       # it cannot enter internal testing). Retrying assignment cannot help.
-      echo "testflight: App Store Connect rejected build $BUILD_NUMBER in processing — fix the cause and upload a NEW build (a fresh run picks a new build number)." >&2
+      echo "testflight: App Store Connect rejected build $BUILD_NUMBER in processing — fix the cause and upload a NEW build (a fresh run picks a new build number unless MCPZIM_BUILD_NUMBER or MCPZIM_EXISTING_ARCHIVE is set)." >&2
       exit 4
     elif [[ "$assign_status" -ne 0 ]]; then
       echo "testflight: THE UPLOAD WAS ACCEPTED — only the internal-group assignment failed. Do NOT upload this build again." >&2

@@ -113,7 +113,14 @@ class AppStoreConnect
 
     response = perform(uri, request)
     parsed = response.body.nil? || response.body.empty? ? {} : JSON.parse(response.body)
-    return parsed if response.is_a?(Net::HTTPSuccess) || accept_codes.include?(response.code)
+    return parsed if response.is_a?(Net::HTTPSuccess)
+    if accept_codes.include?(response.code)
+      # Accepted (the caller verifies the outcome), but keep the reason: a
+      # genuine conflict would otherwise end in an unexplained failure.
+      details = Array(parsed["errors"]).map { |error| error["detail"] || error["title"] }.compact.join("; ")
+      warn "testflight: #{request.method} #{uri.path} answered #{response.code}: #{details}" unless details.empty?
+      return parsed
+    end
 
     details = Array(parsed["errors"]).map { |error| error["detail"] || error["title"] }.compact.join("; ")
     abort_with("App Store Connect #{request.method} #{uri.path} failed (#{response.code}): #{details}")
@@ -193,7 +200,7 @@ loop do
   beta_detail = client.get("/v1/builds/#{build_id}/buildBetaDetail")["data"]
   internal_state = beta_detail&.dig("attributes", "internalBuildState")
   break if %w[READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(internal_state)
-  if %w[EXPIRED INVALID].include?(internal_state)
+  if %w[EXPIRED INVALID PROCESSING_EXCEPTION].include?(internal_state)
     abort_build_unusable("build #{build_number} cannot enter internal testing (#{internal_state})")
   end
   if Time.now >= deadline
