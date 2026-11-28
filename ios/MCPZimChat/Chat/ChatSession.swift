@@ -3064,10 +3064,18 @@ public final class ChatSession {
             // can't be answered without a fix. Without this it went to the
             // LLM loop, whose prose is discarded, and ended in "I don't see an
             // answer to that in the ZIM passages I found".
+            // A trailing "nearby" with a mapped place in focus ("is there a
+            // cafe nearby?" after looking up the Louvre) is still answerable
+            // offline: the router searches around that place.
+            let focusPlaceHasCoordinates = focus.mostRecent(kind: .place)?.lat != nil
+            let asksRelativeToUser = text.range(
+                of: #"\b(?:near me|around me|near here|around here|close to me|closest to me|nearest to me|where am i|my location)\b"#,
+                options: [.regularExpression, .caseInsensitive]) != nil
+            let asksNearby = text.range(
+                of: #"\b(?:nearby|near by|close by)\s*[?.!]*\s*$"#,
+                options: [.regularExpression, .caseInsensitive]) != nil
             if complexity == .navigational, currentLocation == nil,
-               text.range(
-                   of: #"\b(?:near me|around me|near here|around here|close to me|closest to me|nearest to me|where am i|my location)\b|\b(?:nearby|near by|close by)\s*[?.!]*\s*$"#,
-                   options: [.regularExpression, .caseInsensitive]) != nil {
+               asksRelativeToUser || (asksNearby && !focusPlaceHasCoordinates) {
                 let message = missingLocationReply()
                 updateAssistant(message)
                 debug(message, category: "Assistant")

@@ -264,7 +264,8 @@ public enum ReferenceResolver {
         if words.contains("there"), !existentialThere {
             let locational = ["near", "around", "nearby", "close", "how far",
                               "distance", "how long", "walk", "drive",
-                              "directions", "route", "get to"]
+                              "directions", "route", "get to", "get there",
+                              "take me there", "navigate there"]
             if locational.contains(where: { lower.contains($0) }),
                let place = focus.mostRecent(kind: .place) {
                 return ResolvedReference(
@@ -280,7 +281,11 @@ public enum ReferenceResolver {
         // a content-word hit on a unique thread label binds to that thread.
         // (With a list present, selectors mean list items — handled above; a
         // populated list also makes article-style drift threads unlikely.)
-        if !listInHand, !focus.openThreads.isEmpty,
+        // Gated on NO list at all, not merely no list in hand: most walking
+        // sessions start with a places search, and enabling thread matching
+        // two turns after it let "tell me about napoleon" hijack to the
+        // "Napoleon III" thread.
+        if focus.lastList.isEmpty, !focus.openThreads.isEmpty,
            let t = matchOpenThread(words: words, focus: focus) {
             return ResolvedReference(
                 binding: .thread(t.asEntity(turn: focus.turn)),
@@ -666,6 +671,7 @@ public enum ReferenceResolver {
         words: [String], focus: ConversationFocus
     ) -> DiscoveryThread? {
         var toks = words
+        let hasSelectorThe = toks.contains("the")
         if let i = toks.firstIndex(of: "the") { toks = Array(toks[(i + 1)...]) }
         if toks.last == "one" || toks.last == "ones" { toks.removeLast() }
         let functional: Set<String> = stopwords
@@ -676,8 +682,26 @@ public enum ReferenceResolver {
                     "yes", "sure", "please", "hear", "want", "let's", "lets"])
         let content = toks.filter { !functional.contains($0) && $0.count >= 3 }
         guard !content.isEmpty else { return nil }
+        func tokens(_ s: String) -> [String] {
+            s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+                .map(String.init)
+        }
+        // Whole tokens, with a plural either way ("war"/"wars"): a substring
+        // test let "paris" match inside unrelated words.
+        func hasToken(_ word: String, in hay: [String]) -> Bool {
+            hay.contains { $0 == word || $0 == word + "s" || word == $0 + "s" }
+        }
         let matches = focus.openThreads.filter { thread in
-            let hay = (thread.label + " " + (thread.note ?? "")).lowercased()
+            let labelTokens = tokens(thread.label)
+            let hay = labelTokens + tokens(thread.note ?? "")
+            // A bare name that is only the start of a longer label is a
+            // fresh topic, not a pick: "tell me about napoleon" means
+            // Napoleon, not the offered "Napoleon III"; "paris" is not
+            // "Paris Commune". A selector ("the war") still picks.
+            if !hasSelectorThe, content.count == 1,
+               labelTokens.first == content[0], labelTokens.count > 1 {
+                return false
+            }
             // EVERY content word must appear in the label/gloss — a
             // single shared token must not hijack an explicit query.
             // Real capture 2026-07-02: "Tell me about Donald Trump"
@@ -685,7 +709,7 @@ public enum ReferenceResolver {
             // the word "trump" alone and answered about the company.
             // "the war" ⊆ "War of 1812" still matches; "donald trump"
             // ⊄ "The Trump Organization" no longer does.
-            return content.allSatisfy { hay.contains($0) }
+            return content.allSatisfy { hasToken($0, in: hay) }
         }
         return matches.count == 1 ? matches[0] : nil
     }
@@ -795,14 +819,12 @@ public enum ReferenceResolver {
     /// penicillin": a determiner-led noun phrase, then "that", then more
     /// words. Keeps the demonstrative readings — "who built that", "tell me
     /// about that bridge", "the name of that river".
+    /// Only determiner + head noun + "that" counts ("the bridge that…"): a
+    /// determiner anywhere further back also caught the demonstrative in
+    /// "the story behind that building" and "did the romans build that wall".
     private static func isRelativeThat(_ words: [String], at i: Int) -> Bool {
         guard words[i] == "that", i >= 2, i + 1 < words.count else { return false }
-        let heads: Set<String> = [
-            "of", "about", "in", "on", "at", "to", "for", "with", "from", "by",
-            "is", "was", "did", "does", "like", "and", "or",
-        ]
-        if heads.contains(words[i - 1]) { return false }
-        return words[max(0, i - 4) ..< (i - 1)].contains { ["the", "a", "an"].contains($0) }
+        return ["the", "a", "an"].contains(words[i - 2])
     }
 
     /// Small talk addressed to the assistant rather than about the subject.

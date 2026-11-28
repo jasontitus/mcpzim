@@ -370,22 +370,28 @@ public enum IntentRouter {
             // there a pharmacy near me?" searched for the kind "is there a
             // pharmacy". A question that still leads with a question word
             // ("how far is the hospital near me") is not a category search.
+            // "Is there anything interesting near me?" asks for stories
+            // about the surroundings, not a category called "anything".
+            if Self.isAnythingNearbyShape(m[0]) {
+                return Self.nearbyStoriesIntent(currentLocation)
+            }
             let rawKind = m[0]
                 .replacingOccurrences(of:
-                    #"^(?:(?:is|are)\s+there\s+|find\s+(?:me\s+)?|show\s+me\s+|i\s+(?:need|want)\s+|i'?m\s+looking\s+for\s+|looking\s+for\s+|more\s+)?(?:(?:a|an|the|any|some)\s+)?"#,
+                    #"^(?:(?:is|are)\s+there\s+|where\s+(?:is|are)\s+|(?:what|how)\s+about\s+|find\s+(?:me\s+)?|show\s+me\s+|i\s+(?:need|want)\s+|i'?m\s+looking\s+for\s+|looking\s+for\s+|more\s+)?(?:(?:a|an|the|any|some)\s+)?"#,
                     with: "", options: .regularExpression)
                 .replacingOccurrences(of:
                     #"^(?:what|which)\s+(.+?)\s+(?:are|is)$"#,
                     with: "$1", options: .regularExpression)
-            let lead = rawKind.split(separator: " ").first.map(String.init) ?? ""
-            let questionLeads: Set<String> = [
-                "what", "what's", "where", "which", "how", "who", "why", "when",
-                "is", "are", "can", "could", "do", "does", "tell",
-                "anything", "something", "everything",
-            ]
-            if rawKind.isEmpty || questionLeads.contains(lead) { return nil }
+            // A recognised category wins outright ("where is a pharmacy",
+            // "what about cafes"); only an unrecognised phrase that still
+            // leads with a question word is handed to the model.
+            let category = placeCategoryFollowup(m[0]) ?? placeCategoryFollowup(rawKind)
+            if category == nil {
+                let lead = rawKind.split(separator: " ").first.map(String.init) ?? ""
+                if rawKind.isEmpty || Self.nearbyQuestionLeads.contains(lead) { return nil }
+            }
             guard let here = currentLocation else { return nil }
-            let kind = placeCategoryFollowup(rawKind) ?? singularize(rawKind)
+            let kind = category ?? singularize(rawKind)
             return DirectIntent(toolName: "near_places", args: [
                 "lat":       .double(here.lat),
                 "lon":       .double(here.lon),
@@ -406,20 +412,37 @@ public enum IntentRouter {
         // "what's nearby" / "how far is it" from binding as a category.
         let nearestKind: String? = {
             if let m = match(lower, pattern:
-                #"^(?:(?:find|show|get|give)\s+me\s+|i\s+(?:need|want)\s+|i'?d\s+like\s+)?(?:(?:where|what|which)(?:'s|\s+is|\s+are)\s+)?(?:the\s+|my\s+|a\s+)?(?:nearest|closest|nearby)\s+(.+?)(?:\s+(?:to|near|around|from)\s+(?:me|here|us|my\s+location))?$"#)
+                #"^(?:(?:find|show|get|give)\s+me\s+|i\s+(?:need|want)\s+|i'?d\s+like\s+)?(?:(?:where|what|which)(?:'s|\s+is|\s+are)\s+)?(?:the\s+|my\s+|a\s+)?(?:nearest|closest|nearby)\s+(.+?)(?:\s+(?:to|near|around|from)\s+(?:me|here|us|my\s+location|where\s+i\s+am|where\s+we\s+are))?$"#)
             { return m[0] }
             if let m = match(lower, pattern:
-                #"^(?:is\s+there\s+(?:a|an|any)\s+|are\s+there\s+(?:any\s+)?|any\s+|find\s+(?:me\s+)?(?:a|an|the)?\s*)?(.+?)\s+(?:nearby|near\s?by|close\s+by|around\s+here|near\s+here)$"#)
+                #"^(?:is\s+there\s+(?:(?:a|an|any|some)\s+)?|are\s+there\s+(?:(?:any|some)\s+)?|any\s+|find\s+(?:me\s+)?(?:a|an|the)?\s*)?(.+?)\s+(?:nearby|near\s?by|close\s+by|around\s+here|near\s+here)$"#)
+            { return m[0] }
+            // A bare trailing "around" only with an existential lead ("are
+            // there any pharmacies around?"); "turn around" is no search.
+            if let m = match(lower, pattern:
+                #"^(?:is\s+there\s+(?:(?:a|an|any|some)\s+)?|are\s+there\s+(?:(?:any|some)\s+)?)(.+?)\s+around$"#)
             { return m[0] }
             return nil
         }()
+        if let rawKind = nearestKind, Self.isAnythingNearbyShape(rawKind) {
+            // Offline, "is there anything interesting nearby?" tells stories
+            // around the place the conversation is about, as it did when
+            // "there" bound to that place.
+            if currentLocation == nil,
+               lower.range(of: #"\b(?:is|are)\s+there\b"#, options: .regularExpression) != nil,
+               let place = focus?.mostRecent(kind: .place),
+               let lat = place.lat, let lon = place.lon {
+                return Self.nearbyStoriesIntent((lat: lat, lon: lon))
+            }
+            return Self.nearbyStoriesIntent(currentLocation)
+        }
         if let rawKind = nearestKind {
             let firstWord = rawKind.split(separator: " ", maxSplits: 1)
                 .first.map(String.init) ?? ""
             let skip: Set<String> = [
-                "what", "what's", "where", "when", "why", "how", "who",
-                "anything", "something", "everything", "it", "that", "this",
-                "my", "your", "the",
+                "what", "what's", "where", "where's", "which", "when", "why",
+                "how", "who", "is", "are", "anything", "something",
+                "everything", "it", "that", "this", "my", "your", "the",
             ]
             // An explicit anchor ("closest airport to Yosemite", "nearest
             // pharmacy in Palo Alto") is not a GPS search: a known category
@@ -454,13 +477,30 @@ public enum IntentRouter {
             if !skip.contains(firstWord) {
                 // A real category — anchor on GPS, or bail to the LLM if we
                 // have no fix (never guess "me"/"here" as a place).
-                guard let here = currentLocation else { return nil }
+                // Without a fix, an existential "is there a cafe nearby?"
+                // still searches around the place the conversation is
+                // about (the Louvre the user just looked up), as it did
+                // when "there" bound to that place — the offline case.
                 let kind = singularize(gpsKind)
+                if let here = currentLocation {
+                    return DirectIntent(toolName: "near_places", args: [
+                        "lat":       .double(here.lat),
+                        "lon":       .double(here.lon),
+                        "kinds":     .array([.string(kind)]),
+                        "radius_km": .double(defaultRadiusKm)
+                    ])
+                }
+                guard lower.range(of: #"\b(?:is|are)\s+there\b"#, options: .regularExpression) != nil,
+                      placeCategoryFollowup(gpsKind) != nil,
+                      let place = focus?.mostRecent(kind: .place),
+                      let lat = place.lat, let lon = place.lon
+                else { return nil }
                 return DirectIntent(toolName: "near_places", args: [
-                    "lat":       .double(here.lat),
-                    "lon":       .double(here.lon),
-                    "kinds":     .array([.string(kind)]),
-                    "radius_km": .double(defaultRadiusKm)
+                    "lat":         .double(lat),
+                    "lon":         .double(lon),
+                    "kinds":       .array([.string(kind)]),
+                    "radius_km":   .double(1),
+                    "center_name": .string(place.name),
                 ])
             }
         }
@@ -833,9 +873,14 @@ public enum IntentRouter {
             // is a list pick, and a correction in encyclopedia mode stays
             // in encyclopedia mode. `corrected` is strictly shorter, so the
             // recursion terminates.
+            // Without the drift threads, though: a voice correction of a
+            // mishearing ("i meant paris") must not become the offered
+            // "Paris Commune" thread.
+            var correctionFocus = focus
+            correctionFocus?.clearThreads()
             if let inner = classify(
                 corrected, currentLocation: currentLocation,
-                focus: focus, mode: mode) {
+                focus: correctionFocus, mode: mode) {
                 return inner
             }
             // Otherwise treat the restatement as a bare article subject,
@@ -1131,8 +1176,8 @@ public enum IntentRouter {
         // Only while the compared pair is still the subject in hand. After
         // "tell me about the Treaty of Versailles" the pair is history; a
         // later "both" belongs to the new topic (same rule as "the other one").
-        guard let primary = focus.primaryEntity?.matchKey,
-              pair.contains(where: { $0.matchKey == primary })
+        guard let primary = focus.primaryEntity?.name,
+              pair.contains(where: { FocusEntity.sameEntityName($0.name, primary) })
         else { return nil }
 
         // These are synthesis questions over the facts already fetched. A
@@ -1537,15 +1582,39 @@ public enum IntentRouter {
         let proximityWords = ["near", "around", "nearby", "close by",
                               "close to", "what's close"]
         let routeWords = ["directions", "route", "how do i get",
-                          "get to", "how long", "take me to",
+                          "get to", "get there", "how long", "take me to",
                           "take me there", "navigate to", "navigate there",
                           "get me to"]
+        // Phrases that ask to travel somewhere (not "how long is it").
+        let motionWords = ["directions", "route", "how do i get", "get to",
+                           "get there", "take me", "navigate", "get me to"]
         let isLocational = (distanceWords + proximityWords + routeWords)
             .contains { lower.contains($0) }
         if isLocational {
+            // "Take me to it" about a topic means that topic. Rebinding to
+            // the most recent place sent it after an article about the
+            // Eiffel Tower to an older Starbucks result, and after a list
+            // pick to the list's first item. Route only when a place in
+            // focus (or in the list) is the same entity; otherwise fall to
+            // the encyclopedic default below, as before "take me to" was a
+            // route cue: a topic such as "Napoleon" is not a destination.
+            let topicMotion = entity.kind != .place
+                && motionWords.contains(where: { lower.contains($0) })
+            if topicMotion {
+                let candidates = [focus.mostRecent(kind: .place)].compactMap { $0 }
+                    + focus.lastList.filter { $0.kind == .place }
+                if let same = candidates.first(where: {
+                    FocusEntity.sameEntityName($0.name, entity.name)
+                }) {
+                    return DirectIntent(toolName: "route_from_places", args: [
+                        "origin":      .string("my location"),
+                        "destination": .string(same.name),
+                    ])
+                }
+            }
             let place: FocusEntity? = (entity.kind == .place)
                 ? entity
-                : focus.mostRecent(kind: .place)
+                : (topicMotion ? nil : focus.mostRecent(kind: .place))
             if let place {
                 if distanceWords.contains(where: { lower.contains($0) }) {
                     // "how far / which way is it" wants a distance +
@@ -1610,6 +1679,37 @@ public enum IntentRouter {
     /// Bounded category grammar. Explicit locations, named venues, ordinals,
     /// "the museum", and encyclopedia questions stay with their normal
     /// routes. "Good" is a request wrapper, not a rating in the ZIM.
+    /// Question words that, still leading a "<X> near me" capture after the
+    /// request wrappers are stripped, mean the turn is a question rather
+    /// than a category search ("how far is the hospital near me").
+    static let nearbyQuestionLeads: Set<String> = [
+        "what", "what's", "where", "where's", "which", "how", "who", "why",
+        "when", "is", "are", "can", "could", "do", "does", "tell",
+        "anything", "something", "everything",
+    ]
+
+    /// "anything / something (interesting|fun|to see…)", optionally behind
+    /// an existential or "tell me" lead: a request for local stories.
+    static func isAnythingNearbyShape(_ text: String) -> Bool {
+        text.range(of:
+            #"^(?:(?:tell|show|give)\s+me\s+)?(?:(?:is|are)\s+there\s+)?(?:anything|something)(?:\s+(?:interesting|fun|cool|notable|worth\s+(?:seeing|knowing)|to\s+(?:see|do)))?$"#,
+            options: .regularExpression) != nil
+    }
+
+    /// The same nearby_stories call the "something interesting around here"
+    /// pattern makes (the adapter falls back to the host fix without one).
+    static func nearbyStoriesIntent(_ currentLocation: (lat: Double, lon: Double)?) -> DirectIntent {
+        var args: [String: AnyJSONValue] = [
+            "radius_km": .double(5),
+            "max_stories": .int(4),
+        ]
+        if let currentLocation {
+            args["lat"] = .double(currentLocation.lat)
+            args["lon"] = .double(currentLocation.lon)
+        }
+        return DirectIntent(toolName: "nearby_stories", args: args)
+    }
+
     static func placeCategoryFollowup(_ text: String) -> String? {
         var category = text.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)

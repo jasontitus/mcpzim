@@ -346,4 +346,181 @@ final class ConversationRoutingReviewTests: XCTestCase {
             "Napoleon")
         XCTAssertEqual(ReferenceResolver.resolve("why?", focus: f).boundEntity?.name, "Napoleon")
     }
+
+    // MARK: - Second review (adversarial pass on the fixes above)
+
+    private func napoleonThreadsFocus(staleList: Bool) -> ConversationFocus {
+        var f = ConversationFocus()
+        if staleList {
+            f.beginUserTurn()
+            f.setLastList([
+                FocusEntity(name: "Blue Bottle Coffee", kind: .place, lat: 37.45, lon: -122.16),
+                FocusEntity(name: "Paris Baguette", kind: .place, lat: 37.48, lon: -122.19),
+            ])
+        }
+        f.beginUserTurn()
+        f.remember(FocusEntity(name: "Louvre", kind: .place, lat: 48.86, lon: 2.33))
+        f.beginUserTurn()
+        f.remember(FocusEntity(name: "Napoleon", kind: .topic))
+        f.setThreads([
+            DiscoveryThread(label: "Napoleon III", kind: .topic, source: .wikilink),
+            DiscoveryThread(label: "Battle of Waterloo", kind: .topic, source: .wikilink),
+            DiscoveryThread(label: "Paris Commune", kind: .topic, source: .wikilink),
+        ])
+        f.beginUserTurn()
+        return f
+    }
+
+    func testBareNameIsNotTheLongerThreadItPrefixes() {
+        let f = napoleonThreadsFocus(staleList: false)
+        for (q, title) in [("tell me about napoleon", "napoleon"), ("tell me about Paris", "paris")] {
+            let i = IntentRouter.classify(q, currentLocation: here, focus: f)
+            XCTAssertEqual(i?.args["title"], .string(title), q)
+        }
+        // Selectors and full names still pick threads.
+        XCTAssertEqual(ReferenceResolver.resolve("tell me about the battle", focus: f).boundEntity?.name,
+                       "Battle of Waterloo")
+        XCTAssertEqual(ReferenceResolver.resolve("Napoleon III", focus: f).boundEntity?.name,
+                       "Napoleon III")
+        XCTAssertEqual(ReferenceResolver.resolve("waterloo", focus: f).boundEntity?.name,
+                       "Battle of Waterloo")
+    }
+
+    func testThreadsStayOffWhileAnyListExists() {
+        // An older places list switched thread matching off before the first
+        // review's fix; switching it back on let "napoleon" become "Napoleon III".
+        let f = napoleonThreadsFocus(staleList: true)
+        XCTAssertNotEqual(ReferenceResolver.resolve("tell me about napoleon", focus: f).boundEntity?.name,
+                          "Napoleon III")
+        XCTAssertNotEqual(ReferenceResolver.resolve("tell me about the commune", focus: f).boundEntity?.name,
+                          "Paris Commune")
+    }
+
+    func testCorrectionDoesNotPickAThread() {
+        let f = napoleonThreadsFocus(staleList: false)
+        let i = IntentRouter.classify("no I meant paris", currentLocation: here, focus: f)
+        XCTAssertNotEqual(i?.args["title"], .string("Paris Commune"))
+    }
+
+    func testTakeMeToATopicNeverRoutesToAnUnrelatedPlace() {
+        // Starbucks (place), then the Eiffel Tower article.
+        var f = ConversationFocus()
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Starbucks", kind: .place, lat: 37.4, lon: -122.1))
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Eiffel Tower", kind: .topic))
+        f.beginUserTurn()
+        let i = IntentRouter.classify("take me to it", currentLocation: here, focus: f)
+        XCTAssertNotEqual(i?.args["destination"], .string("Starbucks"))
+        // A list pick remembered as its article title routes to the list item.
+        var g = placesFocus()
+        g.remember(FocusEntity(name: "Philz Coffee (Palo Alto)", kind: .topic))
+        g.beginUserTurn()
+        let r = IntentRouter.classify("take me to it", currentLocation: here, focus: g)
+        XCTAssertEqual(r?.toolName, "route_from_places")
+        XCTAssertEqual(r?.args["destination"], .string("Philz Coffee"))
+    }
+
+    func testThereRouteCuesBindThePlaceInFocus() {
+        var f = ConversationFocus()
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Louvre", kind: .place, lat: 48.86, lon: 2.33))
+        f.beginUserTurn()
+        for q in ["take me there", "navigate there", "how do i get there"] {
+            let i = IntentRouter.classify(q, currentLocation: here, focus: f)
+            XCTAssertEqual(i?.toolName, "route_from_places", q)
+            XCTAssertEqual(i?.args["destination"], .string("Louvre"), q)
+        }
+    }
+
+    func testTrailingNearbyNeedsAPlaceSearchSubject() {
+        for q in ["which galaxies are nearby", "which stars are nearby",
+                  "is the andromeda galaxy nearby", "who is close to me"] {
+            XCTAssertNotEqual(QueryComplexity.classify(q), .navigational, q)
+            XCTAssertNotEqual(IntentRouter.classify(q, currentLocation: here)?.toolName,
+                              "near_places", q)
+        }
+        for q in ["is there parking nearby", "are there any pharmacies nearby",
+                  "is there anything interesting nearby", "any cafes nearby", "bakery nearby"] {
+            XCTAssertEqual(QueryComplexity.classify(q), .navigational, q)
+        }
+    }
+
+    func testExistentialNearbyKindsAreClean() {
+        let parking = IntentRouter.classify("is there parking nearby", currentLocation: here)
+        XCTAssertEqual(parking?.args["kinds"], .array([.string("parking")]))
+        let pharmacies = IntentRouter.classify("are there any pharmacies around", currentLocation: here)
+        XCTAssertEqual(pharmacies?.args["kinds"], .array([.string("pharmacy")]))
+        for q in ["is there anything nearby", "is there anything interesting nearby",
+                  "is there anything around"] {
+            XCTAssertEqual(IntentRouter.classify(q, currentLocation: here)?.toolName,
+                           "nearby_stories", q)
+        }
+        // "turn around" is not a search.
+        XCTAssertNotEqual(IntentRouter.classify("turn around", currentLocation: here)?.toolName,
+                          "near_places")
+    }
+
+    func testOfflineExistentialSearchesAroundThePlaceInFocus() {
+        var f = ConversationFocus()
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Louvre", kind: .place, lat: 48.86, lon: 2.33))
+        f.beginUserTurn()
+        let cafe = IntentRouter.classify("is there a cafe nearby?", currentLocation: nil, focus: f)
+        XCTAssertEqual(cafe?.toolName, "near_places")
+        XCTAssertEqual(cafe?.args["center_name"], .string("Louvre"))
+        XCTAssertEqual(cafe?.args["lat"], .double(48.86))
+        let stories = IntentRouter.classify("is there anything interesting nearby", currentLocation: nil, focus: f)
+        XCTAssertEqual(stories?.toolName, "nearby_stories")
+        XCTAssertEqual(stories?.args["lat"], .double(48.86))
+        // Not for non-categories, and not with a GPS fix.
+        XCTAssertNil(IntentRouter.classify("are there any black holes nearby", currentLocation: nil, focus: f))
+        let withFix = IntentRouter.classify("is there a cafe nearby?", currentLocation: here, focus: f)
+        XCTAssertEqual(withFix?.args["lat"], .double(here.lat))
+    }
+
+    func testNearMeCategoryBehindAQuestionWord() {
+        for (q, kind) in [("where is a pharmacy near me", "pharmacy"),
+                          ("where are bakeries near me", "bakery"),
+                          ("what about cafes near me", "cafe"),
+                          ("how about a pub near here", "pub")] {
+            let i = IntentRouter.classify(q, currentLocation: here)
+            XCTAssertEqual(i?.toolName, "near_places", q)
+            XCTAssertEqual(i?.args["kinds"], .array([.string(kind)]), q)
+        }
+        XCTAssertNil(IntentRouter.classify("how far is the hospital near me", currentLocation: here))
+        for q in ["nearest coffee shop to where i am", "nearest hospital to where we are"] {
+            let i = IntentRouter.classify(q, currentLocation: here)
+            XCTAssertEqual(i?.toolName, "near_places", q)
+            XCTAssertEqual(i?.args["lat"], .double(here.lat), q)
+        }
+    }
+
+    func testDemonstrativeThatAfterAPrepositionStillBinds() {
+        let f = topicFocus("Golden Gate Bridge")
+        for q in ["what's the story behind that building", "did the romans build that wall",
+                  "who painted the picture inside that church"] {
+            XCTAssertEqual(ReferenceResolver.resolve(q, focus: f).boundEntity?.name,
+                           "Golden Gate Bridge", q)
+        }
+    }
+
+    func testListStaysLiveWhenThePickIsRememberedUnderAVariantName() {
+        var f = placesFocus()
+        f.remember(FocusEntity(name: "Philz Coffee (Palo Alto)", kind: .topic))
+        f.beginUserTurn()
+        XCTAssertTrue(f.listIsInHand)
+        var g = placesFocus()
+        g.remember(FocusEntity(name: "Coupa Cafe, Ramona Street", kind: .place, lat: 37.47, lon: -122.18))
+        g.beginUserTurn()
+        XCTAssertTrue(g.listIsInHand)
+        XCTAssertTrue(FocusEntity.sameEntityName("The Louvre", "Louvre"))
+        XCTAssertFalse(FocusEntity.sameEntityName("World War I", "World War II"))
+    }
+
+    func testBracketIPAStripsLongTranscriptionsButKeepsProse() {
+        let picasso = ArticleSections.stripHTML(
+            "<p>Picasso (Spanish: [ˈpaβlo ðjeɣo xoˈse fɾanˈθisko ðe ˈpawla xwan nepomuˈθeno maˈɾi.a ðe los reˈmeðjos θipɾiˈano ðe la santisima tɾiniˈðað ˈrwis i piˈkaso]) was a painter.</p>")
+        XCTAssertFalse(picasso.contains("ˈ"), picasso)
+        XCTAssertTrue(picasso.contains("was a painter"), picasso)
+        let prose = ArticleSections.stripHTML("<p>The ferry [to Malmø] and the island [Oʻahu] are named.</p>")
+        XCTAssertTrue(prose.contains("Malmø"), prose)
+        XCTAssertTrue(prose.contains("Oʻahu"), prose)
+    }
 }

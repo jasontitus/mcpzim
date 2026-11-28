@@ -353,7 +353,16 @@ public enum ArticleSections {
         // km/h") because æ/ø/ʻ/diacritics are ordinary letters in many
         // languages, and deleted everything in between.
         rx("(?<![\\p{L}\\p{N}])/[^/\\n]{0,60}\(ipa)[^/\\n]{0,60}/(?![\\p{L}\\p{N}])", "")  // /ˈkæl…/ slash IPA
-        rx("\\[[^\\]\\n]{0,60}\(ipa)[^\\]\\n]{0,60}\\]", "")  // [neˈβaða] foreign IPA
+        // Brackets pair up, so a bracketed run can't span sentences the way
+        // slashes did; allow long ones (a full name's IPA runs past 60
+        // characters). Require either one unambiguous IPA symbol (stress,
+        // length, IPA letters — not the ʻokina/apostrophe modifiers) or two
+        // of the broader class, so bracketed prose with one ø or æ or an
+        // ʻokina ("[in Malmø]", "[Oʻahu]") survives.
+        let strictIPA = "[\\x{0250}-\\x{02BA}\\x{02BD}-\\x{02FF}\\x{1D00}-\\x{1D7F}]"
+        rx("\\[[^\\]\\n]{0,200}?\(strictIPA)[^\\]\\n]{0,200}\\]", "")  // [neˈβaða] foreign IPA
+        let bracketIPA = "[\\x{0250}-\\x{02BA}\\x{02BD}-\\x{02FF}\\x{0300}-\\x{036F}\\x{1D00}-\\x{1D7F}\\x{00E6}\\x{00F8}\\x{0153}]"
+        rx("\\[[^\\]\\n]{0,200}?\(bracketIPA)[^\\]\\n]{0,200}?\(bracketIPA)[^\\]\\n]{0,200}\\]", "")
         rx("\\b\\p{L}+:\\s*(?=[);])", "")                   // dangling "Spanish:" before ) or ;
         rx("\\(\\s*[;,]\\s*", "(")                           // "( ; X" → "(X"
         rx("\\s*[;,]\\s*\\)", ")")                           // "X ; )" → "X)"

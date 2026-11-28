@@ -77,6 +77,26 @@ public struct FocusEntity: Equatable, Sendable, Hashable {
     public var matchKey: String {
         name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Whether two display names denote the same entity, tolerating the
+    /// variants the host stores: an article title with a disambiguator
+    /// ("King's Chapel (Boston)") or a geocoder name with an address tail
+    /// ("Old South Meeting House, Washington Street"). Exact after that
+    /// normalisation — "World War I" is not "World War II".
+    public static func sameEntityName(_ a: String, _ b: String) -> Bool {
+        func core(_ s: String) -> String {
+            var t = s.lowercased()
+            if let paren = t.range(of: #"\s*\([^)]*\)\s*$"#, options: .regularExpression) {
+                t.removeSubrange(paren)
+            }
+            if let comma = t.firstIndex(of: ",") { t = String(t[..<comma]) }
+            t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("the ") { t = String(t.dropFirst(4)) }
+            return t
+        }
+        let ca = core(a), cb = core(b)
+        return !ca.isEmpty && ca == cb
+    }
 }
 
 /// A vetted "where you could go next" candidate. Always grounded in a real
@@ -273,8 +293,8 @@ public struct ConversationFocus: Equatable, Sendable {
     public var listIsInHand: Bool {
         guard !lastList.isEmpty else { return false }
         if turn - lastListTurn <= 1 { return true }
-        guard let primary = primaryEntity?.matchKey else { return false }
-        return lastList.contains { $0.matchKey == primary }
+        guard let primary = primaryEntity?.name else { return false }
+        return lastList.contains { FocusEntity.sameEntityName($0.name, primary) }
     }
 
     /// Most-recent entity of a given kind (e.g. the active place even if a
