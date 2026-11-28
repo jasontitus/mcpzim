@@ -2,9 +2,9 @@
 
 A minimal SwiftUI chat app that:
 
-- Runs a local LLM on-device (Gemma 4 via [Swift-Gemma4-Core](https://github.com/yejingyang8963-byte/Swift-gemma4-core);
-  the `ModelProvider` protocol accepts any other Swift-native model as an
-  alternative).
+- Runs a local LLM on-device (fine-tuned LFM2.5 and other GGUF models through
+  llama.cpp, plus MLX models; the `ModelProvider` protocol accepts any other
+  Swift-native model as an alternative).
 - Opens a folder of ZIM files (Wikipedia, mdwiki, streetzim) through
   `CoreKiwix.xcframework` and exposes them as tools via
   [`swift/MCPZimKit`](../swift).
@@ -58,7 +58,7 @@ xcodegen generate          # produces MCPZimChat.xcodeproj from project.yml
 open MCPZimChat.xcodeproj
 ```
 
-### 3. Sign
+### Sign
 
 Open the project, select the `MCPZimChat` target → *Signing & Capabilities*
 → set your Team. (Or set `DEVELOPMENT_TEAM` in `project.yml` and regenerate.)

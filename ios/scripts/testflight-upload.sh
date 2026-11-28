@@ -239,14 +239,29 @@ if [[ "${MCPZIM_SKIP_INTERNAL_ASSIGNMENT:-0}" != "1" ]]; then
     # (and the ASC_* variables are unset, which `set -u` would trip over).
     echo "testflight: internal-group assignment skipped — it needs the App Store Connect API key." >&2
     echo "testflight: assign build $BUILD_NUMBER to $INTERNAL_GROUP in App Store Connect." >&2
-  elif ! ASC_KEY_PATH="$ASC_KEY_PATH" \
-         ASC_KEY_ID="$ASC_KEY_ID" \
-         ASC_ISSUER_ID="$ASC_ISSUER_ID" \
-         MCPZIM_PROCESSING_TIMEOUT="${MCPZIM_PROCESSING_TIMEOUT:-900}" \
-         ruby "$SCRIPT_DIR/testflight-assign-internal.rb" "$BUILD_NUMBER" "$INTERNAL_GROUP"; then
-    echo "testflight: THE UPLOAD WAS ACCEPTED — only the internal-group assignment failed. Do NOT upload again." >&2
-    echo "testflight: retry just the assignment (with the same ASC_KEY_PATH / ASC_KEY_ID / ASC_ISSUER_ID):" >&2
-    echo "  ruby \"$SCRIPT_DIR/testflight-assign-internal.rb\" \"$BUILD_NUMBER\" \"$INTERNAL_GROUP\"" >&2
-    exit 3
+  else
+    assign_status=0
+    ASC_KEY_PATH="$ASC_KEY_PATH" \
+      ASC_KEY_ID="$ASC_KEY_ID" \
+      ASC_ISSUER_ID="$ASC_ISSUER_ID" \
+      MCPZIM_PROCESSING_TIMEOUT="${MCPZIM_PROCESSING_TIMEOUT:-900}" \
+      ruby "$SCRIPT_DIR/testflight-assign-internal.rb" "$BUILD_NUMBER" "$INTERNAL_GROUP" \
+      || assign_status=$?
+    if [[ "$assign_status" -eq 4 ]]; then
+      # App Store Connect rejected the build (processing FAILED/INVALID, or
+      # it cannot enter internal testing). Retrying assignment cannot help.
+      echo "testflight: App Store Connect rejected build $BUILD_NUMBER in processing — fix the cause and upload a NEW build (a fresh run picks a new build number)." >&2
+      exit 4
+    elif [[ "$assign_status" -ne 0 ]]; then
+      echo "testflight: THE UPLOAD WAS ACCEPTED — only the internal-group assignment failed. Do NOT upload this build again." >&2
+      echo "testflight: retry just the assignment:" >&2
+      if [[ "$AUTH_SOURCE" == "private config $ASC_CONFIG" ]]; then
+        # The ASC_* values exist only inside this script; load them again.
+        echo "  (set -a; . \"$ASC_CONFIG\"; set +a; ruby \"$SCRIPT_DIR/testflight-assign-internal.rb\" \"$BUILD_NUMBER\" \"$INTERNAL_GROUP\")" >&2
+      else
+        echo "  ASC_KEY_PATH=… ASC_KEY_ID=… ASC_ISSUER_ID=… ruby \"$SCRIPT_DIR/testflight-assign-internal.rb\" \"$BUILD_NUMBER\" \"$INTERNAL_GROUP\"" >&2
+      fi
+      exit 3
+    fi
   fi
 fi

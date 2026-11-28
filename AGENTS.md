@@ -21,4 +21,6 @@ runbook. Treat the upload as accepted only after the archive gate line
 (`archive unsigned by design …`, or `signature gate: OK` for a signed archive),
 Xcode's `Upload succeeded` and `EXPORT SUCCEEDED` messages, and the script's
 `upload submitted` message are present. Exit code 3 means the upload was
-accepted and only internal-group assignment failed: never upload again.
+accepted and only internal-group assignment failed: do not upload that build
+again, re-run the printed assignment command. Exit code 4 means App Store
+Connect rejected the build in processing: fix the cause and upload a new build.

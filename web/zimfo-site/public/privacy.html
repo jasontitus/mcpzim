@@ -59,7 +59,7 @@
 
         <section id="local">
           <h2>Information that stays on your device</h2>
-          <p>The following information is processed locally and is not collected by Tiltas Technologies through Zimfo telemetry:</p>
+          <p>Unless you turn on <a href="#debug-logs">optional debug-log sharing</a>, the following information is processed locally and is not collected by Tiltas Technologies:</p>
           <ul>
             <li>Your typed questions, prompts, and conversation text.</li>
             <li>Your voice recordings and speech-recognition transcripts.</li>
@@ -93,8 +93,9 @@
 
         <section id="debug-logs">
           <h2>Optional debug-log sharing</h2>
-          <p>Zimfo keeps a log of each session on your device. Settings includes a <strong>Share debug logs for analysis</strong> switch, which is <strong>off by default</strong>. Only while you leave it on, each finished session’s log is uploaded to a private Google Firebase Storage bucket operated by Tiltas Technologies so conversations can be reviewed to improve answer quality.</p>
-          <p>Those logs contain your questions and Zimfo’s answers, speech transcripts, retrieved article titles and passages, archive names, and GPS coordinates used for nearby search and routing, tagged with a short per-install identifier. They are not used for advertising or sold. Turn the switch off at any time to stop further uploads; email us to ask for uploaded logs to be deleted.</p>
+          <p>Zimfo keeps logs of its most recent sessions (up to 20) on your device. Settings includes a <strong>Share debug logs for analysis</strong> switch, which is <strong>off by default</strong>. While it is on, each finished session’s log is uploaded to a private Google Firebase Storage bucket operated by Tiltas Technologies. <strong>Turning it on also uploads the earlier session logs still stored on the device.</strong></p>
+          <p>Those logs contain your questions and Zimfo’s answers, speech transcripts, retrieved article titles and passages, archive names, and GPS coordinates used for nearby search and routing, tagged with a short identifier derived from the device’s vendor identifier. We review them, including with the help of AI tools operated by third-party providers under their business terms, to find and fix wrong or unhelpful answers. They are not used for advertising or sold, and we keep them only as long as they are useful for that work.</p>
+          <p>Turn the switch off at any time to stop further uploads. To ask for uploaded logs to be deleted, email us with the approximate dates you used the app with sharing on.</p>
         </section>
 
         <section id="downloads">

@@ -162,8 +162,11 @@ The script:
    build that should not be distributed internally. This step needs the API
    key; with Xcode-account authentication it is skipped with a message.
    If it fails, the script exits **3** after printing "THE UPLOAD WAS
-   ACCEPTED": the build is in App Store Connect, so do **not** upload again —
-   re-run only the printed `testflight-assign-internal.rb` command.
+   ACCEPTED": the build is in App Store Connect, so do **not** upload it
+   again — re-run only the printed `testflight-assign-internal.rb` command.
+   Exit **4** means App Store Connect rejected the build in processing
+   (`FAILED`/`INVALID`, or it cannot enter internal testing): fix the cause
+   and run the script again, which uploads a new build number.
 
 The script intentionally gives Xcode a system-only `PATH`. During IPA export,
 Apple's `/usr/bin/rsync` starts a helper through `PATH`; resolving that helper
@@ -216,6 +219,12 @@ Progress 98%: Upload succeeded.
 ** EXPORT SUCCEEDED **
 testflight: upload submitted · Zimfo <version> (<build>)
 ```
+
+The script does not re-verify the exported IPA's signature itself; the
+`destination=upload` export validates the distribution signature before App
+Store Connect accepts it, which is what `Upload succeeded` reports. To inspect
+it by hand, export with `destination=export` and run
+`ios/scripts/verify-app-signature.sh` on the app inside the IPA.
 
 After that, App Store Connect processes the build asynchronously. Missing
 dSYM warnings for precompiled Firebase/Google frameworks are nonblocking; an

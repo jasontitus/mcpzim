@@ -17,6 +17,15 @@ def abort_with(message)
   exit 1
 end
 
+# Exit 4: App Store Connect rejected the build itself. Retrying the
+# assignment cannot help; a new upload (new build number) is needed.
+BUILD_UNUSABLE_EXIT = 4
+
+def abort_build_unusable(message)
+  warn "testflight: #{message}"
+  exit BUILD_UNUSABLE_EXIT
+end
+
 def base64url(bytes)
   Base64.urlsafe_encode64(bytes, padding: false)
 end
@@ -64,8 +73,8 @@ class AppStoreConnect
     request(Net::HTTP::Get, path, query: query)
   end
 
-  def post(path, body)
-    request(Net::HTTP::Post, path, body: body)
+  def post(path, body, accept_codes: [])
+    request(Net::HTTP::Post, path, body: body, accept_codes: accept_codes)
   end
 
   private
@@ -94,7 +103,7 @@ class AppStoreConnect
     end
   end
 
-  def request(request_class, path, query: {}, body: nil)
+  def request(request_class, path, query: {}, body: nil, accept_codes: [])
     uri = URI.join(API_ORIGIN, path)
     uri.query = URI.encode_www_form(query) unless query.empty?
     request = request_class.new(uri)
@@ -104,7 +113,7 @@ class AppStoreConnect
 
     response = perform(uri, request)
     parsed = response.body.nil? || response.body.empty? ? {} : JSON.parse(response.body)
-    return parsed if response.is_a?(Net::HTTPSuccess)
+    return parsed if response.is_a?(Net::HTTPSuccess) || accept_codes.include?(response.code)
 
     details = Array(parsed["errors"]).map { |error| error["detail"] || error["title"] }.compact.join("; ")
     abort_with("App Store Connect #{request.method} #{uri.path} failed (#{response.code}): #{details}")
@@ -171,7 +180,7 @@ loop do
   end
   state = build.dig("attributes", "processingState")
   break if state == "VALID"
-  abort_with("build #{build_number} processing failed (#{state})") if state == "FAILED" || state == "INVALID"
+  abort_build_unusable("build #{build_number} processing failed (#{state})") if state == "FAILED" || state == "INVALID"
   abort_with("timed out waiting for build #{build_number} processing (#{state})") if Time.now >= deadline
 
   puts "testflight: build #{build_number} processing state = #{state}; waiting 30s"
@@ -185,7 +194,7 @@ loop do
   internal_state = beta_detail&.dig("attributes", "internalBuildState")
   break if %w[READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(internal_state)
   if %w[EXPIRED INVALID].include?(internal_state)
-    abort_with("build #{build_number} cannot enter internal testing (#{internal_state})")
+    abort_build_unusable("build #{build_number} cannot enter internal testing (#{internal_state})")
   end
   if Time.now >= deadline
     attributes = build.fetch("attributes", {}).slice("version", "uploadedDate", "expirationDate", "expired", "processingState", "usesNonExemptEncryption")
@@ -201,7 +210,9 @@ puts "testflight: selected build #{build_number} · id=#{build_id} · internal s
 relationship_path = "/v1/betaGroups/#{group_id}/relationships/builds"
 related = client.get(relationship_path, "limit" => 200).fetch("data", [])
 unless related.any? { |item| item["id"] == build_id }
-  client.post(relationship_path, data: [{ type: "builds", id: build_id }])
+  # A retried POST (timeout after the server applied it) may answer 409;
+  # the GET below verifies the assignment either way.
+  client.post(relationship_path, { data: [{ type: "builds", id: build_id }] }, accept_codes: ["409"])
 end
 
 verified = client.get(relationship_path, "limit" => 200).fetch("data", [])
