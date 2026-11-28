@@ -911,30 +911,38 @@ public actor DefaultZimService: ZimService {
                 throw ZimServiceError.routeOutsideCoverage(pair.name)
             }
         }
-        // Spatial (SZCI/SZRC) ZIMs — built with --spatial-chunk-scale, the
-        // only layout whose routing graph fits a large country in mobile RAM
-        // — have no monolithic graph.bin. Route via the async cell-based A*
-        // (mirrors the streetzim JS viewer). `cachedSpatialGraph` returns nil
-        // for ordinary monolithic ZIMs, which fall through to the sync path.
+        // Spatial (SZCI/SZRC) ZIMs — built with --spatial-chunk-scale, what
+        // streetzim's production builds ship, and the only layout whose
+        // routing graph fits a large country in mobile RAM — have no
+        // monolithic graph.bin. Route via the async cell-based A* and the
+        // viewer worker's strategy chain. `cachedSpatialGraph` returns nil for
+        // ordinary monolithic ZIMs, which fall through to the sync path.
+        // Both layouts snap by streetzim's rules (car-usable vertices, the
+        // forward-reach shortlist, the one-way-sink rule for destinations).
         if let spatial = try cachedSpatialGraph(for: pair) {
             let index = spatial.index
-            let origin = nearestNodeSpatial(index: index, lat: req.originLat, lon: req.originLon)
-            let goal = nearestNodeSpatial(index: index, lat: req.destLat, lon: req.destLon)
+            let origin = await nearestNodeSpatial(graph: spatial, lat: req.originLat,
+                                                  lon: req.originLon, mode: .origin)
+            let goal = await nearestNodeSpatial(graph: spatial, lat: req.destLat,
+                                                lon: req.destLon, mode: .destination)
+            try Task.checkCancellation()
             guard origin >= 0, goal >= 0 else { throw ZimServiceError.noRoute }
             // Check the snap before searching: an out-of-area endpoint would
-            // otherwise spend the whole pop budget before failing.
-            func nodeCoord(_ n: Int) -> (lat: Double, lon: Double) {
-                (Double(index.nodesScaled[n * 2]) / 1e7, Double(index.nodesScaled[n * 2 + 1]) / 1e7)
+            // otherwise spend the whole pop budget before failing. SZCI v3
+            // keeps coordinates in the cells (the snap just loaded them).
+            func nodeCoord(_ n: Int) async throws -> (lat: Double, lon: Double) {
+                guard let c = try await spatial.nodeCoordE7(n) else { throw ZimServiceError.noRoute }
+                return (Double(c.lat) / 1e7, Double(c.lon) / 1e7)
             }
-            try checkSnap(origin: nodeCoord(origin), destination: nodeCoord(goal))
+            try checkSnap(origin: try await nodeCoord(origin), destination: try await nodeCoord(goal))
             guard let route = await routeSpatial(graph: spatial, index: index,
                                                  origin: origin, goal: goal)
             else { throw ZimServiceError.noRoute }
             return route
         }
         let graph = try loadGraph(pair: pair)
-        let origin = graph.nearestNode(lat: req.originLat, lon: req.originLon)
-        let goal = graph.nearestNode(lat: req.destLat, lon: req.destLon)
+        let origin = graph.nearestNode(lat: req.originLat, lon: req.originLon, mode: .origin)
+        let goal = graph.nearestNode(lat: req.destLat, lon: req.destLon, mode: .destination)
         guard origin >= 0, goal >= 0 else { throw ZimServiceError.noRoute }
         try checkSnap(origin: (graph.lat[origin], graph.lon[origin]),
                       destination: (graph.lat[goal], graph.lon[goal]))
@@ -945,11 +953,16 @@ public actor DefaultZimService: ZimService {
     }
 
     /// Memoized `loadSpatialGraph` — parses the SZCI index once per ZIM
-    /// (it's tens of MB) and reuses the actor (its cell cache warms across
-    /// routes). Returns nil for monolithic ZIMs.
+    /// (names + cell metadata; on legacy v1/v2 also the node table, tens of
+    /// MB) and reuses the actor (its cell cache warms across routes).
+    /// Returns nil for monolithic ZIMs. Cells are budgeted by bytes, as the
+    /// viewer's worker (64 MB): a long route over streetzim's 0.1° v3 cells
+    /// touches hundreds of small cells, so a cell count would thrash.
     private func cachedSpatialGraph(for pair: (name: String, reader: ZimReader)) throws -> SpatialGraph? {
         if let cached = spatialGraphs[pair.name] { return cached }
-        guard let g = try loadSpatialGraph(zimName: pair.name) else { return nil }
+        guard let g = try loadSpatialGraph(zimName: pair.name, cacheLimit: 4096,
+                                           maxResidentBytes: 64 * 1024 * 1024)
+        else { return nil }
         spatialGraphs[pair.name] = g
         return g
     }
@@ -2198,13 +2211,16 @@ public actor DefaultZimService: ZimService {
     /// SZCI index. Returns ``nil`` when the ZIM is monolithic (caller
     /// should fall back to the sync ``loadGraph`` / ``aStar`` path).
     ///
-    /// The returned actor eager-holds only the SZCI index (nodes + names
-    /// + cell metadata — ~150 MB on Japan-scale ZIMs). Cell edge buffers
-    /// fetch lazily via ``pair.reader.read(path:)`` as the async router
-    /// walks into them. Callers drive the LRU via ``cacheLimit``.
+    /// The returned actor eager-holds only the SZCI index (names + cell
+    /// metadata; legacy v1/v2 indexes also hold the node table — ~150 MB on
+    /// Japan-scale ZIMs — while SZCI v3, what streetzim writes today, keeps
+    /// coordinates in the cells). Cell buffers fetch lazily via
+    /// ``pair.reader.read(path:)`` as the router and snapper walk into
+    /// them; ``cacheLimit`` (cells) and ``maxResidentBytes`` bound the LRU.
     public func loadSpatialGraph(
         zimName: String,
-        cacheLimit: Int = 32
+        cacheLimit: Int = 32,
+        maxResidentBytes: Int = 64 * 1024 * 1024
     ) throws -> SpatialGraph? {
         guard let pair = readers.first(where: { $0.name == zimName }) else {
             throw ZimServiceError.unknownZim(zimName)
@@ -2216,14 +2232,16 @@ public actor DefaultZimService: ZimService {
         var idx = try SZCIIndex.parse(indexEntry.content)
         // SZCI v2 shards the node table out of the index — assemble it from
         // routing-data/nodes-scaled-NNN.bin before routing (nearestNode and
-        // the A* heuristic both read node coords). v1 already inlined it.
+        // the A* heuristic both read node coords). v1 already inlined it;
+        // v3 has none (coordinates come with each cell).
         if idx.version == 2 {
             idx.nodesScaled = try Self.loadNodeShards(idx, reader: pair.reader)
         }
         log(String(format: "spatial index loaded from %@: v%d · %d nodes · %d edges · %d cells",
                    pair.name, idx.version, idx.numNodes, idx.numEdges, idx.numCells))
         let reader = pair.reader
-        return SpatialGraph(index: idx, cacheLimit: cacheLimit) { cellId in
+        return SpatialGraph(index: idx, cacheLimit: cacheLimit,
+                            maxResidentBytes: maxResidentBytes) { cellId in
             // Cell file names: 5-digit zero-pad. Match the writer in
             // streetzim/cloud/repackage_zim.py `_emit_spatial_graph`.
             let path = String(format: "routing-data/graph-cell-%05d.bin", cellId)

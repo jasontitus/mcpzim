@@ -8,8 +8,10 @@ single-process, pure Swift (no HTTP, no runtime network).
 
 | Entry path | Consumer | Purpose |
 | --- | --- | --- |
-| `routing-data/graph.bin` | `SZRGGraph.parse` (`swift/Sources/MCPZimKit/SZRGGraph.swift`) | CSR routing graph: node `lat`/`lon`, adjacency offsets, edge arrays (`target`, `distMeters`, `speedKmh`, `geomIdx`, `nameIdx`), name table, per-edge polyline blob. Zero-copy parsed against `Data.withUnsafeBytes`. Supports SZRG v2 / v3 / v4 (inline geoms) and v5 (split — see next row). |
-| `routing-data/graph.bin` (**no geoms**) | same | We currently parse with `decodeGeoms: false` (`SZRGGraph.parse(_:geomsData:decodeGeoms:)`): skips the polyline blob entirely. Saves ~600 MB on country-scale graphs. Route polylines fall back to node-sequence lat/lons. If we ever wire per-edge curvature into the UI we'll flip this back on — for v5 split ZIMs that means also passing `routing-data/graph-geoms.bin` as `geomsData`. |
+| `routing-data/graph.bin` | `SZRGGraph.parse` (`swift/Sources/MCPZimKit/SZRGGraph.swift`) | Monolithic CSR routing graph (what streetzim's plain `--routing` writes: SZRG v4): node `lat`/`lon`, adjacency offsets, edge arrays (`target`, `distMeters`, `speedKmh`, `geomIdx`, `nameIdx`, and the low 16 bits of `class_access` — class ordinal, one-way, roundabout, no-motor, reversed-geometry), name table, per-edge polyline blob. Zero-copy parsed against `Data.withUnsafeBytes`. Supports SZRG v2 / v3 / v4 (inline geoms) and v5 (split — see below). Carries no turn restrictions (streetzim ships those only in spatial cells). |
+| `routing-data/graph.bin` (**no geoms**) | same | `ZimService` parses with `decodeGeoms: false` (`SZRGGraph.parse(_:geomsData:decodeGeoms:)`): skips the polyline blob entirely. Saves ~600 MB on country-scale graphs. Route polylines then fall back to node-sequence lat/lons. With geoms decoded, each edge's polyline is origin node + its interior points (reversed when `class_access` bit 11 is set) + target node, as the viewer draws it. For v5 split ZIMs decoded geoms also need `routing-data/graph-geoms.bin` as `geomsData`. |
+| `routing-data/graph-cells-index.bin` | `SZCIIndex.parse` (`SZRGSpatial.swift`), via `ZimService.loadSpatialGraph` | The spatial layout (`--spatial-chunk-scale`, what streetzim's production builds ship). **SZCI v3** (current writer): header, 24-byte cell records with each cell's `base_node` (nodes are numbered cell-major and every cell owns a contiguous node range — validated to tile `0..<N` exactly), names; no node table. Legacy **v1** (inline node table) and **v2** (node table sharded into `routing-data/nodes-scaled-NNN.bin`, assembled by `ZimService.loadNodeShards` with its byte-grounded count checks) still load. Probed first: a ZIM with this entry routes on the spatial path. |
+| `routing-data/graph-cell-NNNNN.bin` | `SZRCCell.parse`, lazily through the `SpatialGraph` actor | One cell. **SZRC v2** (with SZCI v3): inline coordinates, local CSR, stride-5 edges (global targets, cell-local geometry index), geometry blob, then an optional **SZTR** trailer of turn restrictions (node paths, NO/ONLY, car/bike bits) for the restrictions whose first via node is in the cell. Legacy **SZRC v1** (global node list, coordinates from the v1/v2 node table). A cell that disagrees with the index (version pairing, node count, cell id) is refused; every count is bounded by the bytes present. Resident cells are an LRU budgeted at 64 MB, as in the viewer's worker. |
 | `routing-data/graph-geoms.bin` (**v5 only**) | `SZRGGraph.parseSZGMGeoms` | SZGM v1 companion carrying the geom_offsets + zigzag-varint polyline blob that v5 hoists out of graph.bin. Only opened when the caller asks for decoded geometries. |
 | `routing-data/graph-chunk-manifest.json` + `routing-data/graph-chunk-NNNN.bin` | `SZRGChunked.reassembleChunked` | Byte-range split of graph.bin for continent-scale ZIMs. Manifest validates schema (== 1), each chunk's declared byte count, total bytes, and sha256 of the reassembled buffer. Same layout applies to `graph-geoms-chunk-manifest.json` + `graph-geoms-chunk-NNNN.bin` for the v5 companion. `ZimService.loadGraph` tries the single-file primary first and only falls back to the chunked layout when the primary entry is missing, so old ZIMs keep working unchanged. |
 | `routing-data/graph.bin` or `routing-data/graph-chunk-manifest.json` presence | `classifyZim` (`ZimReader.swift`) | Either triggers `ZimKind.streetzim` classification. |
@@ -24,11 +26,54 @@ single-process, pure Swift (no HTTP, no runtime network).
 
 | Tool | streetzim pieces it touches |
 | --- | --- |
-| `plan_driving_route(origin_lat, origin_lon, dest_lat, dest_lon, zim?)` | `graph.bin` → `nearestNode()` on origin/dest → `aStar()` → returns distance, duration, polyline (from node seq), `roads` list grouped by `edgeNameIdx`, and a simple `turn_by_turn` array of `"<road> for X km (~Y min)"` strings. |
+| `plan_driving_route(origin_lat, origin_lon, dest_lat, dest_lon, zim?)` | Spatial index if present (else `graph.bin`) → snap origin/dest by streetzim's rules (below) → A* → returns distance, duration, polyline, `roads` list grouped by road name, and a simple `turn_by_turn` array of `"<road> for X km (~Y min)"` strings. |
 | `geocode(query, limit, kinds?, zim?)` | `manifest.json` + one `<prefix>.json` chunk. Ranks by `Geocoder.rank(…)` (name match quality, type priority). |
 | `route_from_places(origin, destination, zim?)` | `geocode` twice, then `plan_driving_route`. If `zim` is missing or not a loaded filename, falls through every loaded streetzim and picks the first one where both endpoints resolve — so a DC query finds the DC streetzim even with a baltics one also loaded. |
 | `near_places(lat, lon, radius_km, kinds?, limit, zim?)` | Three-layer fast path, newest first: (1) **chips** — maps each `kind` to its `category-index/chip-<id>.json` via `ZimService.chipsForKind` (the web Find-page data) and reads only those; a broad kind (`restaurant`) returns the whole chip, a niche one (`pizza`) narrows within it; (2) **light categories** — `kinds=["place"]` → `category-index/place.json`; (3) **legacy poi bundle** — only on old ZIMs that still ship `poi.json`. A generic query (no `kinds`) or a kind with no chip falls through to scanning **every** `search-data/*.json` chunk (the web search-box data) by haversine distance. So new `--no-llm-bundle` ZIMs answer "restaurants near me" from one chip file, not an O(N) scan, and never depend on the removed LLM bundle. |
 | `list_libraries` | ZIM metadata (`Name`, `Title`, `Description`, `Language`, `Creator`, `Publisher`, `Date`, `Tags`, `Counter`) + the classification bit from above. |
+
+## Routing rules (parity with streetzim)
+
+The engine reproduces streetzim's reference routers, and
+`swift/Tests/MCPZimKitTests/StreetzimDifferentialTests.swift` checks it
+against them on graphs written by streetzim's own builder (fixtures and
+their generator in `swift/Tests/MCPZimKitTests/Fixtures/README.md`):
+
+- **Drivable edges** (streetzim `isNoMotor()` / `modes.py` `edge_cost`):
+  speed byte non-zero (0 marks a walk/bike record against a one-way) and
+  neither `class_access` bit 9 nor a class ordinal 16–20 (path, footway,
+  cycleway, pedestrian, steps — graphs built before bit 9 carry those at
+  3–15 km/h). Every A*, BFS and snap test uses this predicate. Cost is
+  `dist_m / (speed / 3.6)` seconds.
+- **Snapping** (`SpatialGraph.nearest_node`, the worker's
+  `snapNearestNode`): planar distance with longitude scaled by cos(lat);
+  only vertices a car can leave, or edgeless ones; the first of the 6
+  nearest whose forward drivable BFS reaches 32 nodes within 1 km of the
+  nearest, else of the 48 nearest within 150 m; a destination also accepts
+  an edgeless vertex that a drivable edge in its own cell enters (the end of
+  a one-way spur); otherwise the nearest. Monolithic graphs get the same
+  rules (incoming edge from anywhere). Additionally, longitudes wrap across
+  the antimeridian.
+- **Monolithic graphs** (`aStar`): plain admissible A*, no pop budget,
+  heuristic ceiling = the graph's fastest drivable edge (≤ 100 km/h on
+  streetzim graphs). Same optimum as `streetzim.routing.astar.find_route`.
+- **Spatial graphs** (`aStarSpatial`): `spatial_astar.find_route_spatial`
+  for cars — SZTR turn restrictions (NO bans the last step, ONLY allows only
+  it when a car may take it; via-node and via-way paths), a 45 s U-turn
+  penalty unless the node has no other way on (steers the search, not
+  reported), second arrivals within 16 junctions of a restriction, sparse
+  open-addressing state. Heuristic haversine ÷ 100 km/h (streetzim's fastest
+  class).
+- **Strategy chain** (`routeSpatial`, the worker's
+  `findRouteSpatialFiltered`): admissible pass only up to 200 km crow-fly
+  (500k pops); after a bail (or a skipped admissible pass) a destination in
+  a pocket no drivable edge enters answers "no route" at once
+  (`destComponentClosed`); weighted ×1.25 (400k pops, skipped above
+  800 km); greedy ×1.875 (500k pops). An exhausted open set ends the chain
+  as "no route".
+- **Not ported:** the worker's two-pass highway-tier fallback (reached only
+  after all three passes bail), its pocket re-snap, and walking / cycling
+  profiles.
 
 ## Model-facing trimming (what the LLM actually sees)
 

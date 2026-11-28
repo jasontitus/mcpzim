@@ -25,7 +25,9 @@ let package = Package(
         .target(name: "MCPZimKit", dependencies: []),
         .testTarget(
             name: "MCPZimKitTests",
-            dependencies: ["MCPZimKit"]
+            dependencies: ["MCPZimKit"],
+            // Fixtures/ holds the generator for StreetzimFixtures.swift.
+            exclude: ["Fixtures"]
         ),
     ]
 )
