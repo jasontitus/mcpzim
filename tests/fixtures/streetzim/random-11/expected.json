@@ -1,0 +1,601 @@
+{
+ "case": "random-11",
+ "generator": "tests/fixtures/streetzim/generate.py",
+ "num_cells": 4,
+ "num_edges": 155,
+ "num_nodes": 49,
+ "queries": {
+  "random_0": {
+   "mono": {
+    "dist_m": 562.5,
+    "nodes": [
+     37,
+     38,
+     31,
+     32,
+     25,
+     26
+    ],
+    "time_s": 79.836
+   },
+   "mono_dest": 26,
+   "mono_origin": 37,
+   "query": [
+    43.702317,
+    7.3987373,
+    43.7011297,
+    7.4049396
+   ],
+   "raw_spatial_dest": 42,
+   "raw_spatial_origin": 32,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 562.5,
+    "nodes": [
+     32,
+     33,
+     29,
+     40,
+     38,
+     39
+    ],
+    "time_s": 79.836
+   },
+   "spatial_dest": 39,
+   "spatial_origin": 32
+  },
+  "random_1": {
+   "mono": null,
+   "mono_dest": 48,
+   "mono_origin": 17,
+   "query": [
+    43.6986349,
+    7.400534,
+    43.7018323,
+    7.4042561
+   ],
+   "raw_spatial_dest": 45,
+   "raw_spatial_origin": 18,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 48,
+   "spatial_origin": 18
+  },
+  "random_10": {
+   "mono": null,
+   "mono_dest": 48,
+   "mono_origin": 16,
+   "query": [
+    43.6985758,
+    7.3990437,
+    43.7032654,
+    7.4039951
+   ],
+   "raw_spatial_dest": 48,
+   "raw_spatial_origin": 9,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 48,
+   "spatial_origin": 9
+  },
+  "random_11": {
+   "mono": {
+    "dist_m": 135.9,
+    "nodes": [
+     9,
+     16
+    ],
+    "time_s": 9.7848
+   },
+   "mono_dest": 16,
+   "mono_origin": 9,
+   "query": [
+    43.698049,
+    7.3986648,
+    43.6989402,
+    7.3986809
+   ],
+   "raw_spatial_dest": 9,
+   "raw_spatial_origin": 5,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 135.9,
+    "nodes": [
+     5,
+     9
+    ],
+    "time_s": 9.7848
+   },
+   "spatial_dest": 9,
+   "spatial_origin": 5
+  },
+  "random_12": {
+   "mono": {
+    "dist_m": 409.9,
+    "nodes": [
+     16,
+     17,
+     18,
+     11
+    ],
+    "time_s": 59.3424
+   },
+   "mono_dest": 11,
+   "mono_origin": 16,
+   "query": [
+    43.6991685,
+    7.3989236,
+    43.6976436,
+    7.4006859
+   ],
+   "raw_spatial_dest": 15,
+   "raw_spatial_origin": 9,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 409.9,
+    "nodes": [
+     9,
+     18,
+     19,
+     15
+    ],
+    "time_s": 59.3424
+   },
+   "spatial_dest": 15,
+   "spatial_origin": 9
+  },
+  "random_13": {
+   "mono": {
+    "dist_m": 0.0,
+    "nodes": [
+     38
+    ],
+    "time_s": 0.0
+   },
+   "mono_dest": 38,
+   "mono_origin": 38,
+   "query": [
+    43.7022197,
+    7.4004534,
+    43.7025184,
+    7.4006756
+   ],
+   "raw_spatial_dest": 33,
+   "raw_spatial_origin": 33,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 0.0,
+    "nodes": [
+     33
+    ],
+    "time_s": 0.0
+   },
+   "spatial_dest": 33,
+   "spatial_origin": 33
+  },
+  "random_2": {
+   "mono": {
+    "dist_m": 735.2,
+    "nodes": [
+     16,
+     9,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "time_s": 94.4958
+   },
+   "mono_dest": 6,
+   "mono_origin": 16,
+   "query": [
+    43.6994121,
+    7.3987404,
+    43.6968992,
+    7.4037996
+   ],
+   "raw_spatial_dest": 14,
+   "raw_spatial_origin": 9,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 735.2,
+    "nodes": [
+     9,
+     5,
+     2,
+     11,
+     12,
+     13,
+     14
+    ],
+    "time_s": 94.4958
+   },
+   "spatial_dest": 14,
+   "spatial_origin": 9
+  },
+  "random_3": {
+   "mono": {
+    "dist_m": 765.3000000000001,
+    "nodes": [
+     1,
+     2,
+     9,
+     16,
+     23,
+     30,
+     31
+    ],
+    "time_s": 85.52279999999999
+   },
+   "mono_dest": 31,
+   "mono_origin": 1,
+   "query": [
+    43.6967586,
+    7.395878,
+    43.7004499,
+    7.3998964
+   ],
+   "raw_spatial_dest": 29,
+   "raw_spatial_origin": 0,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 765.3000000000001,
+    "nodes": [
+     1,
+     2,
+     5,
+     9,
+     25,
+     28,
+     29
+    ],
+    "time_s": 85.52279999999999
+   },
+   "spatial_dest": 29,
+   "spatial_origin": 1
+  },
+  "random_4": {
+   "mono": {
+    "dist_m": 590.4,
+    "nodes": [
+     30,
+     31,
+     38,
+     37,
+     36,
+     35
+    ],
+    "time_s": 60.405
+   },
+   "mono_dest": 35,
+   "mono_origin": 30,
+   "query": [
+    43.7013704,
+    7.3980365,
+    43.7020557,
+    7.3958086
+   ],
+   "raw_spatial_dest": 30,
+   "raw_spatial_origin": 28,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 590.4,
+    "nodes": [
+     28,
+     29,
+     33,
+     32,
+     31,
+     30
+    ],
+    "time_s": 60.405
+   },
+   "spatial_dest": 30,
+   "spatial_origin": 28
+  },
+  "random_5": {
+   "mono": {
+    "dist_m": 367.2,
+    "nodes": [
+     11,
+     4,
+     3,
+     2
+    ],
+    "time_s": 42.5682
+   },
+   "mono_dest": 2,
+   "mono_origin": 11,
+   "query": [
+    43.6977827,
+    7.4016688,
+    43.6967829,
+    7.3980859
+   ],
+   "raw_spatial_dest": 2,
+   "raw_spatial_origin": 15,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 367.2,
+    "nodes": [
+     15,
+     12,
+     11,
+     2
+    ],
+    "time_s": 42.5682
+   },
+   "spatial_dest": 2,
+   "spatial_origin": 15
+  },
+  "random_6": {
+   "mono": {
+    "dist_m": 1011.0000000000001,
+    "nodes": [
+     39,
+     32,
+     31,
+     30,
+     23,
+     22,
+     15,
+     14,
+     7
+    ],
+    "time_s": 138.37199999999999
+   },
+   "mono_dest": 7,
+   "mono_origin": 39,
+   "query": [
+    43.7016719,
+    7.4019876,
+    43.6983121,
+    7.396477
+   ],
+   "raw_spatial_dest": 3,
+   "raw_spatial_origin": 43,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 1011.0000000000001,
+    "nodes": [
+     43,
+     40,
+     29,
+     28,
+     25,
+     24,
+     8,
+     7,
+     3
+    ],
+    "time_s": 138.37199999999999
+   },
+   "spatial_dest": 3,
+   "spatial_origin": 43
+  },
+  "random_7": {
+   "mono": {
+    "dist_m": 594.5,
+    "nodes": [
+     19,
+     18,
+     17,
+     16,
+     15,
+     14
+    ],
+    "time_s": 99.36
+   },
+   "mono_dest": 14,
+   "mono_origin": 19,
+   "query": [
+    43.6988812,
+    7.4023076,
+    43.6989465,
+    7.3962216
+   ],
+   "raw_spatial_dest": 7,
+   "raw_spatial_origin": 20,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 594.5,
+    "nodes": [
+     20,
+     19,
+     18,
+     9,
+     8,
+     7
+    ],
+    "time_s": 99.36
+   },
+   "spatial_dest": 7,
+   "spatial_origin": 20
+  },
+  "random_8": {
+   "mono": null,
+   "mono_dest": 48,
+   "mono_origin": 38,
+   "query": [
+    43.7015524,
+    7.4007406,
+    43.7031429,
+    7.4044472
+   ],
+   "raw_spatial_dest": 48,
+   "raw_spatial_origin": 33,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 48,
+   "spatial_origin": 33
+  },
+  "random_9": {
+   "mono": {
+    "dist_m": 253.9,
+    "nodes": [
+     45,
+     44,
+     37
+    ],
+    "time_s": 24.3624
+   },
+   "mono_dest": 37,
+   "mono_origin": 45,
+   "query": [
+    43.7031036,
+    7.3994277,
+    43.7022651,
+    7.3980955
+   ],
+   "raw_spatial_dest": 32,
+   "raw_spatial_origin": 37,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 253.9,
+    "nodes": [
+     37,
+     36,
+     32
+    ],
+    "time_s": 24.3624
+   },
+   "spatial_dest": 32,
+   "spatial_origin": 37
+  }
+ },
+ "restrictions": [
+  [
+   6,
+   [
+    13,
+    6,
+    5
+   ]
+  ],
+  [
+   6,
+   [
+    15,
+    22,
+    29
+   ]
+  ],
+  [
+   6,
+   [
+    25,
+    26,
+    27
+   ]
+  ],
+  [
+   6,
+   [
+    26,
+    27,
+    34
+   ]
+  ],
+  [
+   6,
+   [
+    29,
+    36,
+    43
+   ]
+  ],
+  [
+   6,
+   [
+    30,
+    31,
+    24
+   ]
+  ],
+  [
+   6,
+   [
+    31,
+    30,
+    29
+   ]
+  ],
+  [
+   3,
+   [
+    33,
+    32,
+    31
+   ]
+  ],
+  [
+   6,
+   [
+    36,
+    35,
+    42
+   ]
+  ],
+  [
+   6,
+   [
+    36,
+    37,
+    38
+   ]
+  ]
+ ],
+ "spatial_to_mono": [
+  0,
+  1,
+  2,
+  7,
+  8,
+  9,
+  10,
+  14,
+  15,
+  16,
+  24,
+  3,
+  4,
+  5,
+  6,
+  11,
+  12,
+  13,
+  17,
+  18,
+  19,
+  20,
+  27,
+  21,
+  22,
+  23,
+  28,
+  29,
+  30,
+  31,
+  35,
+  36,
+  37,
+  38,
+  42,
+  43,
+  44,
+  45,
+  25,
+  26,
+  32,
+  33,
+  34,
+  39,
+  40,
+  41,
+  46,
+  47,
+  48
+ ],
+ "streetzim": "203250a"
+}

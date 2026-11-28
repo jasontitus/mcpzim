@@ -157,19 +157,20 @@ def open_zim(path: Path) -> OpenZim:
     date = _metadata(archive, "Date")
     tags = _split_tags(_metadata(archive, "Tags"))
 
-    # has_routing means "the route tools can work on this ZIM": a monolithic
-    # SZRG graph.bin, or the same graph split into chunks (continent-scale
-    # builds). The legacy graph.json and the spatial cell layout still mark the
-    # archive as a streetzim but aren't routable by this server, so they must
-    # not make plan_driving_route appear in the tool list.
-    has_routing = _has_entry(archive, "routing-data/graph.bin") or _has_entry(
-        archive, "routing-data/graph-chunk-manifest.json"
+    # has_routing means "the route tools can work on this ZIM": the spatial
+    # cell layout (graph-cells-index.bin + graph-cell-NNNNN.bin, what
+    # streetzim's production builds ship for countries), a monolithic SZRG
+    # graph.bin, or that graph split into chunks. The legacy graph.json still
+    # marks the archive as a streetzim but isn't routable by this server, so
+    # it must not make plan_driving_route appear in the tool list. (A legacy
+    # SZCI v1/v2 index is only found unreadable when the graph is first
+    # loaded; the route tools then report it, or use a graph.bin beside it.)
+    has_routing = (
+        _has_entry(archive, "routing-data/graph-cells-index.bin")
+        or _has_entry(archive, "routing-data/graph.bin")
+        or _has_entry(archive, "routing-data/graph-chunk-manifest.json")
     )
-    has_routing_entry = (
-        has_routing
-        or _has_entry(archive, "routing-data/graph.json")
-        or _has_entry(archive, "routing-data/graph-cells-index.bin")
-    )
+    has_routing_entry = has_routing or _has_entry(archive, "routing-data/graph.json")
     has_streetzim_config = _has_entry(archive, "map-config.json")
 
     kind = classify(

@@ -203,10 +203,15 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
     ) -> dict:
         """Compute a driving route between two lat/lon points.
 
-        Uses the routing graph bundled inside a streetzim ZIM. Returns total
-        distance, estimated duration, and a list of road segments (consecutive
-        edges sharing a street name are coalesced so the result reads as
-        turn-by-turn directions).
+        Uses the routing graph bundled inside a streetzim ZIM and the same
+        rules as streetzim's own map viewer: footways, steps and other ways
+        closed to cars are never driven, one-ways are driven one way only,
+        and the turn restrictions a spatial (country-sized) streetzim carries
+        are obeyed. Each endpoint snaps to a nearby junction a car can
+        actually leave or reach (``snapped_origin`` / ``snapped_destination``
+        say where). Returns total distance, estimated duration, and a list of
+        road segments (consecutive edges sharing a street name are coalesced
+        so the result reads as turn-by-turn directions).
 
         Fails with an explanatory error when an endpoint lies outside the area
         the map covers (more than 25 km from any road in it).

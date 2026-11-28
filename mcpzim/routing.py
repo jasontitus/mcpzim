@@ -5,21 +5,36 @@ The binary layout mirrors streetzim's ``routing-data/graph.bin`` as produced by
 
 * v2 — edge = (target, dist_dm, speed<<24 | geom24, name), geometry inline.
 * v3 — edge = (target, speed<<24 | dist_dm24, geom_u32, name), geometry inline.
-* v4 — v3 plus a trailing class/access u32 per edge (read and ignored).
+* v4 — v3 plus a trailing ``class_access`` u32 per edge (road class, access
+  bits; see below).
 * v5 — v4 edges, but the geometry tables move to a companion
   ``routing-data/graph-geoms.bin`` (SZGM v1). Without it, route polylines fall
   back to node coordinates.
 
 Very large builds split ``graph.bin`` (and the SZGM companion) into byte-range
 chunks listed by ``routing-data/graph-chunk-manifest.json``; see
-:func:`reassemble_chunked`.
+:func:`reassemble_chunked`. Country-sized streetzims ship the spatial cell
+layout instead (SZCI v3 index + SZRC v2 cells, with turn restrictions); that
+lives in :mod:`mcpzim.spatial` and is chosen by :class:`RouterCache`.
 
-The A* cost and heuristic match the JavaScript viewer so results are identical
-to what the map UI would return.
+Search semantics follow streetzim's reference router
+(``streetzim/routing/astar.py``, ``spatial_astar.py``) and its viewer, and are
+checked against them by ``tests/test_streetzim_parity.py``:
+
+* an edge with speed 0 (a walk/bike record against a one-way) or one closed to
+  motor vehicles (``class_access`` bit 9, or road class 16..20: path,
+  footway, cycleway, pedestrian, steps) is never driven;
+* edge cost is ``dist_m / (speed_kmh / 3.6)``; the heuristic is haversine
+  over 100 km/h, the fastest speed streetzim's builder assigns (raised, never
+  lowered, for a graph that claims faster edges);
+* endpoints snap like the viewer (:meth:`Graph.snap_node`): planar distance
+  with longitude scaled by cos(lat), only vertices a car can leave, and among
+  the nearest few the first that reaches the road network.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import heapq
 import json
@@ -55,17 +70,69 @@ STRICT_SNAP_M = 2_000.0
 # anything above real motorway limits is a tagging error, and one such edge
 # must not weaken the A* heuristic for every route.
 MAX_ROUTE_SPEED_KMH = 140
+# The A* heuristic divides the straight-line distance by this speed:
+# streetzim's fastest SPEED (motorway, 100 km/h; streetzim/routing/build.py),
+# as in its reference router and viewer. A graph with faster edges raises it
+# (up to MAX_ROUTE_SPEED_KMH) so the heuristic stays admissible.
+HEURISTIC_SPEED_KMH = 100.0
+
+# class_access (v4/v5 and spatial cells; streetzim docs/formats.md):
+# bits 0..4 road class ordinal, bit 9 no motor vehicles, bit 11 the stored
+# geometry runs against the edge. Classes 16..20 (path, footway, cycleway,
+# pedestrian, steps) are never drivable either: graphs built before bit 9
+# existed carry them at walking speed.
+NO_MOTOR_BIT = 0x200
+REVERSED_GEOM_BIT = 0x800
+NO_MOTOR_ORD_MIN, NO_MOTOR_ORD_MAX = 16, 20
+# Graph.edge_flags bits (one byte per edge, derived from class_access).
+EDGE_NO_MOTOR = 0x01
+EDGE_REVERSED_GEOM = 0x02
+
+# Snap rules (streetzim routing-worker.js SNAP_*, spatial.SpatialGraph
+# .nearest_node): keep the SNAP_CANDIDATES nearest car-ok vertices and take
+# the first from which a bounded forward search reaches SNAP_MIN_REACH
+# nodes, at most SNAP_MAX_EXTRA_M further than the nearest; failing that the
+# SNAP_CANDIDATES_WIDE nearest within SNAP_WIDE_EXTRA_M; failing that the
+# nearest. Distances are in e7 degrees (1 m ~ 90 units).
+SNAP_CANDIDATES = 6
+SNAP_CANDIDATES_WIDE = 48
+SNAP_WIDE_EXTRA_M = 150
+SNAP_MIN_REACH = 32
+SNAP_MAX_EXTRA_M = 1000
+_E7_PER_M = 90
 
 GRAPH_PATH = "routing-data/graph.bin"
 GRAPH_CHUNK_MANIFEST = "routing-data/graph-chunk-manifest.json"
 GEOMS_PATH = "routing-data/graph-geoms.bin"
 GEOMS_CHUNK_MANIFEST = "routing-data/graph-geoms-chunk-manifest.json"
+CELLS_INDEX_PATH = "routing-data/graph-cells-index.bin"
 
 # Same hard caps as SZRGChunked.swift: a hostile manifest must not be able to
 # drive an allocation before any payload has been read.
 MAX_CHUNKS = 256
 MAX_CHUNK_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def is_no_motor(class_access: int) -> bool:
+    """Whether an edge with this ``class_access`` word is closed to cars."""
+    if class_access & NO_MOTOR_BIT:
+        return True
+    return NO_MOTOR_ORD_MIN <= (class_access & 0x1F) <= NO_MOTOR_ORD_MAX
+
+
+def e7(deg: float) -> int:
+    """Degrees as the formats' e7 integer, rounded like JavaScript's Math.round."""
+    return int(math.floor(deg * 1e7 + 0.5))
+
+
+def wrap_lon(lon: float) -> float:
+    """A longitude continued past ±180° (geometry blobs do that) back into range."""
+    if lon > 180.0:
+        return lon - 360.0
+    if lon < -180.0:
+        return lon + 360.0
+    return lon
 
 
 class OutsideCoverageError(ValueError):
@@ -95,13 +162,18 @@ _IDX_I32 = "i" if array("i").itemsize >= 4 else "l"
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in metres."""
-    rlat1 = math.radians(lat1)
-    rlat2 = math.radians(lat2)
+    """Great-circle distance in metres.
+
+    Written exactly as streetzim's reference router and viewer write it (the
+    atan2 form, the same order of operations), so A* sees bit-identical
+    heuristic values and breaks ties the same way.
+    """
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2) ** 2 + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlon / 2) ** 2
-    return 2 * EARTH_R_M * math.asin(math.sqrt(a))
+    a = (math.sin(dlat / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2))
+         * math.sin(dlon / 2) ** 2)
+    return EARTH_R_M * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
 def _decode_varint(data: bytes, pos: int) -> tuple[int, int]:
@@ -177,9 +249,16 @@ class Graph:
     edge_name_idx: array        # 'I', 0 for unnamed
     names: list[str]            # names[0] == "" (sentinel)
     geoms: list[array]          # polyline flattened to lat, lon, lat, lon ...
-    # Fastest edge in the graph; the A* heuristic divides by this, so it must be
-    # >= every edge speed to stay admissible (speeds decode from a full byte).
+    # Fastest drivable edge in the graph; the A* heuristic divides by at least
+    # this, so it stays >= every edge speed (speeds decode from a full byte).
     max_speed_kmh: float = _SPEED_CEILING_KMH
+    # One byte per edge, EDGE_* bits derived from v4/v5 class_access (all
+    # zero for v2/v3, which carry no class_access word).
+    edge_flags: array = field(default_factory=lambda: array("B"))
+    has_class_access: bool = False
+    # Lazily-built "a drivable edge ends here" bitmap for the destination
+    # snap rule (one byte per node).
+    _car_incoming: bytearray | None = field(default=None, repr=False, compare=False)
     # Lazily-built uniform grid over (lat, lon) for nearest_node; guarded by
     # _grid_lock because graphs are cached and shared across server threads.
     _grid: dict[tuple[int, int], array] | None = field(default=None, repr=False, compare=False)
@@ -238,6 +317,18 @@ class Graph:
         word1 = edges[1::stride]
         word2 = edges[2::stride]
         edge_name_idx = edges[3::stride]
+        if stride == 5:
+            edge_flags = array(
+                "B",
+                (
+                    # is_no_motor, inlined: this runs once per edge at load.
+                    (EDGE_NO_MOTOR if (ca & NO_MOTOR_BIT or NO_MOTOR_ORD_MIN <= (ca & 0x1F) <= NO_MOTOR_ORD_MAX) else 0)
+                    | (EDGE_REVERSED_GEOM if ca & REVERSED_GEOM_BIT else 0)
+                    for ca in edges[4::stride]
+                ),
+            )
+        else:
+            edge_flags = array("B", bytes(num_edges))
         del edges
         if version == 2:
             # (target, dist_dm, speed<<24 | geom24, name)
@@ -304,7 +395,15 @@ class Graph:
             edge_name_idx=edge_name_idx,
             names=names,
             geoms=geoms,
-            max_speed_kmh=float(max(edge_speed_kmh, default=0) or _SPEED_CEILING_KMH),
+            max_speed_kmh=float(
+                max(
+                    (s for s, f in zip(edge_speed_kmh, edge_flags) if not f & EDGE_NO_MOTOR),
+                    default=0,
+                )
+                or _SPEED_CEILING_KMH
+            ),
+            edge_flags=edge_flags,
+            has_class_access=stride == 5,
         )
 
     @classmethod
@@ -419,6 +518,9 @@ class Graph:
     def nearest_node(self, lat: float, lon: float) -> int:
         """Closest node to (lat, lon), wrapping across the antimeridian.
 
+        A plain nearest-vertex lookup (any vertex, footways included); routes
+        snap with :meth:`snap_node`, which applies streetzim's rules.
+
         Near ±180° the closest road can sit on the other side of the date
         line (179.9995 vs -179.999 is ~100 m), which the grid, keyed on raw
         longitude, never visits; also search from the wrapped longitude and
@@ -501,6 +603,215 @@ class Graph:
                             best_i = i
         return best_i
 
+    # -- snapping (streetzim's rules) -----------------------------------------
+
+    def node_latlon(self, node: int) -> tuple[float, float]:
+        return self.lat[node], self.lon[node]
+
+    def _drivable(self, e: int) -> bool:
+        return self.edge_speed_kmh[e] != 0 and not self.edge_flags[e] & EDGE_NO_MOTOR
+
+    def _car_ok(self, node: int) -> tuple[bool, bool]:
+        """(usable as a car snap target, edgeless) for ``node``.
+
+        A vertex whose every real out-edge is closed to cars (a footway
+        vertex beside the road) is not usable. One with no real out-edge at
+        all — speed-0 records against a one-way don't count — is the end of
+        a one-way: usable, and marked edgeless for the destination rule.
+        """
+        adj = self.adj_offsets
+        real = 0
+        for e in range(adj[node], adj[node + 1]):
+            if self.edge_speed_kmh[e] == 0:
+                continue
+            real += 1
+            if not self.edge_flags[e] & EDGE_NO_MOTOR:
+                return True, False
+        return real == 0, real == 0
+
+    def _shortlist(self, lat_e7: int, lon_e7: int, width: int, bound: float) -> list[tuple[float, int, bool]]:
+        """The ``width`` nearest car-ok vertices within ``bound`` (squared e7
+        planar distance), ascending, as (dist, node, edgeless); ties keep scan
+        order. Near ±180° the wrapped side of the graph is searched too."""
+        cos_lat = max(0.05, math.cos(math.radians(lat_e7 / 1e7)))
+        found = self._shortlist_grid(lat_e7, lon_e7, width, bound, cos_lat)
+        lon = lon_e7 / 1e7
+        if abs(lon) >= 170.0 and self._reaches_opposite_meridian(lon):
+            shift = -3_600_000_000 if lon > 0 else 3_600_000_000
+            other = self._shortlist_grid(lat_e7, lon_e7 + shift, width, bound, cos_lat)
+            seen: set[int] = set()
+            merged = []
+            for item in sorted(found + other, key=lambda t: t[0]):
+                if item[1] not in seen:
+                    seen.add(item[1])
+                    merged.append(item)
+            found = merged[:width]
+        return found
+
+    def _shortlist_grid(
+        self, lat_e7: int, lon_e7: int, width: int, bound: float, cos_lat: float
+    ) -> list[tuple[float, int, bool]]:
+        if self.num_nodes == 0:
+            return []
+        self._ensure_grid()
+        grid = self._grid
+        assert grid is not None
+        cell = self._grid_cell_deg
+        lats = self.lat
+        lons = self.lon
+        best_d: list[float] = []
+        best: list[tuple[float, int, bool]] = []
+        worst = bound
+        ci = int(math.floor(lat_e7 / 1e7 / cell))
+        cj = int(math.floor(lon_e7 / 1e7 / cell))
+        min_ci, max_ci, min_cj, max_cj = self._grid_bbox
+        max_ring = max(abs(ci - min_ci), abs(ci - max_ci), abs(cj - min_cj), abs(cj - max_cj))
+        # Ring r holds only points at least (r - 1) cells away in latitude or
+        # (cos-scaled) longitude, so it can't beat the width-th best once that
+        # bound passes it.
+        bound_scale = cell * 1e7 * cos_lat
+
+        def consider(i: int) -> None:
+            nonlocal worst
+            dlat = round(lats[i] * 1e7) - lat_e7
+            dlon = (round(lons[i] * 1e7) - lon_e7) * cos_lat
+            d = dlat * dlat + dlon * dlon
+            if d >= worst:
+                return
+            ok, edgeless = self._car_ok(i)
+            if not ok:
+                return
+            # bisect_right: equal distances keep scan order.
+            k = bisect.bisect_right(best_d, d)
+            best_d.insert(k, d)
+            best.insert(k, (d, i, edgeless))
+            if len(best) > width:
+                best_d.pop()
+                best.pop()
+            if len(best) == width:
+                worst = best_d[-1]
+
+        # A sparse graph (few usable vertices, wide extent) would walk
+        # millions of empty rings before the shortlist fills: past this many
+        # grid cells a plain scan of every node is cheaper.
+        cell_budget = 4 * len(grid) + 1024
+        examined = 0
+        for r in range(max_ring + 1):
+            lb = (r - 1) * bound_scale
+            if lb > 0 and lb * lb > worst:
+                return best
+            lo_i, hi_i = ci - r, ci + r
+            lo_j, hi_j = cj - r, cj + r
+            for gi in range(max(lo_i, min_ci), min(hi_i, max_ci) + 1):
+                if gi == lo_i or gi == hi_i:
+                    cols = range(max(lo_j, min_cj), min(hi_j, max_cj) + 1)
+                else:  # interior rows: only the ring's two side cells
+                    cols = [gj for gj in ((lo_j, hi_j) if r else (lo_j,)) if min_cj <= gj <= max_cj]
+                for gj in cols:
+                    examined += 1
+                    bucket = grid.get((gi, gj))
+                    if bucket is not None:
+                        for i in bucket:
+                            consider(i)
+            if examined > cell_budget:
+                best_d.clear()
+                best.clear()
+                worst = bound
+                for i in range(self.num_nodes):
+                    consider(i)
+                return best
+        return best
+
+    def _reaches_at_least(self, node: int, limit: int) -> bool:
+        """Bounded forward search over drivable edges: True once ``limit``
+        distinct nodes (``node`` included) are reachable."""
+        adj = self.adj_offsets
+        targets = self.edge_targets
+        seen = {node}
+        queue = [node]
+        head = 0
+        while head < len(queue):
+            if len(seen) >= limit:
+                return True
+            cur = queue[head]
+            head += 1
+            for e in range(adj[cur], adj[cur + 1]):
+                if not self._drivable(e):
+                    continue
+                t = targets[e]
+                if t not in seen and t < self.num_nodes:
+                    seen.add(t)
+                    queue.append(t)
+                    if len(seen) >= limit:
+                        return True
+        return len(seen) >= limit
+
+    def _has_drivable_incoming(self, node: int) -> bool:
+        """Some drivable edge ends at ``node``. (streetzim's spatial snapper
+        only looks in the node's own cell; a monolithic graph has no cells, so
+        every edge counts.)"""
+        if self._car_incoming is None:
+            with self._grid_lock:
+                if self._car_incoming is None:
+                    marks = bytearray(self.num_nodes)
+                    n = self.num_nodes
+                    for t, speed, fl in zip(self.edge_targets, self.edge_speed_kmh, self.edge_flags):
+                        if speed and not fl & EDGE_NO_MOTOR and t < n:
+                            marks[t] = 1
+                    self._car_incoming = marks
+        return bool(self._car_incoming[node])
+
+    def snap_node(self, lat: float, lon: float, mode: str = "origin") -> int:
+        """The vertex streetzim's viewer would route from (``mode="origin"``)
+        or to (``mode="dest"``) for a tap at (lat, lon); -1 if the graph has
+        no vertex a car can use."""
+        return snap_with_rules(self, e7(lat), e7(lon), mode)
+
+
+def snap_with_rules(graph, lat_e7: int, lon_e7: int, mode: str) -> int:
+    """streetzim's snap (``SpatialGraph.nearest_node`` / routing-worker.js
+    ``snapNearestNode``) over any graph offering ``_shortlist``,
+    ``_reaches_at_least`` and a destination-incoming test.
+
+    The nearest SNAP_CANDIDATES car-ok vertices first: the first from which
+    a car reaches SNAP_MIN_REACH nodes wins, if it is at most
+    SNAP_MAX_EXTRA_M further than the nearest (a pier or private-drive
+    fragment beside the road loses to the road). With ``mode="dest"`` an
+    edgeless vertex a drivable edge enters (the end of a one-way spur) is
+    accepted too. Only when none of those qualifies, the SNAP_CANDIDATES_WIDE
+    nearest within SNAP_WIDE_EXTRA_M (a big station's platform fragments);
+    and failing that the nearest vertex.
+    """
+    for_dest = mode == "dest"
+    fallback = -1
+    prev: list[tuple[float, int, bool]] | None = None
+    for width, extra_m in ((SNAP_CANDIDATES, SNAP_MAX_EXTRA_M), (SNAP_CANDIDATES_WIDE, SNAP_WIDE_EXTRA_M)):
+        start = 0
+        if prev is not None:
+            # The wide pass: the first pass's candidates come first again (and
+            # all failed), so start after them, scanning only inside the limit.
+            lim = math.sqrt(prev[0][0]) + extra_m * _E7_PER_M
+            if len(prev) < SNAP_CANDIDATES or math.sqrt(prev[-1][0]) > lim:
+                break
+            best = graph._shortlist(lat_e7, lon_e7, width, lim * lim * (1 + 1e-9) + 1)
+            start = len(prev)
+        else:
+            best = graph._shortlist(lat_e7, lon_e7, width, math.inf)
+        prev = best
+        if not best:
+            return -1
+        if fallback < 0:
+            fallback = best[0][1]
+        limit_r = math.sqrt(best[0][0]) + extra_m * _E7_PER_M
+        for dist, node, edgeless in best[start:]:
+            if math.sqrt(dist) > limit_r:
+                break
+            if graph._reaches_at_least(node, SNAP_MIN_REACH):
+                return node
+            if for_dest and edgeless and graph._has_drivable_incoming(node):
+                return node
+    return fallback
+
 
 @dataclass
 class RoadSegment:
@@ -528,6 +839,14 @@ class Route:
     duration_s: float
     roads: list[RoadSegment]
     polyline: list[tuple[float, float]]  # (lat, lon) vertices
+    # Graph vertices the route passes, origin_node first (not serialised).
+    node_sequence: list[int] = field(default_factory=list)
+    # Where the endpoints snapped to: the coordinates of origin_node and
+    # destination_node (origin / destination keep the request's points).
+    snapped_origin: tuple[float, float] | None = None
+    snapped_destination: tuple[float, float] | None = None
+    # Whether the graph carried turn restrictions the search obeyed.
+    turn_restrictions: bool = False
 
     def to_dict(self, *, include_polyline: bool = True) -> dict:
         d = {
@@ -546,13 +865,34 @@ class Route:
                 for r in self.roads
             ],
         }
+        if self.snapped_origin is not None:
+            d["snapped_origin"] = {"lat": round(self.snapped_origin[0], 7), "lon": round(self.snapped_origin[1], 7)}
+        if self.snapped_destination is not None:
+            d["snapped_destination"] = {
+                "lat": round(self.snapped_destination[0], 7),
+                "lon": round(self.snapped_destination[1], 7),
+            }
+        d["turn_restrictions"] = self.turn_restrictions
         if include_polyline:
             d["polyline"] = [[round(lat, 7), round(lon, 7)] for lat, lon in self.polyline]
         return d
 
 
+def heuristic_speed_mps(max_edge_speed_kmh: float) -> float:
+    """The A* heuristic's speed: HEURISTIC_SPEED_KMH, raised to the graph's
+    fastest (clamped) edge if that is faster, so it never over-estimates."""
+    return max(HEURISTIC_SPEED_KMH, min(float(MAX_ROUTE_SPEED_KMH), max_edge_speed_kmh)) / 3.6
+
+
 def astar(graph: Graph, origin: int, goal: int) -> Route | None:
-    """Shortest travel-time path using A* with a haversine / max-edge-speed heuristic.
+    """Fastest car route between two vertices of a monolithic graph.
+
+    A line-for-line port of streetzim's reference router
+    (``streetzim/routing/astar.find_route``): closed set, ``(f, counter,
+    node)`` heap entries, cost ``dist_m / (speed / 3.6)``, haversine
+    heuristic over :func:`heuristic_speed_mps`; edges with speed 0 or closed
+    to motor vehicles are skipped. Search state is sparse (dicts), so a short
+    route on a million-node graph allocates nothing per node.
 
     Raises ``ValueError`` ("corrupt routing graph …") when the graph's
     adjacency or edge targets point outside its own arrays.
@@ -575,52 +915,81 @@ def astar(graph: Graph, origin: int, goal: int) -> Route | None:
             duration_s=0.0,
             roads=[],
             polyline=[(graph.lat[origin], graph.lon[origin])],
+            node_sequence=[origin],
         )
 
-    goal_lat = graph.lat[goal]
-    goal_lon = graph.lon[goal]
-    # Admissible ceiling: no edge in this graph is faster than max_speed_kmh.
-    speed_ceiling_mps = min(MAX_ROUTE_SPEED_KMH, graph.max_speed_kmh) / 3.6
-
-    def h(node: int) -> float:
-        return haversine_m(graph.lat[node], graph.lon[node], goal_lat, goal_lon) / speed_ceiling_mps
-
-    came_from: dict[int, tuple[int, int]] = {}  # node -> (prev, edge_idx)
-    g_score: dict[int, float] = {origin: 0.0}
-    open_heap: list[tuple[float, int, int, float]] = []
-    heapq.heappush(open_heap, (h(origin), 0, origin, 0.0))
-    counter = 1
-
+    lats = graph.lat
+    lons = graph.lon
+    end_lat = lats[goal]
+    end_lon = lons[goal]
+    heur_mps = heuristic_speed_mps(graph.max_speed_kmh)
     adj = graph.adj_offsets
     targets = graph.edge_targets
     dists = graph.edge_dist_m
     speeds = graph.edge_speed_kmh
+    flags = graph.edge_flags
+    if len(flags) != num_edges:
+        flags = bytes(num_edges)
+    max_speed = MAX_ROUTE_SPEED_KMH
 
-    while open_heap:
-        _, _, current, cur_g = heapq.heappop(open_heap)
-        if cur_g > g_score.get(current, math.inf):
-            continue  # stale entry — a better path to ``current`` was pushed later.
+    inf = math.inf
+    gscore: dict[int, float] = {origin: 0.0}
+    came_from: dict[int, tuple[int, int]] = {}  # node -> (prev, edge_idx)
+    closed: set[int] = set()
+    h0 = haversine_m(lats[origin], lons[origin], end_lat, end_lon) / heur_mps
+    counter = 0
+    heap: list[tuple[float, int, int]] = [(h0, counter, origin)]
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+    _sin = math.sin
+    _cos = math.cos
+    _atan2 = math.atan2
+    _sqrt = math.sqrt
+    _radians = math.radians
+    _cos_end_lat = math.cos(math.radians(end_lat))
+    _r_earth_2 = EARTH_R_M * 2.0
+
+    while heap:
+        _, _, current = heappop(heap)
         if current == goal:
-            return _reconstruct_route(graph, origin, goal, came_from)
+            break
+        if current in closed:
+            continue
+        closed.add(current)
+        current_g = gscore[current]
         start, end = adj[current], adj[current + 1]
         if start > end or end > num_edges:
             # Graph.parse validates this table; a Graph assembled any other
             # way must still fail as a corrupt graph, not an IndexError.
             raise ValueError(f"corrupt routing graph: adjacency of node {current} is [{start}, {end})")
         for e in range(start, end):
-            # Never divide by zero; clamp tagging errors like the Swift router.
-            speed = min(MAX_ROUTE_SPEED_KMH, speeds[e] or 1)
-            cost = dists[e] * 3.6 / speed
-            neigh = targets[e]
-            if neigh >= num_nodes:
-                raise ValueError(f"corrupt routing graph: edge {e} targets missing node {neigh}")
-            tentative = cur_g + cost
-            if tentative < g_score.get(neigh, math.inf):
-                g_score[neigh] = tentative
-                came_from[neigh] = (current, e)
-                heapq.heappush(open_heap, (tentative + h(neigh), counter, neigh, tentative))
+            target = targets[e]
+            if target >= num_nodes:
+                raise ValueError(f"corrupt routing graph: edge {e} targets missing node {target}")
+            if target in closed:
+                continue
+            speed = speeds[e]
+            if speed == 0 or flags[e] & EDGE_NO_MOTOR:
+                continue
+            cost = dists[e] / (min(speed, max_speed) / 3.6)
+            new_g = current_g + cost
+            if new_g < gscore.get(target, inf):
+                gscore[target] = new_g
+                came_from[target] = (current, e)
+                t_lat = lats[target]
+                # Inlined haversine, in the reference router's exact form.
+                dlat = _radians(end_lat - t_lat)
+                dlon = _radians(end_lon - lons[target])
+                shd = _sin(dlat * 0.5)
+                shdlon = _sin(dlon * 0.5)
+                a = shd * shd + _cos(_radians(t_lat)) * _cos_end_lat * shdlon * shdlon
+                h = _r_earth_2 * _atan2(_sqrt(a), _sqrt(1 - a)) / heur_mps
                 counter += 1
-    return None
+                heappush(heap, (new_g + h, counter, target))
+
+    if goal not in gscore:
+        return None
+    return _reconstruct_route(graph, origin, goal, came_from, gscore[goal])
 
 
 def _reconstruct_route(
@@ -628,6 +997,7 @@ def _reconstruct_route(
     origin: int,
     goal: int,
     came_from: dict[int, tuple[int, int]],
+    total_s: float,
 ) -> Route:
     # Walk back: collect (prev_node, edge_idx, this_node) in reverse.
     rev: list[tuple[int, int, int]] = []
@@ -641,32 +1011,32 @@ def _reconstruct_route(
     polyline: list[tuple[float, float]] = [(graph.lat[origin], graph.lon[origin])]
     roads: list[RoadSegment] = []
     total_m = 0.0
-    total_s = 0.0
+    flags = graph.edge_flags if len(graph.edge_flags) == len(graph.edge_targets) else None
 
     for prev, edge, this in rev:
         dist_m = graph.edge_dist_m[edge]
-        speed = min(MAX_ROUTE_SPEED_KMH, graph.edge_speed_kmh[edge] or 1)
-        dur_s = dist_m * 3.6 / speed
+        dur_s = dist_m / (min(MAX_ROUTE_SPEED_KMH, graph.edge_speed_kmh[edge]) / 3.6)
         total_m += dist_m
-        total_s += dur_s
 
         gi = graph.edge_geom_idx[edge]
         if gi >= 0 and gi < len(graph.geoms) and graph.geoms[gi]:
             pts = graph.geoms[gi]  # flat lat, lon, lat, lon ...
             n_pts = len(pts) // 2
-            prev_pt = (graph.lat[prev], graph.lon[prev])
-            # Polylines are stored in forward-edge direction; reverse if this edge
-            # goes the other way (endpoint test on the first/last point).
-            if _dist2((pts[0], pts[1]), prev_pt) > _dist2((pts[-2], pts[-1]), prev_pt):
-                order = range(n_pts - 2, -1, -1)
+            if graph.has_class_access and flags is not None:
+                # streetzim stores each direction's geometry in that direction
+                # (interior points only); bit 11 marks the one exception.
+                backwards = bool(flags[edge] & EDGE_REVERSED_GEOM)
+                order = range(n_pts - 1, -1, -1) if backwards else range(n_pts)
             else:
-                order = range(1, n_pts)
-            # Both ranges drop the vertex that duplicates the run so far, matching
-            # the old ``pts[1:]`` / ``list(reversed(pts))[1:]``; a 1-point polyline
-            # yields an empty range either way.
-            polyline.extend((pts[2 * k], pts[2 * k + 1]) for k in order)
-        else:
-            polyline.append((graph.lat[this], graph.lon[this]))
+                prev_pt = (graph.lat[prev], graph.lon[prev])
+                # Older builds stored a polyline in forward-edge direction;
+                # reverse it when this edge goes the other way (endpoint test).
+                if _dist2((pts[0], pts[1]), prev_pt) > _dist2((pts[-2], pts[-1]), prev_pt):
+                    order = range(n_pts - 1, -1, -1)
+                else:
+                    order = range(n_pts)
+            polyline.extend((pts[2 * k], wrap_lon(pts[2 * k + 1])) for k in order)
+        polyline.append((graph.lat[this], graph.lon[this]))
 
         name = graph.name(graph.edge_name_idx[edge])
         if roads and roads[-1].name == name:
@@ -683,8 +1053,18 @@ def _reconstruct_route(
         distance_m=total_m,
         duration_s=total_s,
         roads=roads,
-        polyline=polyline,
+        polyline=dedupe_polyline(polyline),
+        node_sequence=[origin] + [this for _prev, _edge, this in rev],
     )
+
+
+def dedupe_polyline(polyline: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Drop consecutive repeats (a geometry that also lists the edge's ends)."""
+    out: list[tuple[float, float]] = []
+    for pt in polyline:
+        if not out or out[-1] != pt:
+            out.append(pt)
+    return out
 
 
 def _dist2(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -692,10 +1072,20 @@ def _dist2(a: tuple[float, float], b: tuple[float, float]) -> float:
 
 
 class RouterCache:
-    """Lazily decodes and caches the Graph for each streetzim ZIM."""
+    """Lazily decodes and caches the routing graph for each streetzim ZIM.
 
-    def __init__(self) -> None:
-        self._graphs: dict[str, Graph] = {}
+    A ZIM with the spatial layout (``routing-data/graph-cells-index.bin``,
+    what streetzim's production builds ship, and the only layout carrying
+    turn restrictions) gets a :class:`mcpzim.spatial.SpatialGraph`, which
+    keeps only the index resident and reads cells as routes reach them —
+    as streetzim's viewer probes the spatial index first. Otherwise, or when
+    the index is a legacy version this server can't read and a monolithic
+    graph is also present, the monolithic :class:`Graph`.
+    """
+
+    def __init__(self, *, cell_cache_bytes: int | None = None) -> None:
+        self._graphs: dict[str, object] = {}
+        self._cell_cache_bytes = cell_cache_bytes
         # Graphs that failed to load. Without this, every route request —
         # and, with several maps loaded, every request that falls through to
         # this map — re-read (up to 4 GB, with a sha256), re-parsed and
@@ -703,7 +1093,8 @@ class RouterCache:
         self._failures: dict[str, ValueError] = {}
         self._lock = threading.Lock()
 
-    def graph_for(self, zim: OpenZim) -> Graph:
+    def graph_for(self, zim: OpenZim):
+        """The zim's :class:`Graph` or :class:`mcpzim.spatial.SpatialGraph`."""
         key = str(zim.path.resolve())
         with self._lock:
             g = self._graphs.get(key)
@@ -721,8 +1112,37 @@ class RouterCache:
                 self._failures[key] = exc
             raise
 
-    def _load(self, zim: OpenZim, key: str) -> Graph:
-        blob = _read_graph_bin(zim)
+    def _load(self, zim: OpenZim, key: str):
+        spatial_error: ValueError | None = None
+        index = _read_entry(zim, CELLS_INDEX_PATH) if getattr(zim, "archive", None) is not None else None
+        if index is not None:
+            from .spatial import SpatialGraph, cell_path
+
+            try:
+                sg = SpatialGraph(
+                    index,
+                    lambda cid: _read_entry(zim, cell_path(cid)),
+                    name=zim.path.name,
+                    max_resident_bytes=self._cell_cache_bytes,
+                )
+            except (struct.error, IndexError, ValueError) as exc:
+                spatial_error = ValueError(f"unusable spatial routing index in {zim.path.name}: {exc}")
+                log.warning("%s; trying a monolithic graph", spatial_error)
+            else:
+                del index
+                with self._lock:
+                    g = self._graphs.setdefault(key, sg)
+                log.info(
+                    "opened spatial routing graph in %s: %d nodes, %d edges, %d cells",
+                    zim.path.name, sg.num_nodes, sg.num_edges, sg.num_cells,
+                )
+                return g
+        try:
+            blob = _read_graph_bin(zim)
+        except NoRouteDataError:
+            if spatial_error is not None:
+                raise spatial_error from None
+            raise
         geoms_blob = None
         if _szrg_version(blob) == 5:
             try:
@@ -823,6 +1243,10 @@ def _read_routing_blob(zim: OpenZim, primary: str, manifest_path: str):
     return reassemble_chunked(manifest, lambda name: _read_entry(zim, directory + name))
 
 
+class NoRouteDataError(ValueError):
+    """The ZIM carries no routing graph this server can read."""
+
+
 def _read_graph_bin(zim: OpenZim):
     try:
         blob = _read_routing_blob(zim, GRAPH_PATH, GRAPH_CHUNK_MANIFEST)
@@ -831,29 +1255,34 @@ def _read_graph_bin(zim: OpenZim):
     if blob is None:
         # ValueError is what the rest of this module raises for unusable graph
         # data (see graph_for's "corrupt routing graph").
-        raise ValueError(
-            f"no route data in {zim.path.name}: neither routing-data/graph.bin nor"
-            " routing-data/graph-chunk-manifest.json is present (a graph.json-only or"
-            " spatial-only streetzim is not routable here — rebuild it with SZRG routing data)"
+        raise NoRouteDataError(
+            f"no route data in {zim.path.name}: none of routing-data/graph-cells-index.bin,"
+            " routing-data/graph.bin or routing-data/graph-chunk-manifest.json is present"
+            " (a graph.json-only streetzim is not routable here — rebuild it with streetzim's"
+            " current routing data)"
         )
     return blob
 
 
 def snap(
-    graph: Graph, endpoint: str, lat: float, lon: float, zim_name: str = "",
+    graph, endpoint: str, lat: float, lon: float, zim_name: str = "",
     max_snap_m: float = MAX_SNAP_M,
 ) -> int:
-    """Nearest graph node to (lat, lon).
+    """The graph vertex a route from (``endpoint="origin"``) or to (any other
+    endpoint name) the point (lat, lon) uses, by streetzim's snap rules
+    (:func:`snap_with_rules`). ``graph`` is a :class:`Graph` or a
+    :class:`mcpzim.spatial.SpatialGraph`.
 
-    Raises :class:`OutsideCoverageError` when that node is more than
-    ``MAX_SNAP_M`` away (or the graph has no nodes): the point is outside the
-    area the graph covers, and routing from the edge of the map would invent
-    a route the user can't drive.
+    Raises :class:`OutsideCoverageError` when that vertex is more than
+    ``max_snap_m`` away (or the graph has no vertex a car can use): the point
+    is outside the area the graph covers, and routing from the edge of the map
+    would invent a route the user can't drive.
     """
-    node = graph.nearest_node(lat, lon)
+    node = graph.snap_node(lat, lon, "origin" if endpoint == "origin" else "dest")
     if node < 0:
         raise OutsideCoverageError(endpoint, lat, lon, math.inf, zim_name)
-    snap_m = haversine_m(lat, lon, graph.lat[node], graph.lon[node])
+    nlat, nlon = graph.node_latlon(node)
+    snap_m = haversine_m(lat, lon, nlat, nlon)
     # Measured to the nearest junction: routing a point on a long rural road
     # from a far junction would report a wrong trip, so it is refused instead.
     if snap_m > max_snap_m:
@@ -863,14 +1292,16 @@ def snap(
 
 def plan_route(
     zim: OpenZim | None,
-    graph: Graph,
+    graph,
     origin_lat: float,
     origin_lon: float,
     dest_lat: float,
     dest_lon: float,
     max_snap_m: float = MAX_SNAP_M,
 ) -> Route | None:
-    """Route between two points on ``graph``.
+    """Route between two points on ``graph`` (a monolithic :class:`Graph` or
+    a :class:`mcpzim.spatial.SpatialGraph`, whose turn restrictions are
+    obeyed).
 
     Raises :class:`OutsideCoverageError` when either endpoint is further than
     ``MAX_SNAP_M`` from every road in the graph. Returns None when both are
@@ -879,9 +1310,16 @@ def plan_route(
     zim_name = zim.path.name if zim is not None else ""
     origin = snap(graph, "origin", origin_lat, origin_lon, zim_name, max_snap_m)
     goal = snap(graph, "destination", dest_lat, dest_lon, zim_name, max_snap_m)
-    route = astar(graph, origin, goal)
+    if getattr(graph, "is_spatial", False):
+        from .spatial import find_route_spatial
+
+        route = find_route_spatial(graph, origin, goal)
+    else:
+        route = astar(graph, origin, goal)
     if route is None:
         return None
+    route.snapped_origin = graph.node_latlon(origin)
+    route.snapped_destination = graph.node_latlon(goal)
     # Swap in the user's actual request coords so the response reflects them.
     route.origin = (origin_lat, origin_lon)
     route.destination = (dest_lat, dest_lon)
@@ -898,9 +1336,11 @@ __all__ = [
     "RouterCache",
     "astar",
     "haversine_m",
+    "is_no_motor",
     "plan_route",
     "reassemble_chunked",
     "snap",
+    "snap_with_rules",
 ]
 
 

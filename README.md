@@ -150,17 +150,23 @@ Only present when a streetzim ZIM with routing data is loaded:
 
 | Tool | What it does |
 | --- | --- |
-| `plan_driving_route` | A* over the streetzim routing graph. Input: two `lat/lon` pairs. Output: total distance, duration, polyline, and a road-segment list coalesced by street name. An endpoint more than 25 km from every road in the map is reported as outside its coverage instead of being snapped to the map's edge. |
+| `plan_driving_route` | A* over the streetzim routing graph, with the rules of streetzim's own viewer: footways, steps and other ways closed to cars are never driven, one-ways only one way, and the turn restrictions a spatial streetzim carries are obeyed. Input: two `lat/lon` pairs. Output: total distance, duration, polyline, a road-segment list coalesced by street name, and where each endpoint snapped to (`snapped_origin` / `snapped_destination`; `turn_restrictions` says whether restrictions applied). An endpoint snaps to a nearby junction a car can actually leave (or, for the destination, reach), not to a footpath or a pier fragment beside the road; one more than 25 km from every road in the map is reported as outside its coverage instead of being snapped to the map's edge. |
 | `geocode` | Resolve a place/address string to coordinates using streetzim's prefix-chunked search index (including hot-split `sub_chunks` and per-codepoint buckets for non-Latin names). Matching ignores case and accents. |
 | `route_from_places` | Convenience: geocode both endpoints then plan a route. |
 
 With several streetzims loaded and no `zim` argument, these tools try each
 map in scan order and use the first one that covers the request.
 
-Edge cost matches streetzim's JS viewer: `edge_cost = distance_m /
-(speed_kmh / 3.6)`. The A* heuristic is `haversine / (max_edge_speed / 3.6)`,
-which stays admissible on graphs with motorway edges above 100 km/h, so routes
-are optimal for that cost.
+Routing is a port of streetzim's reference router
+(`streetzim/routing/astar.py` and `spatial_astar.py`, which its viewer
+mirrors) and is checked against it differentially on graphs built by
+streetzim's current builder (`tests/test_streetzim_parity.py`, fixtures in
+`tests/fixtures/streetzim/`): same snapped junctions, same node sequences,
+same durations. Edge cost is `distance_m / (speed_kmh / 3.6)`; the A*
+heuristic is `haversine / (100 km/h)`, the fastest speed streetzim assigns
+(raised for a graph that claims faster edges), so routes are optimal for
+that cost. On spatial streetzims a U-turn costs 45 s in the search (not in
+the reported duration) unless it is the only way on, as in the viewer.
 
 ## Supported ZIMs
 
@@ -172,14 +178,26 @@ inside the archive. Out of the box:
   `wikipedia`).
 - **mdwiki** — `mdwiki_*.zim` from the WikiProjectMed Foundation
   (tagged `mdwiki` / `medical`).
-- **streetzim** — detected by the presence of `routing-data/graph.bin`,
+- **streetzim** — detected by the presence of
+  `routing-data/graph-cells-index.bin`, `routing-data/graph.bin`,
   `routing-data/graph-chunk-manifest.json` or `map-config.json` inside the
-  archive. The routing tools need an SZRG v2–v5 graph, either as
-  `graph.bin` or split into chunks listed by `graph-chunk-manifest.json`
-  (v5's `graph-geoms.bin` companion is optional; without it route polylines
-  follow node coordinates). A streetzim carrying only the legacy
-  `graph.json` or the spatial cell layout is still classified as a
-  streetzim, but this server offers no routing or geocode tools for it.
+  archive. The routing tools read either layout streetzim writes:
+  - the **spatial cell layout** (SZCI v3 index + SZRC v2 cells,
+    `graph-cell-NNNNN.bin`), which country-sized streetzims ship and which
+    alone carries turn restrictions. Only the index stays in memory; cells
+    are read from the ZIM as a route reaches them and kept in a bounded
+    (128 MB) least-recently-used cache. When a ZIM has both layouts the
+    spatial one is used, as in streetzim's viewer;
+  - a **monolithic SZRG v2–v5 graph**, as `graph.bin` or split into chunks
+    listed by `graph-chunk-manifest.json` (v5's `graph-geoms.bin` companion
+    is optional; without it route polylines follow node coordinates). It
+    carries no turn restrictions.
+
+  The legacy spatial layouts (SZCI v1/v2, SZRC v1, from before June 2026)
+  are not read: such a ZIM routes on its `graph.bin` if it has one, and
+  otherwise the route tools report the layout as unsupported. A streetzim
+  carrying only the legacy `graph.json` is still classified as a streetzim,
+  but this server offers no routing or geocode tools for it.
 - **generic** — anything else (a `*.zim` still gets served; only the
   `ZimKind.GENERIC` default toolset applies).
 
@@ -243,8 +261,10 @@ pytest
 ```
 
 Tests do not require any real ZIM files; the routing tests build a tiny SZRG v2
-graph in-memory using `mcpzim.routing.encode_graph_v2`, and the library tests
-exercise the classifier directly.
+graph in-memory using `mcpzim.routing.encode_graph_v2`, the library tests
+exercise the classifier directly, and the streetzim parity tests replay small
+graphs built by streetzim's own builder, with its reference router's answers
+(`tests/fixtures/streetzim/README.md` says how to regenerate them).
 
 ## License
 
