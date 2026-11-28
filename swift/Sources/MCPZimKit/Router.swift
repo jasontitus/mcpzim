@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
-// A* driving-time router for streetzim graphs. Cost and heuristic exactly
-// mirror streetzim's JS viewer (resources/viewer/index.html `findRoute`) so
-// results match the on-device map UI byte-for-byte.
+// A* driving-time router for streetzim graphs. Edge cost matches streetzim's
+// JS viewer (resources/viewer/index.html `findRoute`); the monolithic
+// router's heuristic ceiling is the graph's fastest edge (clamped to
+// `maxRouteSpeedKmh`) rather than the viewer's fixed 100 km/h, which is
+// inadmissible on motorway graphs. The spatial router mirrors the viewer.
 
 import Foundation
 
@@ -41,6 +43,16 @@ public struct Route: Sendable {
 /// - Cost of a single edge (seconds) = `distance_m / (speed_kmh / 3.6)`.
 /// - Admissible heuristic assumes no road is faster than the graph's true
 ///   max edge speed, giving `haversine / (max/3.6)`.
+/// Fastest speed a route assumes on any edge. Real motorway limits top out
+/// around 130–140 km/h; anything above is a tagging error.
+let maxRouteSpeedKmh = 140.0
+
+/// Edge speed as routed: at least 1 km/h (0 means unknown), at most
+/// `maxRouteSpeedKmh`.
+@inline(__always) func routeSpeedKmh(_ raw: UInt8) -> Double {
+    min(maxRouteSpeedKmh, max(1.0, Double(raw)))
+}
+
 public func aStar(graph: SZRGGraph, origin: Int, goal: Int) -> Route? {
     guard !Task.isCancelled, origin >= 0, goal >= 0,
           origin < graph.numNodes, goal < graph.numNodes else { return nil }
@@ -60,11 +72,13 @@ public func aStar(graph: SZRGGraph, origin: Int, goal: Int) -> Route? {
     let goalLat = graph.lat[goal]
     let goalLon = graph.lon[goal]
     // Tighter ceiling on slow (city) graphs = stronger h = fewer pops;
-    // admissible because no edge is faster than the graph max. Do NOT cap
-    // this at a "typical" top speed: with 110–130 km/h motorway edges a
-    // 100 km/h ceiling overestimates the remaining time, and A* then
-    // returns the slower direct road instead of the motorway.
-    let speedCeilingMps = max(1.0, graph.maxSpeedKmh) / 3.6
+    // admissible because no edge is faster than the ceiling. Capping the
+    // heuristic at 100 km/h while edges ran at 110–130 overestimated the
+    // remaining time and returned the slower direct road instead of the
+    // motorway. Edge speeds are clamped to `maxRouteSpeedKmh` instead (in
+    // cost AND heuristic, so it stays admissible): one mis-tagged 255 km/h
+    // edge anywhere in a country must not weaken every search.
+    let speedCeilingMps = min(maxRouteSpeedKmh, max(1.0, graph.maxSpeedKmh)) / 3.6
 
     func heuristic(_ node: Int) -> Double {
         haversineMeters(graph.lat[node], graph.lon[node], goalLat, goalLon) / speedCeilingMps
@@ -108,7 +122,7 @@ public func aStar(graph: SZRGGraph, origin: Int, goal: Int) -> Route? {
             let target = Int(graph.edgeTargets[e])
             if target >= graph.numNodes { continue }
             let dist = graph.edgeDistMeters[e]
-            let speed = max(1.0, Double(graph.edgeSpeedKmh[e]))
+            let speed = routeSpeedKmh(graph.edgeSpeedKmh[e])
             let edgeCost = dist * 3.6 / speed
             let tentative = curG + edgeCost
             if tentative < gScore[target] {
@@ -148,7 +162,7 @@ private func reconstructRoute(
 
     for step in reversed {
         let dist = graph.edgeDistMeters[step.edge]
-        let speed = max(1.0, Double(graph.edgeSpeedKmh[step.edge]))
+        let speed = routeSpeedKmh(graph.edgeSpeedKmh[step.edge])
         let seconds = dist * 3.6 / speed
         totalMeters += dist
         totalSeconds += seconds

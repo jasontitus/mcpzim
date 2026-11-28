@@ -47,10 +47,10 @@ def test_prefix_non_ascii_lead_buckets_by_codepoint():
 
 
 def test_prefix_is_codepoint_based_not_grapheme_based():
-    # "İ".lower() is "i" + U+0307 and decomposed "é" is "e" + U+0301: the
-    # first codepoint is ASCII, so these key like their base letter.
+    # "İ".lower() is "i" + U+0307 (no precomposed form): keys as "i_".
+    # Decomposed "é" (e + U+0301) is precomposed first and keys like "é".
     assert normalize_prefix("İstanbul") == "i_"
-    assert normalize_prefix("école") == "e_"
+    assert normalize_prefix("e\u0301cole") == "ue9"
 
 
 def test_fold_ignores_case_and_diacritics():
@@ -218,3 +218,10 @@ def test_search_ranking_is_deterministic_and_respects_limit_and_kinds():
 def test_search_empty_query(query):
     zim = _zim({"search-data/manifest.json": {"chunks": {}}})
     assert Geocoder().search(zim, query) == []
+
+
+def test_decomposed_input_keys_like_the_precomposed_name():
+    from mcpzim.geocode import normalize_prefix
+
+    assert normalize_prefix("Ae\u0301roport") == normalize_prefix("Aéroport") == "a_"
+    assert normalize_prefix("e\u0301cole") == normalize_prefix("école") == "ue9"

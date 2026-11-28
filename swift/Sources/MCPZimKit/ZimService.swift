@@ -360,50 +360,63 @@ public actor DefaultZimService: ZimService {
         let variants = Self.queryVariants(of: query)
         let keywordQuery = Self.keywordCore(of: query)
         let overfetch = max(limit * 2, 10)
-        // Collect up to `limit` candidates per archive, then interleave.
-        // Filling sequentially let whichever archive the directory listing
-        // returned first take every slot (its title pass alone over-fetches
-        // past `limit`), so with Wikipedia + mdwiki loaded only one of them
-        // was ever searched. Snippets are rendered only for the hits kept.
+        // Interleave across archives, in tiers. Filling sequentially let
+        // whichever archive the directory listing returned first take every
+        // slot, so with Wikipedia + mdwiki loaded only one was searched.
+        // But a second archive's full-text body hits must not outrank the
+        // first archive's title hits, so:
+        //   1. title hits of every article archive, round-robin;
+        //   2. full-text hits, round-robin — only searched if tier 1 left
+        //      slots open (the early exit of perf fix B8);
+        //   3. map archives, only if slots remain after the article ones.
+        // Snippets are rendered only for the hits kept.
         typealias Candidate = (zim: String, reader: ZimReader, path: String, title: String)
-        var perArchive: [(isStreetzim: Bool, hits: [Candidate])] = []
-        for pair in readers {
-            if let wanted = kind, pair.reader.kind != wanted { continue }
-            var hits: [Candidate] = []
-            var seen = Set<String>()
-            func take(_ batch: [(path: String, title: String)]) {
-                for h in batch {
-                    if hits.count >= limit { return }
-                    if Self.isNoisePath(h.path) || !seen.insert(h.path).inserted { continue }
-                    hits.append((pair.name, pair.reader, h.path, h.title))
-                }
-            }
-            take(((try? pair.reader.searchTitles(query: keywordQuery, limit: overfetch)) ?? [])
-                .map { ($0.path, $0.title) })
-            for variant in variants where hits.count < limit {
-                take(((try? pair.reader.search(query: variant, limit: overfetch)) ?? [])
-                    .map { ($0.path, $0.title) })
-            }
-            if !hits.isEmpty {
-                perArchive.append((pair.reader.kind == .streetzim, hits))
-            }
-        }
-        // Article archives share the slots round-robin; a map archive's
-        // title hits only fill whatever is left.
+        let eligible = readers.filter { kind == nil || $0.reader.kind == kind }
+        let articleArchives = eligible.filter { $0.reader.kind != .streetzim }
+        let mapArchives = eligible.filter { $0.reader.kind == .streetzim }
+        var seen = Set<String>()
         var picked: [Candidate] = []
-        let articleLists = perArchive.filter { !$0.isStreetzim }.map(\.hits)
-        var round = 0
-        while picked.count < limit {
-            var took = false
-            for list in articleLists where round < list.count {
-                picked.append(list[round]); took = true
-                if picked.count >= limit { break }
+
+        func hits(_ pair: (name: String, reader: ZimReader), _ batch: [ZimSearchHit]) -> [Candidate] {
+            batch.compactMap { h in
+                guard !Self.isNoisePath(h.path),
+                      !seen.contains("\(pair.name)\t\(h.path)") else { return nil }
+                return (pair.name, pair.reader, h.path, h.title)
             }
-            if !took { break }
-            round += 1
         }
-        for list in perArchive where list.isStreetzim {
-            for hit in list.hits where picked.count < limit { picked.append(hit) }
+        func roundRobin(_ lists: [[Candidate]]) {
+            var round = 0
+            while picked.count < limit {
+                var took = false
+                for list in lists where round < list.count {
+                    let c = list[round]
+                    if seen.insert("\(c.zim)\t\(c.path)").inserted {
+                        picked.append(c)
+                        if picked.count >= limit { return }
+                    }
+                    took = true
+                }
+                if !took { return }
+                round += 1
+            }
+        }
+        func titleTier(_ archives: [(name: String, reader: ZimReader)]) {
+            roundRobin(archives.map { pair in
+                hits(pair, (try? pair.reader.searchTitles(query: keywordQuery, limit: overfetch)) ?? [])
+            })
+        }
+        func fullTextTier(_ archives: [(name: String, reader: ZimReader)]) {
+            for variant in variants where picked.count < limit {
+                roundRobin(archives.map { pair in
+                    hits(pair, (try? pair.reader.search(query: variant, limit: overfetch)) ?? [])
+                })
+            }
+        }
+        titleTier(articleArchives)
+        if picked.count < limit { fullTextTier(articleArchives) }
+        if picked.count < limit, !mapArchives.isEmpty {
+            titleTier(mapArchives)
+            if picked.count < limit { fullTextTier(mapArchives) }
         }
         return picked.map { c in
             SearchHitResult(
@@ -831,6 +844,13 @@ public actor DefaultZimService: ZimService {
             } catch ZimServiceError.routeOutsideCoverage(let name) {
                 log("plan_driving_route: endpoints outside \(name); trying next map")
                 lastError = ZimServiceError.routeOutsideCoverage(name)
+            } catch ZimServiceError.noRoute where candidates.count > 1 {
+                // Both ends on this map but not connected (an island, a
+                // fragment): another covering map may still join them.
+                log("plan_driving_route: no route on \(pair.name); trying next map")
+                if case ZimServiceError.routeOutsideCoverage = lastError {} else {
+                    lastError = ZimServiceError.noRoute
+                }
             }
         }
         throw lastError
@@ -848,8 +868,20 @@ public actor DefaultZimService: ZimService {
         }
         var covering: [(name: String, reader: ZimReader)] = []
         var unknown: [(name: String, reader: ZimReader)] = []
+        // Pad each bbox by the snap tolerance: a user just past a map's edge
+        // (a border, a bridge, a ferry queue) is still routable on it, as
+        // the snap check would accept, and a tight bbox must not refuse them.
+        func padded(_ box: (minLat: Double, minLon: Double, maxLat: Double, maxLon: Double))
+            -> (minLat: Double, minLon: Double, maxLat: Double, maxLon: Double)
+        {
+            let dLat = Self.maxRouteSnapMeters / 111_000
+            let midLat = (box.minLat + box.maxLat) / 2
+            let dLon = dLat / max(0.01, cos(min(89, abs(midLat)) * .pi / 180))
+            return (box.minLat - dLat, box.minLon - dLon, box.maxLat + dLat, box.maxLon + dLon)
+        }
         for pair in all {
-            guard let box = loadBBox(pair: pair) else { unknown.append(pair); continue }
+            guard let raw = loadBBox(pair: pair) else { unknown.append(pair); continue }
+            let box = padded(raw)
             if bboxContains(box, lat: req.originLat, lon: req.originLon),
                bboxContains(box, lat: req.destLat, lon: req.destLon) {
                 covering.append(pair)
@@ -862,10 +894,19 @@ public actor DefaultZimService: ZimService {
         _ req: RouteRequest, on pair: (name: String, reader: ZimReader)
     ) async throws -> Route {
         func checkSnap(origin o: (lat: Double, lon: Double),
-                       destination d: (lat: Double, lon: Double)) throws {
+                       destination d: (lat: Double, lon: Double),
+                       nearRoad: ((Double, Double) -> Bool)? = nil) throws {
+            // Nodes sit only at junctions; on a remote highway the nearest
+            // junction can be far while the road itself passes right by.
+            // When the junction is too far, accept a point within the
+            // tolerance of an edge's straight segment (where available).
+            func covered(_ lat: Double, _ lon: Double, gap: Double) -> Bool {
+                gap <= Self.maxRouteSnapMeters || (nearRoad?(lat, lon) ?? false)
+            }
             let originGap = haversineMeters(req.originLat, req.originLon, o.lat, o.lon)
             let destGap = haversineMeters(req.destLat, req.destLon, d.lat, d.lon)
-            guard originGap <= Self.maxRouteSnapMeters, destGap <= Self.maxRouteSnapMeters else {
+            guard covered(req.originLat, req.originLon, gap: originGap),
+                  covered(req.destLat, req.destLon, gap: destGap) else {
                 log("plan_driving_route: nearest roads in \(pair.name) are \(Int(originGap)) m / \(Int(destGap)) m from the endpoints")
                 throw ZimServiceError.routeOutsideCoverage(pair.name)
             }
@@ -896,7 +937,10 @@ public actor DefaultZimService: ZimService {
         let goal = graph.nearestNode(lat: req.destLat, lon: req.destLon)
         guard origin >= 0, goal >= 0 else { throw ZimServiceError.noRoute }
         try checkSnap(origin: (graph.lat[origin], graph.lon[origin]),
-                      destination: (graph.lat[goal], graph.lon[goal]))
+                      destination: (graph.lat[goal], graph.lon[goal]),
+                      nearRoad: { lat, lon in
+                          graph.hasEdgeSegment(within: Self.maxRouteSnapMeters, ofLat: lat, lon: lon)
+                      })
         guard let route = aStar(graph: graph, origin: origin, goal: goal) else {
             throw ZimServiceError.noRoute
         }
@@ -1048,23 +1092,12 @@ public actor DefaultZimService: ZimService {
                     }
                 }
                 // A stripped city qualifier remains a hard constraint.
-                // "Union Square, San Francisco" must not become any Union Square.
-                // A qualifier with no checkable keyword is no constraint at
-                // all, though: "Palo Alto, CA" / "Georgetown, DC" strip to a
-                // 2-letter code that `questionKeywords` drops and that record
-                // locations ("Palo Alto, California") never spell that way.
-                // Rejecting every record then made the commonest way a model
-                // names a town unresolvable.
+                // "Union Square, San Francisco" must not become any Union Square,
+                // and "Springfield, IL" must not become Springfield, Massachusetts.
                 if attempt != query {
                     let suffix = String(query.dropFirst(attempt.count))
                         .replacingOccurrences(of: #"^[,\s]*(?:in\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive])
-                    let required = ArticleHeuristics.questionKeywords(suffix).map(Geocoder.matchKey)
-                    if !required.isEmpty {
-                        matching = matching.filter { record in
-                            let location = Geocoder.matchKey((record["l"] as? String) ?? "")
-                            return required.allSatisfy { location.contains($0) }
-                        }
-                    }
+                    matching = Self.applyQualifier(suffix, to: matching)
                 }
                 let ranked = Geocoder.rank(records: matching, query: attempt,
                                            limit: limit, kinds: filterSet)
@@ -1079,6 +1112,70 @@ public actor DefaultZimService: ZimService {
         }
         return []
     }
+
+    /// Keep only records whose location satisfies a stripped qualifier.
+    ///
+    /// Region codes ("CA", "IL", "NY", "UK", "NYC") are expanded to the names
+    /// record locations use ("California, United States"), since
+    /// `questionKeywords` drops anything shorter than three letters. A
+    /// qualifier that still yields nothing checkable is accepted only when
+    /// the candidates are unambiguous (a single location); otherwise
+    /// nothing is returned rather than the first same-named place in file
+    /// order.
+    static func applyQualifier(_ suffix: String, to records: [[String: Any]]) -> [[String: Any]] {
+        func words(_ s: String) -> [String] {
+            Geocoder.matchKey(s).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        }
+        var alternatives: [[String]] = []
+        let code = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ".", with: "").lowercased()
+        if let names = regionAbbreviations[code] {
+            alternatives += names.map(words)
+        }
+        let keywords = ArticleHeuristics.questionKeywords(suffix).map(Geocoder.matchKey)
+        if !keywords.isEmpty { alternatives.append(keywords) }
+        if alternatives.isEmpty {
+            let locations = Set(records.map { Geocoder.matchKey(($0["l"] as? String) ?? "") })
+            return locations.count <= 1 ? records : []
+        }
+        return records.filter { record in
+            let location = Geocoder.matchKey((record["l"] as? String) ?? "")
+            return alternatives.contains { alt in alt.allSatisfy { location.contains($0) } }
+        }
+    }
+
+    /// Region codes models append to place names, mapped to the spellings
+    /// streetzim record locations carry. Ambiguous codes list every reading.
+    static let regionAbbreviations: [String: [String]] = {
+        let us: [String: String] = [
+            "al": "alabama", "ak": "alaska", "az": "arizona", "ar": "arkansas", "ca": "california",
+            "co": "colorado", "ct": "connecticut", "de": "delaware", "fl": "florida", "ga": "georgia",
+            "hi": "hawaii", "id": "idaho", "il": "illinois", "in": "indiana", "ia": "iowa",
+            "ks": "kansas", "ky": "kentucky", "la": "louisiana", "me": "maine", "md": "maryland",
+            "ma": "massachusetts", "mi": "michigan", "mn": "minnesota", "ms": "mississippi",
+            "mo": "missouri", "mt": "montana", "ne": "nebraska", "nv": "nevada",
+            "nh": "new hampshire", "nj": "new jersey", "nm": "new mexico", "ny": "new york",
+            "nc": "north carolina", "nd": "north dakota", "oh": "ohio", "ok": "oklahoma",
+            "or": "oregon", "pa": "pennsylvania", "ri": "rhode island", "sc": "south carolina",
+            "sd": "south dakota", "tn": "tennessee", "tx": "texas", "ut": "utah", "vt": "vermont",
+            "va": "virginia", "wa": "washington", "wv": "west virginia", "wi": "wisconsin",
+            "wy": "wyoming", "dc": "district of columbia", "pr": "puerto rico",
+        ]
+        var map = us.mapValues { [$0] }
+        map["ca"] = ["california", "canada"]
+        map["la"] = ["louisiana", "los angeles"]
+        map["dc"] = ["district of columbia", "washington"]
+        map["nyc"] = ["new york"]
+        map["sf"] = ["san francisco"]
+        map["uk"] = ["united kingdom", "england", "scotland", "wales", "northern ireland"]
+        map["usa"] = ["united states"]
+        map["us"] = ["united states"]
+        for (code, name) in ["on": "ontario", "qc": "quebec", "bc": "british columbia",
+                             "ab": "alberta", "mb": "manitoba", "ns": "nova scotia"] {
+            map[code] = [name]
+        }
+        return map
+    }()
 
     /// Ordered set of geocoder queries to try — full query first, then
     /// progressively-stripped versions. Splits on "," (typical city /
@@ -1943,16 +2040,20 @@ public actor DefaultZimService: ZimService {
         let candidates = streetzimReaders
         guard !candidates.isEmpty else { throw ZimServiceError.noStreetzim }
         var lastError: Error?
+        var coverageError: Error?
         for pair in candidates {
             do {
                 log("trying streetzim \(pair.name) for \(origin) → \(destination)")
                 return try await resolveAndRoute(origin: origin, destination: destination, zim: pair.name)
             } catch {
+                // A map where both places resolved but the trip fell outside
+                // it says more than a later map that can't find the names.
+                if case ZimServiceError.routeOutsideCoverage = error { coverageError = error }
                 lastError = error
                 continue
             }
         }
-        throw lastError ?? ZimServiceError.noMatch("\(origin) / \(destination)")
+        throw coverageError ?? lastError ?? ZimServiceError.noMatch("\(origin) / \(destination)")
     }
 
     private func resolveAndRoute(origin: String, destination: String, zim: String) async throws

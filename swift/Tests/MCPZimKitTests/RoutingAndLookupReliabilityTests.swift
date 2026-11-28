@@ -164,8 +164,11 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
         // "İ".lowercased() is "i" + U+0307: one non-ASCII Character whose
         // first scalar is ASCII. Keying it "u69" named a bucket no writer emits.
         XCTAssertEqual(Geocoder.normalizePrefix("İstanbul"), "i_")
-        XCTAssertEqual(Geocoder.normalizePrefix("e\u{301}cole"), "e_")
-        XCTAssertEqual(Geocoder.normalizePrefix("A\u{30A}lesund"), "a_")
+        // Decomposed input keys exactly like its precomposed spelling (the
+        // folded candidate, "ec"/"al", covers accent-stripping writers).
+        XCTAssertEqual(Geocoder.normalizePrefix("e\u{301}cole"), Geocoder.normalizePrefix("école"))
+        XCTAssertEqual(Geocoder.normalizePrefix("A\u{30A}lesund"), "ue5")
+        XCTAssertEqual(Geocoder.prefixCandidates("A\u{30A}lesund"), ["ue5", "al"])
         // Unchanged behaviour.
         XCTAssertEqual(Geocoder.normalizePrefix("New York"), "ne")
         XCTAssertEqual(Geocoder.normalizePrefix("東京"), "u6771")
@@ -302,11 +305,127 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
         XCTAssertEqual(spatial.reads["routing-data/graph-cells-index.bin"] ?? 0, 0)
     }
 
+    // MARK: - Second review pass
+
+    func testRegionCodesAreAHardConstraintNotADroppedOne() async throws {
+        let reader = FixtureReader(kind: .streetzim, entries: [
+            "search-data/manifest.json": Self.json(#"{"chunks":{"sp":2,"un":2}}"#),
+            "search-data/sp.json": Self.json(#"[{"n":"Springfield","t":"place","a":42.1,"o":-72.6,"l":"Massachusetts, United States"},{"n":"Springfield","t":"place","a":39.8,"o":-89.6,"l":"Illinois, United States"}]"#),
+            "search-data/un.json": Self.json(#"[{"n":"Union Square","t":"place","a":37.788,"o":-122.407,"l":"San Francisco, California"},{"n":"Union Square","t":"place","a":40.736,"o":-73.991,"l":"New York, New York"}]"#),
+        ])
+        let svc = DefaultZimService(readers: [(name: "us.zim", reader: reader)])
+        func first(_ q: String) async throws -> Place? {
+            try await svc.geocode(query: q, limit: 1, zim: nil, kinds: nil).first
+        }
+        let il = try await first("Springfield, IL")
+        XCTAssertEqual(il?.lat, 39.8)
+        let ma = try await first("Springfield, MA")
+        XCTAssertEqual(ma?.lat, 42.1)
+        for q in ["Union Square, NY", "Union Square in NY", "Union Square, NYC"] {
+            let hit = try await first(q)
+            XCTAssertEqual(hit?.lat, 40.736, q)
+        }
+        // An uncheckable qualifier over several same-named places is
+        // ambiguous: nothing, not the first one in file order.
+        let ambiguous = try await first("Springfield, QX")
+        XCTAssertNil(ambiguous)
+    }
+
+    func testTitleHitsOutrankAnotherArchivesBodyHits() async throws {
+        final class BodyOnly: ZimReader, @unchecked Sendable {
+            var metadata: ZimMetadata { ZimMetadata(name: "med") }
+            var kind: ZimKind { .mdwiki }
+            var hasFullTextIndex: Bool { true }
+            var hasTitleIndex: Bool { true }
+            var hasRoutingData: Bool { false }
+            private(set) var fullTextCalls = 0
+            func read(path: String) throws -> ZimEntry? { nil }
+            func readMainPage() throws -> ZimEntry? { nil }
+            func searchTitles(query: String, limit: Int) throws -> [ZimSearchHit] { [] }
+            func searchFullText(query: String, limit: Int) throws -> [ZimSearchHit] {
+                fullTextCalls += 1
+                return (0..<limit).map { ZimSearchHit(path: "Unrelated_\($0)", title: "Unrelated \($0)") }
+            }
+        }
+        let wiki = FixtureReader(kind: .wikipedia, titleHits: (0..<20).map {
+            ZimSearchHit(path: "Napoleon_\($0)", title: "Napoleon \($0)")
+        })
+        let med = BodyOnly()
+        let map = FixtureReader(kind: .streetzim, titleHits: [ZimSearchHit(path: "index.html", title: "Map")])
+        let svc = DefaultZimService(readers: [
+            (name: "wiki.zim", reader: wiki), (name: "med.zim", reader: med), (name: "map.zim", reader: map),
+        ])
+        let hits = try await svc.search(query: "what is napoleon", limit: 5, kind: nil)
+        XCTAssertEqual(hits.map(\.zim), Array(repeating: "wiki.zim", count: 5))
+        // Title hits filled the page: no full-text pass, no map search.
+        XCTAssertEqual(med.fullTextCalls, 0)
+        XCTAssertEqual(map.reads.count, 0)
+    }
+
+    func testRoutedSpeedsAreClampedSoOneBadEdgeCannotDominate() throws {
+        // A 255 km/h edge is a tagging error; route time and the heuristic
+        // assume at most 140 km/h.
+        let nodes: [(Double, Double)] = [(0, 0), (0, 0.1)]
+        let graph = try SZRGGraph.parse(encodeGraphV2(nodes: nodes, edges: [(0, 1, 14_000, 255, 1)], names: ["", "Bad"]))
+        let r = try XCTUnwrap(aStar(graph: graph, origin: 0, goal: 1))
+        XCTAssertEqual(r.durationSeconds, 14_000 * 3.6 / 140, accuracy: 0.5)
+    }
+
+    func testPointJustOutsideATightBBoxStillRoutesUnpinned() async throws {
+        // bbox is the grid ±0.05°; 0.08° is outside it but within the
+        // 25 km snap tolerance of the grid's roads.
+        let svc = DefaultZimService(readers: [(name: "m.zim", reader: Self.gridMap(lat: 0, lon: 0, bbox: true))])
+        let r = try await route(svc, from: (-0.08, 0), to: (0.01, 0.01))
+        XCTAssertEqual(r.roads.map(\.name).last, "North Rd")
+    }
+
+    func testPointBesideALongRuralRoadIsCoveredByTheRoadNotTheJunctions() async throws {
+        // One 80 km edge with no interior node: its midpoint is 40 km from
+        // both junctions but on the road.
+        let nodes: [(Double, Double)] = [(0, 0), (0, 0.7194)]
+        let blob = encodeGraphV2(nodes: nodes, edges: [(0, 1, 80_000, 100, 1), (1, 0, 80_000, 100, 1)],
+                                 names: ["", "Stuart Hwy"])
+        let reader = FixtureReader(kind: .streetzim, entries: [
+            "routing-data/graph.bin": (title: "", mime: "application/octet-stream", content: blob),
+        ])
+        let svc = DefaultZimService(readers: [(name: "outback.zim", reader: reader)])
+        let r = try await route(svc, from: (0.001, 0.3597), to: (0, 0.7194))
+        XCTAssertEqual(r.roads.map(\.name), ["Stuart Hwy"])
+        // Far from the road too: still outside.
+        do {
+            _ = try await route(svc, from: (1.0, 0.3597), to: (0, 0.7194))
+            XCTFail("a point 110 km from the road was accepted")
+        } catch ZimServiceError.routeOutsideCoverage { }
+    }
+
+    func testDisconnectedOnOneMapFallsThroughToTheNext() async throws {
+        // first.zim covers both ends but has no edges joining them.
+        let nodes: [(Double, Double)] = [(10, 10), (10.01, 10.01)]
+        let island = encodeGraphV2(nodes: nodes, edges: [], names: [""])
+        let first = FixtureReader(kind: .streetzim, entries: [
+            "routing-data/graph.bin": (title: "", mime: "application/octet-stream", content: island),
+        ])
+        let svc = DefaultZimService(readers: [
+            (name: "first.zim", reader: first),
+            (name: "second.zim", reader: Self.gridMap(lat: 10, lon: 10, bbox: false)),
+        ])
+        let r = try await route(svc, from: (10, 10), to: (10.01, 10.01))
+        XCTAssertEqual(r.roads.map(\.name), ["North Rd"])
+    }
+
+    func testDecomposedInputKeysLikeThePrecomposedName() {
+        XCTAssertEqual(Geocoder.normalizePrefix("Ae\u{301}roport"), Geocoder.normalizePrefix("Aéroport"))
+        XCTAssertEqual(Geocoder.normalizePrefix("Aéroport"), "a_")
+        XCTAssertEqual(Geocoder.matchKey("東京タワー"), "東京タワー")
+    }
+
     // MARK: - Siri knowledge path
 
     func testOpeningHoursGuardOnlyCatchesOpeningHoursQuestions() {
         for live in ["Is the Louvre open?", "Are banks open on Sundays?", "Is it open right now?",
-                     "is the museum open until 9", "Is Safeway open today?"] {
+                     "is the museum open until 9", "Is Safeway open today?",
+                     "What time is the Louvre open?", "When is Safeway open?", "How late is Target open?",
+                     "Is the museum open Sunday?", "Is Walmart open 24 hours?", "is costco open christmas day"] {
             XCTAssertTrue(OfflineKnowledge.needsLiveData(live), live)
         }
         for archival in ["What is an open cluster?", "Who is the winner of the US Open?",

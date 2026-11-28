@@ -156,12 +156,14 @@ public struct OfflineKnowledge: Sendable {
     }
 
     public static func needsLiveData(_ question: String) -> Bool {
-        // "Is X open" is an opening-hours question when it is a yes/no
-        // question ending in "open" or in "open on/at/until/late/…"
-        // ("Is the Louvre open?", "Are banks open on Sundays?"). Matching
-        // "is … open" anywhere refused "What is an open cluster?" and "Who
-        // is the winner of the US Open?".
-        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s.+\sopen(?:\s+(?:on|at|until|till|late|tomorrow|this)\b.*)?\s*[?.!]*\s*$"#,
+        // Opening hours: a yes/no question whose verb is "open" ("Is the
+        // Louvre open?", "Are banks open on Sundays?", "Is Walmart open 24
+        // hours?") or a when/what-time/how-late question about it ("When is
+        // Safeway open?"). Matching "is … open" anywhere refused "What is an
+        // open cluster?" and "Who is the winner of the US Open?"; requiring
+        // "open" to come after the subject and not be followed by a noun
+        // ("open cluster", "Open Door policy") keeps those answerable.
+        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s.+\sopen\b(?!\s+(?:cluster|source|door|ocean|sea|university|championship|letter|question|secret|book|access|market|world|air|road)s?\b)|\b(?:what time|when|how late|how early|until when)\b.*\b(?:is|are|does|do)\b.+\bopen(?:s|ing)?\b"#,
                        options: .regularExpression) != nil
     }
 

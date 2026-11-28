@@ -64,8 +64,11 @@ public enum Geocoder {
         // decomposed "é" is "e" + U+0301. Keying those as "u69" / "u65"
         // names buckets no writer ever emits, so "İstanbul" could not be
         // geocoded at all.
+        // Precompose first: the writer keys precomposed text, so decomposed
+        // input ("Ae\u{301}roport") must key like "Aéroport" ("a_").
         let scalars = Array(
-            query.lowercased().replacingOccurrences(of: " ", with: "_")
+            query.precomposedStringWithCanonicalMapping.lowercased()
+                .replacingOccurrences(of: " ", with: "_")
                 .unicodeScalars.prefix(2))
         guard let s0 = scalars.first else { return "__" }
         // Non-ASCII → codepoint hex bucket (matches writer _prefix_key).
@@ -100,8 +103,17 @@ public enum Geocoder {
     /// cheap path and only pay for `lowercased()`.
     public static func matchKey(_ text: String) -> String {
         let lower = text.lowercased()
-        if lower.utf8.allSatisfy({ $0 < 0x80 }) { return lower }
+        // Only scripts with diacritics to fold pay for folding: ASCII (the
+        // bulk of every index) and e.g. CJK, Arabic or Hebrew names skip it.
+        guard lower.unicodeScalars.contains(where: Self.isFoldable) else { return lower }
         return lower.folding(options: [.diacriticInsensitive], locale: nil)
+    }
+
+    /// Latin-1 Supplement through Cyrillic Supplement, combining marks, and
+    /// Latin Extended Additional / Greek Extended.
+    @inline(__always) private static func isFoldable(_ u: Unicode.Scalar) -> Bool {
+        let v = u.value
+        return (v >= 0xC0 && v <= 0x52F) || (v >= 0x1E00 && v <= 0x1FFF)
     }
 
     /// True when two names are the same ignoring case and diacritics.

@@ -25,7 +25,7 @@ group of ZIM files available as tools to a local LLM.
 | Module | Responsibility |
 | --- | --- |
 | `SZRGGraph` | Byte-for-byte parser for streetzim's `routing-data/graph.bin` (SZRG v2). Zigzag-varint polylines, CSR adjacency, deduped name table. |
-| `Router` | A* shortest driving-time search. Same cost (`dist_m / (speed_kmh/3.6)`) and heuristic (`haversine / (100/3.6)`) as the JS viewer, so results match on-device. Outputs distance, duration, polyline, and turn-by-turn road segments. |
+| `Router` | A* shortest driving-time search. Edge cost `dist_m / (speed_kmh/3.6)` with speeds clamped to 1–140 km/h; the heuristic `haversine / (ceiling/3.6)` uses the graph's fastest (clamped) edge so it stays admissible on motorway graphs. The spatial (cell-grid) router keeps the JS viewer's 80 km/h ceiling and pop limits. Outputs distance, duration, polyline, and turn-by-turn road segments. |
 | `Geocoder` | Resolves a free-text query to lat/lon using streetzim's prefix-chunked JSON index. Prefix normalization exactly matches `_queryPlaces`. |
 | `ZimReader` | Protocol the host app implements, typically by wrapping `CoreKiwix.xcframework` (Kiwix's shipped iOS binary) in an Obj-C++ shim. Also handles type classification (wikipedia / mdwiki / streetzim / generic). |
 | `ZimService` + `DefaultZimService` | Clean in-process Swift API. Actor-based, safe to share across concurrent tool calls. |

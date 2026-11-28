@@ -62,7 +62,9 @@ def normalize_prefix(query: str) -> str:
     lowercasing (spaces become ``_``) and replaced by ``_`` if not, padded
     with ``_``.
     """
-    q = (query or "").lower().replace(" ", "_")
+    # Precompose first, like the Swift reader: decomposed input
+    # ("Ae\u0301roport") must key like "Aéroport".
+    q = unicodedata.normalize("NFC", query or "").lower().replace(" ", "_")
     if not q:
         return "__"
     if ord(q[0]) > 0x7F:
