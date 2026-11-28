@@ -1250,7 +1250,9 @@ public actor DefaultZimService: ZimService {
         // which now return the chip/category hits gathered so far (possibly
         // empty) instead of crashing the app.
         let manifest = try loadManifest(pair: pair)
-        let totalRecords = manifest.values.reduce(0, +)
+        // Saturating: a corrupt manifest count must not trap the sum, and a
+        // negative one must not hide a huge real total under the cap.
+        let totalRecords = manifest.values.reduce(0) { $0 &+ max(0, min($1, 1 << 40)) }
         if totalRecords > Self.maxFullScanRecords {
             log("nearPlaces: search-data has \(totalRecords) records (> "
                 + "\(Self.maxFullScanRecords) cap) — skipping the full scan to "
@@ -1473,7 +1475,11 @@ public actor DefaultZimService: ZimService {
                                      radiusMeters: radiusMeters)
         for rec in records {
             guard let rlat = (rec["a"] as? Double) ?? (rec["lat"] as? Double),
-                  let rlon = (rec["o"] as? Double) ?? (rec["lon"] as? Double)
+                  let rlon = (rec["o"] as? Double) ?? (rec["lon"] as? Double),
+                  // A corrupt record can pass the bbox and haversine tests
+                  // (lon + 360° wraps to "0 m away") and then trap in
+                  // summarize's Int32 narrowing. Real coordinates are bounded.
+                  (-90.0...90.0).contains(rlat), (-180.0...180.0).contains(rlon)
             else { continue }
             // A chip/category load or full search-data scan walks up to
             // `maxFullScanRecords` (500k) records for a radius of a few km,
