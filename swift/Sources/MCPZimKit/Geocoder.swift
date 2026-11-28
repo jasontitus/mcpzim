@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// Streetzim prefix-chunked JSON geocoder. Mirrors the viewer's `_queryPlaces`
-// normalization so lookups return exactly what the on-device UI would.
+// Streetzim prefix-chunked JSON geocoder. Keys, matches and ranks names the
+// way streetzim's writer and map viewer do (StreetzimSearch.swift), so lookups
+// return what the on-device map search would.
 
 import Foundation
 
@@ -46,86 +47,49 @@ public struct Place: Equatable, Sendable {
 }
 
 public enum Geocoder {
-    /// Normalize a free-text query into the chunk key used to pick a
-    /// `search-data/{prefix}.json` chunk. Must match the writer
-    /// `_prefix_key` in streetzim/create_osm_zim.py and the JS viewer
-    /// ``keyFor`` — Latin-leading queries get a 2-char ASCII-alnum
-    /// prefix, non-ASCII leading queries bucket into
-    /// ``"u" + lowercase hex of the first codepoint``.
+    /// The chunk key of `search-data/{key}.json` a name typed from its
+    /// start is filed under: the writer's `prefix_key(norm(name)[:2])`
+    /// (streetzim `cloud/search_shards.py`) and the viewer's `keyFor` —
+    /// fold first (NFKD, drop combining marks, lowercase; see
+    /// `StreetzimSearch.fold`), then `u<hex>` of a non-ASCII first code point,
+    /// else two characters of `[a-z0-9_]` (anything else, and a non-ASCII
+    /// second character, as `_`). So "École" is `ec`, "Zürich" `zu`,
+    /// "İstanbul" `is`, "أحمد" `u627` (hamza folded off), "서울" `u1109`
+    /// (Hangul decomposes to its leading jamo).
     ///
-    /// Before this split, all non-ASCII names collapsed into a single
-    /// ``__.json`` chunk — 350 MB on Japan, 230 MB on Iran — which
-    /// crashed Kiwix Desktop on "find". The non-ASCII bucket now spreads
-    /// across one chunk per distinct leading codepoint.
+    /// Every streetzim writer has keyed folded text (the legacy
+    /// `_prefix_key` folded too), so there is no raw-codepoint key to try:
+    /// the "u<hex> of the accented letter" keys this used to compute named
+    /// chunks no writer emits.
     public static func normalizePrefix(_ query: String) -> String {
-        // Work on Unicode scalars, not Characters: the writer keys on
-        // codepoints, and a grapheme cluster can be a non-ASCII Character
-        // whose FIRST scalar is ASCII — "İ".lowercased() is "i" + U+0307,
-        // decomposed "é" is "e" + U+0301. Keying those as "u69" / "u65"
-        // names buckets no writer ever emits, so "İstanbul" could not be
-        // geocoded at all.
-        // Precompose first: the writer keys precomposed text, so decomposed
-        // input ("Ae\u{301}roport") must key like "Aéroport" ("a_").
-        let scalars = Array(
-            query.precomposedStringWithCanonicalMapping.lowercased()
-                .replacingOccurrences(of: " ", with: "_")
-                .unicodeScalars.prefix(2))
-        guard let s0 = scalars.first else { return "__" }
-        // Non-ASCII → codepoint hex bucket (matches writer _prefix_key).
-        if !s0.isASCII { return "u" + String(s0.value, radix: 16) }
-        // ASCII path: [a-z0-9_] kept; anything else (incl. a non-ASCII
-        // second scalar) → '_'.
-        func asciiNorm(_ u: Unicode.Scalar) -> Character {
-            let v = u.value
-            if v == 0x5F || (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x7A) {
-                return Character(u)
-            }
-            return "_"
-        }
-        return String([asciiNorm(s0), scalars.count > 1 ? asciiNorm(scalars[1]) : "_"])
+        StreetzimSearch.wholeKey(query)
     }
 
-    /// Chunk keys worth trying for a query, most literal first. The writer
-    /// strips diacritics before keying (NFKD), so "École" is filed under
-    /// "ec" and "Zürich" under "zu" — but older builds, and scripts NFKD
-    /// leaves alone, key on the raw codepoint. Trying both spellings costs
-    /// one extra manifest lookup and makes the lookup independent of which
-    /// writer produced the ZIM.
+    /// Chunk keys worth trying for a whole query. One: the writer's key
+    /// (see `normalizePrefix`). Kept as a list for callers that iterate.
     public static func prefixCandidates(_ query: String) -> [String] {
-        let literal = normalizePrefix(query)
-        let folded = normalizePrefix(matchKey(query))
-        return literal == folded ? [literal] : [literal, folded]
+        [normalizePrefix(query)]
     }
 
-    /// Case- and diacritic-insensitive form used to compare a typed or
-    /// dictated name against record names: "Montreal" must find "Montréal",
-    /// "Zurich" "Zürich". ASCII names (the bulk of every index) take the
-    /// cheap path and only pay for `lowercased()`.
+    /// The form names and queries are compared in: the writer's fold
+    /// (`StreetzimSearch.fold`), so "Montreal" finds "Montréal", "ΑΘΗΝΑ"
+    /// "Αθήνα" and "ｶﾞｿﾘﾝ" "ガソリン" exactly as the map viewer finds them.
     public static func matchKey(_ text: String) -> String {
-        let lower = text.lowercased()
-        // Only scripts with diacritics to fold pay for folding: ASCII (the
-        // bulk of every index) and e.g. CJK, Arabic or Hebrew names skip it.
-        guard lower.unicodeScalars.contains(where: Self.isFoldable) else { return lower }
-        return lower.folding(options: [.diacriticInsensitive], locale: nil)
+        StreetzimSearch.fold(text)
     }
 
-    /// Latin-1 Supplement through Cyrillic Supplement, combining marks, and
-    /// Latin Extended Additional / Greek Extended.
-    @inline(__always) private static func isFoldable(_ u: Unicode.Scalar) -> Bool {
-        let v = u.value
-        return (v >= 0xC0 && v <= 0x52F) || (v >= 0x1E00 && v <= 0x1FFF)
-    }
-
-    /// True when two names are the same ignoring case and diacritics.
+    /// True when two names are the same once folded.
     public static func sameName(_ a: String, _ b: String) -> Bool {
         matchKey(a) == matchKey(b)
     }
 
-    /// Sub-bucket hash used when a search-data chunk was split into
-    /// `{prefix}-{hex}` sub-files during repackage. Must match the
-    /// writer (`cloud/repackage_zim._sub_bucket_for_name`) and JS
-    /// (`resources/viewer/index.html` `subBucketFor`). FNV-1a 32-bit
-    /// over the UTF-8 bytes; result mod ``nBuckets``.
+    /// Sub-bucket hash of a hash-split search leaf (`{leaf}-{hex}`): the
+    /// writer's `sub_bucket_for_name` (streetzim `cloud/search_shards.py`),
+    /// FNV-1a 32-bit over the UTF-8 bytes of the record's raw `n`, mod
+    /// ``nBuckets`` (16, one hex digit per level). A level whose names
+    /// collapsed into one bucket (>= 75 %) is split by record index instead,
+    /// so only the first level is predictable. The viewer never computes it:
+    /// it reads every leaf.
     public static func subBucketFor(name: String, nBuckets: Int = 16) -> Int {
         var h: UInt32 = 0x811C9DC5
         for b in name.utf8 {
@@ -181,68 +145,86 @@ public enum Geocoder {
         return prioritized
     }
 
-    /// Expand a query prefix through the manifest's ``sub_chunks``
-    /// dictionary. Returns a list of actual chunk prefixes to fetch.
-    /// When the query's prefix wasn't hot-split, returns a single-item
-    /// list with that prefix unchanged; when it WAS split, returns the
-    /// sub-bucket list the writer emitted (so callers fetch every
-    /// sub-file to cover all possible hits for that query).
-    public static func expandPrefix(_ prefix: String,
-                                     manifest: [String: Any]) -> [String] {
-        if let subs = (manifest["sub_chunks"] as? [String: [String]])?[prefix] {
-            return subs
+    /// `prioritizeSubChunkLeaves` for any mix of leaves: a leaf named
+    /// `{parent}-{h}...` (a hash split under a key, or under a character leaf
+    /// such as `un~n~i~o~n~p`) comes first when `h` is the bucket an exact
+    /// name hashes to at that level (`-` only ever starts a hash suffix:
+    /// keys, path tokens and ranges never contain one). Every leaf stays.
+    public static func prioritizeHashLeaves(_ leaves: [String], query: String, nBuckets: Int = 16) -> [String] {
+        guard leaves.count > 1, nBuckets > 0 else { return leaves }
+        var variants: [String] = []
+        for value in [query, query.capitalized, query.lowercased(), query.uppercased()]
+        where !value.isEmpty && !variants.contains(value) {
+            variants.append(value)
         }
-        return [prefix]
+        func firstBucket(_ leaf: String) -> Substring? {
+            guard let dash = leaf.firstIndex(of: "-") else { return nil }
+            return leaf[leaf.index(after: dash)...].split(separator: "-", maxSplits: 1).first
+        }
+        var out: [String] = []
+        var taken = Set<String>()
+        for v in variants {
+            let bucket = String(subBucketFor(name: v, nBuckets: nBuckets), radix: 16)
+            for leaf in leaves where firstBucket(leaf).map({ String($0) == bucket }) == true {
+                if taken.insert(leaf).inserted { out.append(leaf) }
+            }
+        }
+        for leaf in leaves where taken.insert(leaf).inserted { out.append(leaf) }
+        return out
     }
 
-    /// Filter a decoded `search-data/{prefix}.json` chunk for records whose
-    /// name contains `query` (case- and diacritic-insensitive). Score =
-    /// earliest match index, then shortest name, then file order — matching
-    /// the Python implementation. An empty `kinds` set means "no filter",
-    /// like `nil`; a non-positive `limit` returns nothing.
+    /// Expand a chunk key through the manifest the way the viewer does
+    /// (`expandPrefix`): the chunk itself, its `sub_chunks`, or — for the
+    /// trees old manifests shipped with an empty list — every leaf named
+    /// under `key-` / `key~`. Unknown keys expand to nothing.
+    public static func expandPrefix(_ prefix: String,
+                                     manifest: [String: Any]) -> [String] {
+        let m = StreetzimSearch.Manifest(json: manifest)
+        var seen = Set<String>()
+        var out: [String] = []
+        m.expand(prefix, seen: &seen, into: &out)
+        return out
+    }
+
+    /// Rank records for a query as the map viewer does (`_szFormsContain`
+    /// to match, `_szTextScore` to score, `scoreResults` to order; no
+    /// proximity, since there is no map view): a record matches when one of
+    /// its names (`n`, `nn`, `nl`, `ln`; an admin area also `alt` and
+    /// "<name> <type>" / "<type> of <name>", word by word) contains the
+    /// folded query; it scores +11 per query word at a word start (+1
+    /// inside one), +50 for an exact own name, +25 for a name starting with
+    /// the query, plus a type bonus (admin 25, place 20, …), a place
+    /// subtype bonus (city 200, county 80, town 30, …) and an admin_level
+    /// bonus (country 200 … ward 15). Same name at the same point counts
+    /// once, and an administrative area hides the place record at its
+    /// point. Ties keep record order. An empty `kinds` set means "no
+    /// filter", like `nil`; a non-positive `limit` returns nothing.
     public static func rank(records: [[String: Any]], query: String, limit: Int, kinds: Set<String>? = nil) -> [Place] {
-        let q = matchKey(query)
-        if q.isEmpty || limit <= 0 { return [] }
-        // Score first, build `Place`s only for the winners: a broad substring
-        // query can match thousands of records and only `limit` survive the
-        // sort — constructing a full Place (11 field extractions) per match
-        // was the bulk of the per-query allocation.
-        var scored: [(offset: Int, length: Int, index: Int)] = []
-        for (i, rec) in records.enumerated() {
-            guard let name = rec["n"] as? String, !name.isEmpty else { continue }
-            let kind = (rec["t"] as? String) ?? ""
-            if let wanted = kinds, !wanted.isEmpty, !wanted.contains(kind) { continue }
-            let lower = matchKey(name)
-            guard let range = lower.range(of: q) else { continue }
-            scored.append((
-                offset: lower.distance(from: lower.startIndex, to: range.lowerBound),
-                length: name.count,
-                index: i
-            ))
+        let q = StreetzimSearch.Query(query)
+        if q.bytes.isEmpty || limit <= 0 { return [] }
+        let filtered = records.filter { rec in
+            guard let name = rec["n"] as? String, !name.isEmpty else { return false }
+            if let wanted = kinds, !wanted.isEmpty, !wanted.contains((rec["t"] as? String) ?? "") { return false }
+            return StreetzimSearch.formsContain(rec, q)
         }
-        scored.sort { a, b in
-            if a.offset != b.offset { return a.offset < b.offset }
-            if a.length != b.length { return a.length < b.length }
-            // `sort` is not stable; without this, equal names ("Main Street"
-            // in several towns) come back in a different order run to run.
-            return a.index < b.index
-        }
-        return scored.prefix(limit).map { entry in
-            let rec = records[entry.index]
-            return Place(
-                name: (rec["n"] as? String) ?? "",
-                kind: (rec["t"] as? String) ?? "",
-                lat: (rec["a"] as? Double) ?? 0,
-                lon: (rec["o"] as? Double) ?? 0,
-                subtype: (rec["s"] as? String) ?? "",
-                location: (rec["l"] as? String) ?? "",
-                wiki: rec["w"] as? String,
-                wikidata: rec["q"] as? String,
-                website: Self.nonEmpty(rec["ws"] as? String),
-                phone: Self.nonEmpty(rec["p"] as? String),
-                brand: Self.nonEmpty(rec["brand"] as? String)
-            )
-        }
+        return StreetzimSearch.rank(filtered, q, limit: limit).map { place(filtered[$0.index]) }
+    }
+
+    /// A search record as a `Place`.
+    static func place(_ rec: [String: Any]) -> Place {
+        Place(
+            name: (rec["n"] as? String) ?? "",
+            kind: (rec["t"] as? String) ?? "",
+            lat: StreetzimSearch.doubleValue(rec["a"]) ?? 0,
+            lon: StreetzimSearch.doubleValue(rec["o"]) ?? 0,
+            subtype: (rec["s"] as? String) ?? "",
+            location: (rec["l"] as? String) ?? "",
+            wiki: rec["w"] as? String,
+            wikidata: rec["q"] as? String,
+            website: Self.nonEmpty(rec["ws"] as? String),
+            phone: Self.nonEmpty(rec["p"] as? String),
+            brand: Self.nonEmpty(rec["brand"] as? String)
+        )
     }
 
     /// Collapse an empty string to nil so optional Place fields stay nil

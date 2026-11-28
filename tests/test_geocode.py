@@ -26,9 +26,14 @@ def test_prefix_pads_short_queries():
 def test_prefix_replaces_non_alphanumeric():
     assert normalize_prefix(" x") == "_x"
     assert normalize_prefix("1-foo") == "1_"
-    # A non-ASCII SECOND character collapses to "_" (the bucket is keyed by
-    # the first one).
-    assert normalize_prefix("Zürich") == "z_"
+    # Keys are computed from the FOLDED name, as streetzim's writer keys it
+    # (cloud/search_shards.py prefix_key): "Zürich" is filed under "zu".
+    # (This pinned "z_", the key of a raw non-ASCII second character, which
+    # no writer emits.) A second character that stays non-ASCII after the
+    # fold still becomes "_".
+    assert normalize_prefix("Zürich") == "zu"
+    assert normalize_prefix("Łódź") == "u142"
+    assert normalize_prefix("Ołtarzew") == "o_"
 
 
 def test_prefix_keeps_digits_and_underscores():
@@ -43,14 +48,18 @@ def test_prefix_non_ascii_lead_buckets_by_codepoint():
     assert normalize_prefix("東京") == "u6771"
     assert normalize_prefix("Подвесной мост") == "u43f"
     assert normalize_prefix("ابوظبي") == "u627"
-    assert normalize_prefix("é1-foo") == "ue9"
+    # The fold strips the accent, so "é1-foo" keys like "e1-foo" (was "ue9").
+    assert normalize_prefix("é1-foo") == "e1"
 
 
 def test_prefix_is_codepoint_based_not_grapheme_based():
-    # "İ".lower() is "i" + U+0307 (no precomposed form): keys as "i_".
-    # Decomposed "é" (e + U+0301) is precomposed first and keys like "é".
-    assert normalize_prefix("İstanbul") == "i_"
-    assert normalize_prefix("e\u0301cole") == "ue9"
+    # The writer folds before keying: "İ" decomposes to "I" + U+0307 and the
+    # dot goes, so "İstanbul" is "is" (was "i_"); a decomposed "é" loses its
+    # accent like a precomposed one, so "e\u0301cole" is "ec" (was "ue9").
+    assert normalize_prefix("İstanbul") == "is"
+    assert normalize_prefix("e\u0301cole") == "ec"
+    # Hangul decomposes to jamo: the writer keys "서울" by its leading jamo.
+    assert normalize_prefix("서울") == "u1109"
 
 
 def test_fold_ignores_case_and_diacritics():
@@ -62,9 +71,10 @@ def test_fold_ignores_case_and_diacritics():
     assert fold("東京") == "東京"
 
 
-def test_prefix_candidates_add_the_folded_key_only_when_different():
-    assert prefix_candidates("École") == ["ue9", "ec"]
-    assert prefix_candidates("Zürich") == ["z_", "zu"]
+def test_prefix_candidates_are_the_writers_key_only():
+    # No "literal" raw-codepoint key: no streetzim writer ever emitted one.
+    assert prefix_candidates("École") == ["ec"]
+    assert prefix_candidates("Zürich") == ["zu"]
     assert prefix_candidates("New York") == ["ne"]
     assert prefix_candidates("東京") == ["u6771"]
 
@@ -201,14 +211,16 @@ def test_search_ranking_is_deterministic_and_respects_limit_and_kinds():
         }
     )
     g = Geocoder()
+    # streetzim's viewer reads addresses only for a query with a digit (the
+    # streaming filter in 300-search.js), so the address "Main St" waits for
+    # kinds=["addr"]; this used to list it second.
     assert [(p.name, p.lat) for p in g.search(zim, "main st")] == [
         ("Main St", 2.0),
-        ("Main St", 3.0),
         ("Main Street", 1.0),
         ("Old Main St", 4.0),
     ]
     assert [p.lat for p in g.search(zim, "main st", kinds=["addr"])] == [3.0]
-    assert len(g.search(zim, "main st", kinds=[])) == 4
+    assert len(g.search(zim, "main st", kinds=[])) == 3
     assert len(g.search(zim, "main st", limit=1)) == 1
     assert g.search(zim, "main st", limit=0) == []
     assert g.search(zim, "main st", limit=-3) == []
@@ -223,5 +235,7 @@ def test_search_empty_query(query):
 def test_decomposed_input_keys_like_the_precomposed_name():
     from mcpzim.geocode import normalize_prefix
 
-    assert normalize_prefix("Ae\u0301roport") == normalize_prefix("Aéroport") == "a_"
-    assert normalize_prefix("e\u0301cole") == normalize_prefix("école") == "ue9"
+    # Both spellings fold to "aeroport" / "ecole", the writer's keys (these
+    # pinned "a_" and "ue9", keys of the unfolded accent).
+    assert normalize_prefix("Ae\u0301roport") == normalize_prefix("Aéroport") == "ae"
+    assert normalize_prefix("e\u0301cole") == normalize_prefix("école") == "ec"

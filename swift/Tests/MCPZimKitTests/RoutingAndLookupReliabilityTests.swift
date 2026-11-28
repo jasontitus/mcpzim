@@ -161,26 +161,29 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
     // MARK: - Geocoder keys and matching
 
     func testPrefixKeysFollowCodepointsNotGraphemes() {
-        // "İ".lowercased() is "i" + U+0307: one non-ASCII Character whose
-        // first scalar is ASCII. Keying it "u69" named a bucket no writer emits.
-        XCTAssertEqual(Geocoder.normalizePrefix("İstanbul"), "i_")
-        // Decomposed input keys exactly like its precomposed spelling (the
-        // folded candidate, "ec"/"al", covers accent-stripping writers).
+        // streetzim's writer keys the FOLDED name (cloud/search_shards.py
+        // prefix_key: NFKD, combining marks dropped, lowercase), and so did
+        // every older writer. "İ" folds to "i", decomposed and precomposed
+        // accents both vanish. These used to pin "i_", "ue5", "ue9" and
+        // "z_": keys of the raw codepoint, which no writer emits
+        // (StreetzimSearchParityTests checks the writer's own keys).
+        XCTAssertEqual(Geocoder.normalizePrefix("İstanbul"), "is")
         XCTAssertEqual(Geocoder.normalizePrefix("e\u{301}cole"), Geocoder.normalizePrefix("école"))
-        XCTAssertEqual(Geocoder.normalizePrefix("A\u{30A}lesund"), "ue5")
-        XCTAssertEqual(Geocoder.prefixCandidates("A\u{30A}lesund"), ["ue5", "al"])
-        // Unchanged behaviour.
+        XCTAssertEqual(Geocoder.normalizePrefix("A\u{30A}lesund"), "al")
+        XCTAssertEqual(Geocoder.prefixCandidates("A\u{30A}lesund"), ["al"])
         XCTAssertEqual(Geocoder.normalizePrefix("New York"), "ne")
         XCTAssertEqual(Geocoder.normalizePrefix("東京"), "u6771")
-        XCTAssertEqual(Geocoder.normalizePrefix("École"), "ue9")
-        XCTAssertEqual(Geocoder.normalizePrefix("Zürich"), "z_")
+        XCTAssertEqual(Geocoder.normalizePrefix("École"), "ec")
+        XCTAssertEqual(Geocoder.normalizePrefix("Zürich"), "zu")
         XCTAssertEqual(Geocoder.normalizePrefix("a"), "a_")
         XCTAssertEqual(Geocoder.normalizePrefix(""), "__")
     }
 
-    func testPrefixCandidatesAddTheDiacriticFoldedKey() {
-        XCTAssertEqual(Geocoder.prefixCandidates("École"), ["ue9", "ec"])
-        XCTAssertEqual(Geocoder.prefixCandidates("Zürich"), ["z_", "zu"])
+    func testPrefixCandidatesAreTheWritersKeyOnly() {
+        // There is no second, "literal" key: the writer never keyed raw
+        // accented codepoints.
+        XCTAssertEqual(Geocoder.prefixCandidates("École"), ["ec"])
+        XCTAssertEqual(Geocoder.prefixCandidates("Zürich"), ["zu"])
         XCTAssertEqual(Geocoder.prefixCandidates("Boston"), ["bo"])
         XCTAssertEqual(Geocoder.prefixCandidates("東京"), ["u6771"])
     }
@@ -426,7 +429,9 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
 
     func testDecomposedInputKeysLikeThePrecomposedName() {
         XCTAssertEqual(Geocoder.normalizePrefix("Ae\u{301}roport"), Geocoder.normalizePrefix("Aéroport"))
-        XCTAssertEqual(Geocoder.normalizePrefix("Aéroport"), "a_")
+        // The writer files "Aéroport" under its folded start "ae" (this
+        // pinned "a_", the key of "a" + a non-ASCII second character).
+        XCTAssertEqual(Geocoder.normalizePrefix("Aéroport"), "ae")
         XCTAssertEqual(Geocoder.matchKey("東京タワー"), "東京タワー")
     }
 

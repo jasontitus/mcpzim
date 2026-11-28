@@ -14,9 +14,16 @@ enum FilteredPlaceJSON {
         }
     }
 
+    /// Records of the array whose names match `query` the way the map
+    /// viewer's streaming filter matches them (`StreetzimSearch.formsContain`).
     static func matching(_ data: Data, query: String) throws -> [[String: Any]] {
-        let q = Geocoder.matchKey(query)
-        guard !q.isEmpty else { return [] }
+        let q = StreetzimSearch.Query(query)
+        guard !q.folded.isEmpty else { return [] }
+        return try matching(data) { StreetzimSearch.formsContain($0, q) }
+    }
+
+    /// Records of the array that `keep` accepts, decoded 128 at a time.
+    static func matching(_ data: Data, where keep: ([String: Any]) -> Bool) throws -> [[String: Any]] {
         return try data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var cursor = 0
@@ -35,7 +42,7 @@ enum FilteredPlaceJSON {
                 let matches: [[String: Any]] = try autoreleasepool {
                     guard let rows = try JSONSerialization.jsonObject(with: batch) as? [[String: Any]]
                     else { throw Failure.malformed }
-                    return rows.filter { Geocoder.matchKey(($0["n"] as? String) ?? "").contains(q) }
+                    return rows.filter(keep)
                 }
                 guard result.count + matches.count <= 5_000 else { throw Failure.tooManyMatches }
                 result.append(contentsOf: matches)

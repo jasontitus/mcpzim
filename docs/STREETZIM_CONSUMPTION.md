@@ -15,11 +15,11 @@ single-process, pure Swift (no HTTP, no runtime network).
 | `routing-data/graph-geoms.bin` (**v5 only**) | `SZRGGraph.parseSZGMGeoms` | SZGM v1 companion carrying the geom_offsets + zigzag-varint polyline blob that v5 hoists out of graph.bin. Only opened when the caller asks for decoded geometries. |
 | `routing-data/graph-chunk-manifest.json` + `routing-data/graph-chunk-NNNN.bin` | `SZRGChunked.reassembleChunked` | Byte-range split of graph.bin for continent-scale ZIMs. Manifest validates schema (== 1), each chunk's declared byte count, total bytes, and sha256 of the reassembled buffer. Same layout applies to `graph-geoms-chunk-manifest.json` + `graph-geoms-chunk-NNNN.bin` for the v5 companion. `ZimService.loadGraph` tries the single-file primary first and only falls back to the chunked layout when the primary entry is missing, so old ZIMs keep working unchanged. |
 | `routing-data/graph.bin` or `routing-data/graph-chunk-manifest.json` presence | `classifyZim` (`ZimReader.swift`) | Either triggers `ZimKind.streetzim` classification. |
-| `search-data/manifest.json` | `ZimService.loadManifest` | `{"chunks": {prefix → count}}`. Used to skip prefixes that have no records when geocoding, and to enumerate chunks for `near_places`. |
-| `search-data/<prefix>.json` | `ZimService.loadChunk` | Array of place records: `[{n, t, s, l, a, o, …}, …]` (`n`ame, `t`ype, `s`ubtype, `l`ocation, `a`=lat, `o`=lon; optional `ws`/`p`/`brand`/`w`/`q`). `t` ≈ OSM top-level key (e.g. "place"), `s` ≈ more specific (e.g. "city"). |
-| `category-index/manifest.json` | `ZimService.loadCategoryManifest` | `{"total", "categories": {slug → {…}}, "chips": {id → {label, count, …}}}`. `categories` lists the light web categories shipped (place/park/water/airport/peak); `chips` lists the Find-page chips. Drives `near_places`' fast path + `categoryVocabulary()`. |
-| `category-index/chip-<id>.json` | `ZimService.loadCategoryChunk` | The web Find-page slices — one pre-filtered file per common kind (restaurants, cafes, bars, hotels, museums, landmarks, parks, libraries, health, shops, fuel). Same record shape as search-data. Source of truth: streetzim `cloud/chip_rules.py`, mirrored in `ZimService.chipsForKind`. New `--no-llm-bundle` ZIMs ship these **instead of** the old `category-index/{poi,addr,street}.json` LLM bundle. |
-| `category-index/<slug>.json` | `ZimService.loadCategoryChunk` | Per-top-level-category record arrays. New ZIMs ship the light web set (place/park/water/…). Old ZIMs additionally shipped the `poi`/`addr`/`street` "LLM bundle" — now omitted by `--no-llm-bundle`; mcpzim only reads it as a legacy fallback. |
+| `search-data/manifest.json` | `ZimService.loadManifest` → `StreetzimSearch.Manifest` (Python `SearchManifest`) | `{total, word_rule?, chunks: {leaf → count}, sub_chunks?, char_split?, char_ranges?}`. Decides which leaves a query reads ([Search contract](#search-contract-verified-against-streetzim) below), and enumerates chunks for `near_places`' full scan. |
+| `search-data/<leaf>.json` | `ZimService.loadMatchingChunk` (geocode: raw-byte LRU, decoded 128 records at a time, matches kept), `ZimService.loadChunk` (`near_places` full scan) | Array of search records `[{n, t, s, l, a, o, …}, …]` ([fields](#records)). |
+| `category-index/manifest.json` | `ZimService.loadCategoryManifest` | `{"total", "categories": {slug → count}, "category_shards"?: {slug → geo meta}, "chips": {id → {label, count, bytes, sub_chunks?, layout?, shards?}}}`. Drives `near_places`' fast path + `categoryVocabulary()`. |
+| `category-index/chip-<id>.json`, `chip-<id>-<suffix>.json` | `ZimService.categoryFiles` + `loadCategoryChunk` | The web Find-page chips, one pre-filtered list per chip (`cloud/chip_rules.py`: food, bars, hotels, museums, landmarks, parks, libraries, health, shops, fuel — `food` merged the old restaurants + cafes chips on 2026-09-16). A chip over 2 MiB is geographic shards: `sub_chunks` (suffixes `g000`…) aligned with `shards[i] = [s, w, n, e, count, bytes]` (`w > e` crosses ±180, null bbox = records without coordinates); before 2026-09-15 big chips were name-hash buckets listed in `sub_chunks`. `near_places` reads only the geo shards whose great-circle lower bound is within the radius (the viewer's `CHIP_SHARDS` bound), every bucket of a hash-split chip, or the single file. New `--no-llm-bundle` ZIMs ship these **instead of** the old `category-index/{poi,addr,street}.json` LLM bundle. |
+| `category-index/<slug>.json`, `<slug>-<suffix>.json` | `ZimService.categoryFiles` + `loadCategoryChunk` | Per-type record arrays (light web set: place/park/water/airport/peak/admin). One over 8 MB is geo-sharded like a chip, listed under `category_shards` (then `<slug>.json` does not exist). Old ZIMs also shipped the `poi`/`addr`/`street` "LLM bundle"; mcpzim reads it only as a legacy fallback. |
 | `map-config.json` (presence only) | `classifyZim` | Another classification signal for `streetzim`. We don't read contents. |
 
 ## What the tools do with that data
@@ -27,7 +27,7 @@ single-process, pure Swift (no HTTP, no runtime network).
 | Tool | streetzim pieces it touches |
 | --- | --- |
 | `plan_driving_route(origin_lat, origin_lon, dest_lat, dest_lon, zim?)` | Spatial index if present (else `graph.bin`) → snap origin/dest by streetzim's rules (below) → A* → returns distance, duration, polyline, `roads` list grouped by road name, and a simple `turn_by_turn` array of `"<road> for X km (~Y min)"` strings. |
-| `geocode(query, limit, kinds?, zim?)` | `manifest.json` + one `<prefix>.json` chunk. Ranks by `Geocoder.rank(…)` (name match quality, type priority). |
+| `geocode(query, limit, kinds?, zim?)` | `manifest.json` + the leaves the map viewer reads for the query (`StreetzimSearch.Manifest.plan`); matched and ranked as the viewer does (`StreetzimSearch.formsContain` / `textScore` / `rank`, no proximity). |
 | `route_from_places(origin, destination, zim?)` | `geocode` twice, then `plan_driving_route`. If `zim` is missing or not a loaded filename, falls through every loaded streetzim and picks the first one where both endpoints resolve — so a DC query finds the DC streetzim even with a baltics one also loaded. |
 | `near_places(lat, lon, radius_km, kinds?, limit, zim?)` | Three-layer fast path, newest first: (1) **chips** — maps each `kind` to its `category-index/chip-<id>.json` via `ZimService.chipsForKind` (the web Find-page data) and reads only those; a broad kind (`restaurant`) returns the whole chip, a niche one (`pizza`) narrows within it; (2) **light categories** — `kinds=["place"]` → `category-index/place.json`; (3) **legacy poi bundle** — only on old ZIMs that still ship `poi.json`. A generic query (no `kinds`) or a kind with no chip falls through to scanning **every** `search-data/*.json` chunk (the web search-box data) by haversine distance. So new `--no-llm-bundle` ZIMs answer "restaurants near me" from one chip file, not an O(N) scan, and never depend on the removed LLM bundle. |
 | `list_libraries` | ZIM metadata (`Name`, `Title`, `Description`, `Language`, `Creator`, `Publisher`, `Date`, `Tags`, `Counter`) + the classification bit from above. |
@@ -74,6 +74,119 @@ their generator in `swift/Tests/MCPZimKitTests/Fixtures/README.md`):
 - **Not ported:** the worker's two-pass highway-tier fallback (reached only
   after all three passes bail), its pocket re-snap, and walking / cycling
   profiles.
+
+## Search contract (verified against streetzim)
+
+Verified against streetzim `203250a` (2026-11): the writer
+(`cloud/search_shards.py`, the search passes `_search_bucket` /
+`_search_emit_chunks` in `streetzim/zim_writer.py`, `cloud/chip_shards.py`,
+`cloud/chip_rules.py`), its reader of record, the map viewer
+(`resources/viewer/src/index/300-search.js`, `230-chip-shards.js`), its docs
+(`docs/search-records.md`, `docs/search-prefix-locality.md`,
+`docs/find-chip-shards.md`) and its tests (`tests/search_*_js.test.mjs`,
+`tests/test_search_*.py`). `tests/fixtures/streetzim/search_generate.py`
+(needs a streetzim checkout; not run by the tests) regenerates the tables
+`StreetzimSearchParityTests` (Swift) and `tests/test_streetzim_search_parity.py`
+(Python) check: keys for 95 names in every script, the fold over every
+Unicode 3.2 code point, and real search-data written by streetzim's own
+passes (character, tier, range and hash leaves; a pre-2026-09-16 hash split,
+flat and tree-shaped; a word-rule-1 ZIM) with the leaves and the ranked
+results the viewer gives for 112 queries.
+
+### Records
+
+`n` name, `t` type (`place`, `poi`, `street`, `water`, `park`, `peak`,
+`airport`, `building`, `area`, `addr`, `admin`), `s` subtype, `a`/`o`
+lat/lon (5 dp), `l` location label. Optional: `nn` own-script name ("北京大学"
+beside `n` "Peking University"), `nl` English name of a build in another
+language, `ln` `{lang: name}` names in other languages (`""` means "same as
+`nn`"), `w`/`wsrc`/`q` Wikipedia/Wikidata, `ws`/`p`/`soc`/`brand`/`wd`/`cat`/
+`source` (Overture), and for `admin` records `al` (admin_level 2–10), `bb`
+(bbox), `alt` (other names), `osm`. Unknown keys are ignored. A record is
+indexed and matched under every one of its names (`record_names`: `n`, `nn`,
+`nl`, `alt`, `ln`).
+
+### Fold and keys
+
+* **Fold** (writer `norm`, viewer `SEARCH_SHARDS.fold`): NFKD, drop every code
+  point whose canonical combining class is not 0, lowercase (Python's
+  `str.lower`, including final-sigma). Not "strip every mark": Indic vowel
+  signs and Thai vowels (class 0) stay. Consequences readers must reproduce:
+  "أحمد"/"إمارة"/"آمل" fold to a bare alef (`u627`), "ガ" to "カ", "ｶﾞ" to "カ",
+  Hangul syllables to jamo ("서울" → `u1109`), "ﬁ" to "fi", "Ｔｏｋｙｏ" to
+  "tokyo", "①" to "1", "İ" to "i"; "ł", "ø", "đ", "ß" have no decomposition
+  and stay ("Lodz" does not find "Łódź" on the map either).
+* **Words** (`words(folded, rule)`): manifest `word_rule` absent = rule 1
+  (every ZIM before 2026-10): runs of letters/digits; `2`: marks continue a
+  word but never start one. Only Thai, Lao, Khmer, Myanmar, Indic, Tibetan,
+  Javanese/Balinese names differ between the rules.
+* **Keys** (`prefix_key`): `u<hex>` of a non-ASCII first code point, else
+  two characters of `[a-z0-9_]` (anything else, a non-ASCII second
+  character, or a missing one → `_`). A record is filed under the key of its
+  whole name's first two folded characters (spaces as `_`: "45 Broadway" →
+  `45`) and under the key of every word of 2+ characters, for each of its
+  names. Every writer keyed folded text (before 2026-09-03 the whole-name key
+  was taken from the raw name's first two characters, which differs only
+  for names stored decomposed), so a reader computes one key per word — no
+  "raw codepoint" candidate.
+* **Leaf names**: `{key}` (plain), `{key}-{h}…` (FNV-1a name-hash split,
+  16 buckets per level, one hex digit, up to depth 5; a level where ≥ 75 %
+  of records share a bucket is split by record index instead, so only the
+  first level is predictable — `Geocoder.subBucketFor` hashes the raw `n`),
+  `{key}~{path}~{tier}` (character paths: one token per code point after the
+  key — an ASCII character, `u<hex>`, the terminal `_e`, or a range
+  `r<lo>.<hi>` of sibling code points; a key starting with `u`, even ASCII
+  `un`, paths from the word's second code point), and hash children of
+  those (`ca~r~r~a-3`). Tiers: `c` place/airport/peak/park/water/admin,
+  `p` POI and anything else, `s` streets, `a` addresses.
+* **Manifest**: `sub_chunks[key]` is the exact leaf union of a split key
+  (older united-states/europe ZIMs shipped `[]` with the fan-out one level
+  down, reachable only by scanning names under `key-` / `key~`);
+  `char_split[key]` (no ranges) or `char_ranges[key]` (with ranges) lists the
+  declared paths.
+
+### Which leaves a query reads (viewer `getPrefixes`)
+
+For each word of the folded query (2+ code points; 2+ UTF-16 units under
+rule 1) and then for the whole folded query (whitespace as `_`): if the key
+has declared paths, the leaves of every path that is a prefix of the typed
+tokens or that they are a prefix of (range tokens match by code point), tier
+`c`, then `p`, then `s`, and `a` only when the query has an ASCII digit and
+4+ ASCII word characters; a typed path matching no declared path means no
+records. Otherwise every leaf of the key (`expandPrefix`). When the targeted
+leaves give fewer than 5 results the viewer re-reads every leaf of the same
+keys (mid-word hits).
+
+### Matching and ranking (viewer `_szFormsContain`, `_szTextScore`, `scoreResults`)
+
+A record matches when one of its folded names (`n`, `nn`, `nl`, `ln`; for
+`admin` also `alt`, "<name> <s>" and "<s> of <name>", matched word by word
+with "of/de/du/des/del/di/la/le/the" skippable) contains the folded query;
+addresses only when the query has a digit. Score: per query word +10 at a
+word start, +1; +50 when a form is the query (not for an `ln`-only name);
++25 when a form starts with it; type bonus admin 25, place 20, airport 15,
+peak/park 10, water/poi 5, building 3; place subtype city 200, county 80,
+region 60, town 30, suburb 10, village 8, neighbourhood 4; admin_level 2:
+200 … 10: 10. Same `n` at the same point counts once, and an `admin` record
+hides a non-admin record with its name and point. The viewer multiplies by a
+proximity factor; mcpzim has no map view and ranks by the text score, ties
+in reading order.
+
+### Where mcpzim deliberately differs
+
+* No proximity factor (no map centre).
+* `kinds=["addr"]` reads addresses without a digit in the query.
+* The few-results whole-prefix re-read is capped at 48 MB of leaves, and is
+  skipped for exact-name lookups (`near_named_place`), whose match is always
+  in the targeted leaves.
+* On a pre-2026-09-16 hash-split prefix a single-result lookup reads the
+  branch the exact name hashes to first and stops at the first exact match
+  (as before); reading stops early after 200 candidates outside tier `c`.
+* Not supported, as in the current viewer: one-character queries reading
+  every chunk that starts with the character; the pre-`u<hex>` layout that
+  filed every non-ASCII name under `__`; `_add_search_in_memory` ZIMs (small
+  builds and tests) that keyed `name.lower()[:2]` with non-ASCII kept
+  literally (`zü`).
 
 ## Model-facing trimming (what the LLM actually sees)
 

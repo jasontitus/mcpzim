@@ -236,8 +236,9 @@ public actor DefaultZimService: ZimService {
     private var manifests: [String: [String: Int]] = [:]
     /// zim → parsed category-index/manifest.json.
     private var categoryManifests: [String: [String: Any]] = [:]
-    /// zim → prefix → fan-out leaf chunk names (`manifest.sub_chunks`).
-    private var subChunkMaps: [String: [String: [String]]] = [:]
+    /// zim → parsed `search-data/manifest.json` (leaves, sub_chunks, char
+    /// paths, word rule), absent when the ZIM ships none.
+    private var searchManifests: [String: StreetzimSearch.Manifest] = [:]
     /// Cached streetzim bbox (minLat, minLon, maxLat, maxLon), loaded
     /// lazily from `streetzim-meta.json`. `nil` entry means "tried and
     /// the file wasn't there" — older streetzims don't ship the meta.
@@ -1022,7 +1023,7 @@ public actor DefaultZimService: ZimService {
         // add a city/state disambiguator ("Union Square, San Francisco")
         // that the streetzim's prefix index doesn't carry, but the
         // primary name ("Union Square") resolves cleanly.
-        let filterSet = kinds.map(Set.init)
+        let filterSet: Set<String>? = kinds.flatMap { $0.isEmpty ? nil : Set($0) }
         // Callers pass tool arguments through verbatim, so `query` may carry
         // stray whitespace; every "is this the full query?" test below must
         // compare against the trimmed form the variants are built from.
@@ -1031,75 +1032,49 @@ public actor DefaultZimService: ZimService {
         // huge value and a negative one makes no sense.
         let limit = max(1, min(limit, 200))
         for attempt in Self.geocodeVariants(of: query) {
-          for prefix in Geocoder.prefixCandidates(attempt) {
+            let q = StreetzimSearch.Query(attempt)
             for pair in candidates {
-                let manifest = try loadManifest(pair: pair)
-                // A prefix is either a plain chunk, a fan-out split
-                // (hot prefixes on continent-scale builds — "st" →
-                // st-0-0…; the leaf list lives in `sub_chunks`), or
-                // absent. Before 2026-07-02 the split case fell through
-                // as "absent", so EVERY name lookup against the
-                // California streetzim silently returned nothing
-                // ("How far is Stanford University?" → 'not in the
-                // loaded maps').
-                let leaves: [String]
-                let subLeaves = subChunkLeaves(pair: pair, prefix: prefix)
-                if manifest[prefix] != nil {
-                    leaves = [prefix]
-                } else if !subLeaves.isEmpty {
-                    leaves = subLeaves
-                } else if manifest.isEmpty {
-                    leaves = [prefix]   // legacy build, no manifest — try direct
+                _ = try loadManifest(pair: pair)
+                // The leaves the map viewer reads for this query
+                // (`getPrefixes`): each word's prefix and the whole query's,
+                // through the manifest's character paths and tiers when a
+                // prefix is split that way, else every leaf of the prefix
+                // (hash fan-out, recursive and tree-shaped sub_chunks). A ZIM
+                // without a manifest (legacy) is read at the key directly.
+                let plan: (leaves: [String], targeted: Bool)
+                let manifest = searchManifests[pair.name].flatMap { $0.isEmpty ? nil : $0 }
+                if let manifest {
+                    plan = manifest.plan(query: attempt)
                 } else {
-                    continue
+                    plan = ([Geocoder.normalizePrefix(attempt)], false)
                 }
-                // Sub-chunk bucketing hashes the full NAME, so a query
-                // can't route to one leaf — pre-filter each leaf by
-                // substring and rank the survivors once. Early-exit
-                // when we already hold plenty of candidates; leaves go
-                // through a raw-byte LRU and bounded decoded batches so a
-                // hot-prefix scan cannot pin whole decoded shard graphs.
-                var matching: [[String: Any]] = []
-                let q = Geocoder.matchKey(attempt)
-                let orderedLeaves = Geocoder.prioritizeSubChunkLeaves(
-                    leaves, prefix: prefix, query: attempt)
-                for (leafIndex, leaf) in orderedLeaves.enumerated() {
-                    if leaves.count == 1 {
-                        matching = try loadMatchingChunk(pair: pair, leaf: leaf, query: q)
-                    } else {
-                        // Bound decoded batches as well as draining each leaf.
-                        // Only matching records survive; the cache holds bytes.
-                        let leafMatches: [[String: Any]] = try autoreleasepool {
-                            try loadMatchingChunk(pair: pair, leaf: leaf, query: q)
-                        }
-                        matching += exactNameOnly ? leafMatches.filter {
-                            Geocoder.sameName(($0["n"] as? String) ?? "", attempt)
-                        } : leafMatches
-
-                        // For a single-result named-place lookup, an exact
-                        // case-insensitive name is globally optimal (offset 0
-                        // and the shortest possible containing string). Stop
-                        // immediately instead of reading the other 240 hot
-                        // shards. Substring queries still fan out completely.
-                        if limit == 1, attempt == query,
-                           let exact = Geocoder.rank(
-                               records: leafMatches, query: attempt,
-                               limit: 1, kinds: filterSet
-                           ).first,
-                           Geocoder.sameName(exact.name, attempt)
-                        {
-                            log("geocode exact hit in hot prefix \(prefix) after \(leafIndex + 1)/\(leaves.count) leaf/leaves")
-                            return [(exact, pair.name)]
-                        }
-                    }
-                    if !exactNameOnly, matching.count >= max(200, limit * 8), leaves.count > 1 {
-                        break
-                    }
+                guard !plan.leaves.isEmpty else { continue }
+                let read = try readSearchLeaves(
+                    pair: pair, leaves: plan.leaves, query: q, kinds: filterSet,
+                    limit: limit, exactNameOnly: exactNameOnly,
+                    exactEarlyReturn: limit == 1 && attempt == query)
+                if let exact = read.exact {
+                    log("geocode exact hit in hot prefix after \(read.leavesRead)/\(plan.leaves.count) leaf/leaves")
+                    return [(exact, pair.name)]
+                }
+                var matching = read.records
+                // The viewer reads the whole prefixes again when the targeted
+                // leaves give fewer than 5 results (mid-word hits: "Caiçara"
+                // for "car"). An exact name is always in the targeted leaves
+                // (its whole-name path), so an exact-name lookup never needs
+                // it; the re-read is byte-budgeted, as a phone cannot pay for
+                // a 2 GB hot prefix the way a desktop browser can.
+                if plan.targeted, !exactNameOnly, let manifest,
+                   StreetzimSearch.rank(matching, q, limit: 5).count < 5 {
+                    let whole = manifest.plan(query: attempt, noTargeting: true).leaves
+                    let more = try readSearchLeaves(
+                        pair: pair, leaves: whole, query: q, kinds: filterSet,
+                        limit: limit, exactNameOnly: false, exactEarlyReturn: false,
+                        byteBudget: Self.maxWholePrefixFallbackBytes)
+                    matching = more.records
                 }
                 if exactNameOnly {
-                    matching = matching.filter {
-                        Geocoder.sameName(($0["n"] as? String) ?? "", attempt)
-                    }
+                    matching = matching.filter { StreetzimSearch.hasExactName($0, q) }
                 }
                 // A stripped city qualifier remains a hard constraint.
                 // "Union Square, San Francisco" must not become any Union Square,
@@ -1109,8 +1084,7 @@ public actor DefaultZimService: ZimService {
                         .replacingOccurrences(of: #"^[,\s]*(?:in\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive])
                     matching = Self.applyQualifier(suffix, to: matching)
                 }
-                let ranked = Geocoder.rank(records: matching, query: attempt,
-                                           limit: limit, kinds: filterSet)
+                let ranked = StreetzimSearch.rank(matching, q, limit: limit).map { Geocoder.place(matching[$0.index]) }
                 if !ranked.isEmpty {
                     if attempt != query {
                         log("geocode fallback: '\(query)' → '\(attempt)' matched in \(pair.name)")
@@ -1118,9 +1092,67 @@ public actor DefaultZimService: ZimService {
                     return ranked.map { ($0, pair.name) }
                 }
             }
-          }
         }
         return []
+    }
+
+    /// Bytes of search leaves a whole-prefix re-read (`geocodeResolved`'s
+    /// few-results fallback) may load: a hot prefix on a continent is GBs.
+    static let maxWholePrefixFallbackBytes = 48 * 1024 * 1024
+
+    /// Read `leaves` in order, keeping the records the viewer's streaming
+    /// filter keeps (a name form contains the query; addresses only for a
+    /// query with a digit, or when `kinds` asks for them) and of `kinds`.
+    /// Leaves go through the raw-byte LRU and are decoded in small batches,
+    /// so no shard's object graph is retained. Stops early once plenty of
+    /// candidates are in hand, but never inside the place tier (`~c`
+    /// leaves), which the viewer reads in full because it holds the cities
+    /// its ranking lifts. `exactEarlyReturn` (a single-result lookup on a
+    /// hash-split prefix): read the branch an exact name hashes to first and
+    /// return the first exact match of `kinds` at once.
+    private func readSearchLeaves(
+        pair: (name: String, reader: ZimReader), leaves: [String],
+        query q: StreetzimSearch.Query, kinds: Set<String>?, limit: Int,
+        exactNameOnly: Bool, exactEarlyReturn: Bool, byteBudget: Int = .max
+    ) throws -> (records: [[String: Any]], exact: Place?, leavesRead: Int) {
+        let includeAddrs = q.hasDigit || (kinds?.contains("addr") ?? false)
+        // A pre-2026-09-16 hash fan-out (names `key-h-h`). A character split
+        // keeps the viewer's tier order: no reordering, no early return.
+        let hashed = leaves.contains { $0.contains("-") } && !leaves.contains { $0.contains("~") }
+        let ordered = exactEarlyReturn && hashed
+            ? Geocoder.prioritizeHashLeaves(leaves, query: q.raw) : leaves
+        let enough = max(200, limit * 8)
+        var matching: [[String: Any]] = []
+        var bytes = 0
+        var read = 0
+        for leaf in ordered {
+            guard bytes < byteBudget else {
+                log("geocode: whole-prefix re-read stopped at its \(byteBudget >> 20) MB budget after \(read) leaves")
+                break
+            }
+            let leafMatches: [[String: Any]] = try autoreleasepool {
+                try loadMatchingChunk(pair: pair, leaf: leaf, bytesRead: &bytes) { rec in
+                    let t = (rec["t"] as? String) ?? ""
+                    if !includeAddrs && t == "addr" { return false }
+                    if let kinds, !kinds.contains(t) { return false }
+                    return StreetzimSearch.formsContain(rec, q)
+                }
+            }
+            read += 1
+            matching += exactNameOnly ? leafMatches.filter { StreetzimSearch.hasExactName($0, q) } : leafMatches
+            // For a single-result named-place lookup on a hash-split prefix
+            // an exact name is as good as it gets for this leaf set: stop
+            // instead of reading the other 240 hot shards.
+            if exactEarlyReturn, hashed,
+               let hit = leafMatches.first(where: { StreetzimSearch.hasExactName($0, q) }) {
+                return ([], Geocoder.place(hit), read)
+            }
+            if !exactNameOnly, matching.count >= enough, leaves.count > 1,
+               !StreetzimSearch.Manifest.isPlaceTier(leaf) {
+                break
+            }
+        }
+        return (matching, nil, read)
     }
 
     /// Keep only records whose location satisfies a stripped qualifier.
@@ -1318,8 +1350,12 @@ public actor DefaultZimService: ZimService {
             for kind in effectiveKinds {
                 let chips = Self.chipsFor(kind)
                 guard !chips.isEmpty else { continue }
-                let niche = Self.nicheChipKinds.contains(kind)
                 for c in chips where availableChips.contains(c) {
+                    // The merged Food & Drink chip (streetzim 2026-09-16)
+                    // holds restaurants AND cafés, so every kind but "food"
+                    // itself narrows within it.
+                    let niche = Self.nicheChipKinds.contains(kind)
+                        || (c == Self.mergedFoodChip && kind != "food")
                     if niche { if chipFilter[c] == nil { chipFilter[c] = true } }
                     else { chipFilter[c] = false }
                 }
@@ -1346,14 +1382,27 @@ public actor DefaultZimService: ZimService {
                 let joined = plan.map { $0.slug }.sorted().joined(separator: ",")
                 log("nearPlaces via category-index: \(joined) in \(pair.name)")
                 for item in plan {
-                    guard let recs = loadCategoryChunk(pair: pair, slug: item.slug) else {
-                        log("nearPlaces: advertised category-index/\(item.slug) could not be read in \(pair.name)")
-                        throw ZimServiceError.placeIndexUnavailable(pair.name)
+                    // A chip or category over ~2 MiB ships as geographic
+                    // shards (`sub_chunks` + `shards` bboxes): read only the
+                    // shards the radius can reach. Older name-hash buckets
+                    // are read whole; one failed bucket counts as empty, as
+                    // in the viewer, but an index none of whose files reads
+                    // is unavailable, not empty.
+                    let files = Self.categoryFiles(manifest: catManifest, slug: item.slug,
+                                                   lat: lat, lon: lon, radiusKm: radiusKm)
+                    var readable = files.isEmpty
+                    for file in files {
+                        guard let recs = loadCategoryChunk(pair: pair, slug: file) else {
+                            log("nearPlaces: advertised category-index/\(file) could not be read in \(pair.name)")
+                            continue
+                        }
+                        readable = true
+                        scanRecords(recs, filter: effectiveKinds, applyKindFilter: item.filter,
+                                    centerLat: lat, centerLon: lon,
+                                    radiusMeters: radiusM,
+                                    requireWiki: hasWiki, hits: &hits)
                     }
-                    scanRecords(recs, filter: effectiveKinds, applyKindFilter: item.filter,
-                                centerLat: lat, centerLon: lon,
-                                radiusMeters: radiusM,
-                                requireWiki: hasWiki, hits: &hits)
+                    guard readable else { throw ZimServiceError.placeIndexUnavailable(pair.name) }
                 }
                 return summarize(hits: hits, limit: limit)
             }
@@ -1452,7 +1501,7 @@ public actor DefaultZimService: ZimService {
         hits: inout [(Place, Double)]
     ) throws {
         var loadBudget = Self.maxFallbackChunkLoads
-        let manifest = try loadManifest(pair: pair)
+        _ = try loadManifest(pair: pair)
         // Only kinds with no chip are eligible — mapped kinds already had
         // their shot at the partitioned index / synonym filters.
         for kind in kinds.sorted() where Self.chipsFor(kind).isEmpty {
@@ -1483,17 +1532,17 @@ public actor DefaultZimService: ZimService {
             var found = 0
             for term in terms {
                 let prefix = Geocoder.normalizePrefix(term)
-                let subLeaves = subChunkLeaves(pair: pair, prefix: prefix)
+                let q = StreetzimSearch.Query(term)
+                // The leaves the viewer reads for the whole term (character
+                // targeting and tiers on a split prefix; every leaf of a
+                // hash fan-out), or the key itself on a legacy build.
                 let leaves: [String]
-                if manifest[prefix] != nil {
-                    leaves = [prefix]
-                } else if !subLeaves.isEmpty {
-                    leaves = subLeaves
-                } else if manifest.isEmpty {
-                    leaves = [prefix]   // legacy build, no manifest — try direct
+                if let sm = searchManifests[pair.name], !sm.isEmpty {
+                    leaves = sm.plan(query: term, wholeNameOnly: true).leaves
                 } else {
-                    continue            // prefix absent → no read at all
+                    leaves = [prefix]   // legacy build, no manifest — try direct
                 }
+                if leaves.isEmpty { continue }   // prefix absent → no read at all
                 if !prefixesTried.contains(prefix) { prefixesTried.append(prefix) }
                 for leaf in leaves {
                     guard loadBudget > 0, hits.count < Self.maxFallbackMatches else { break }
@@ -1504,12 +1553,11 @@ public actor DefaultZimService: ZimService {
                     // reason the default kind filter excludes them — a name
                     // hit on "Descartes Street" answers nothing.
                     let matches: [[String: Any]] = try autoreleasepool {
-                        let records = try loadMatchingChunk(pair: pair, leaf: leaf, query: term)
-                        return records.filter { rec in
+                        var ignored = 0
+                        return try loadMatchingChunk(pair: pair, leaf: leaf, bytesRead: &ignored) { rec in
                             let t = ((rec["t"] as? String) ?? "").lowercased()
                             guard t == "poi" || t == "place" else { return false }
-                            return (((rec["n"] as? String) ?? "")
-                                .lowercased().contains(term))
+                            return StreetzimSearch.formsContain(rec, q)
                         }
                     }
                     let before = hits.count
@@ -1870,7 +1918,55 @@ public actor DefaultZimService: ZimService {
     /// `category-index/poi.json` LLM bundle. A term absent here has no chip
     /// and falls through to the search-data scan. Keep in sync with
     /// chip_rules.py's `CHIP_RULES`.
-    static let chipsForKind: [String: [String]] = [
+    static let chipsForKind: [String: [String]] = {
+        // streetzim merged Restaurants and Cafés into one "food" chip
+        // (Food & Drink, 2026-09-16; cloud/chip_rules.py). ZIMs built since
+        // ship only `chip-food`, older ones `chip-restaurants`/`chip-cafes`:
+        // list both and `nearPlaces` takes whichever the manifest declares.
+        legacyChipsForKind.mapValues { chips in
+            chips.contains(where: { $0 == "restaurants" || $0 == "cafes" }) ? chips + [mergedFoodChip] : chips
+        }
+    }()
+
+    /// The Food & Drink chip of current ZIMs (restaurants + cafés).
+    static let mergedFoodChip = "food"
+
+    /// The category-index files to read for a chip (`chip-<id>`) or a
+    /// light category (`<slug>`) around a point: the single file, every
+    /// name-hash bucket `<base>-<suffix>`, or — for a geographic layout
+    /// (`layout: "geo"`, `shards[i] = [s, w, n, e, count, bytes]` aligned
+    /// with `sub_chunks`) — only the shards whose great-circle lower bound
+    /// is within the radius (streetzim `cloud/chip_shards.py`, the viewer's
+    /// `CHIP_SHARDS`). Shards of records without coordinates (null bbox)
+    /// are skipped: nothing in them can be within a radius.
+    static func categoryFiles(manifest: [String: Any], slug: String,
+                              lat: Double, lon: Double, radiusKm: Double) -> [String] {
+        let isChip = slug.hasPrefix("chip-")
+        let wanted = isChip ? String(slug.dropFirst(5)) : slug
+        let table = (manifest[isChip ? "chips" : "category_shards"] as? [String: Any]) ?? [:]
+        guard let key = table.keys.first(where: { $0 == wanted })
+                ?? table.keys.first(where: { $0.lowercased() == wanted.lowercased() }) else {
+            return [slug]
+        }
+        let base = isChip ? "chip-\(key)" : key
+        guard let meta = table[key] as? [String: Any],
+              let subs = (meta["sub_chunks"] as? [Any])?.compactMap({ $0 as? String }), !subs.isEmpty
+        else { return [base] }
+        if (meta["layout"] as? String) == "geo", let rows = meta["shards"] as? [Any], rows.count == subs.count {
+            return zip(subs, rows).compactMap { suffix, row in
+                guard let r = row as? [Any], r.count >= 4,
+                      let s = StreetzimSearch.doubleValue(r[0]), let w = StreetzimSearch.doubleValue(r[1]),
+                      let n = StreetzimSearch.doubleValue(r[2]), let e = StreetzimSearch.doubleValue(r[3])
+                else { return nil }
+                return GeoShards.boxLowerBoundKm(lat: lat, lon: lon, s: s, w: w, n: n, e: e) <= radiusKm
+                    ? "\(base)-\(suffix)" : nil
+            }
+        }
+        return subs.map { "\(base)-\($0)" }
+    }
+
+    /// Chip ids per kind on ZIMs built before the Food & Drink merge.
+    private static let legacyChipsForKind: [String: [String]] = [
         // restaurants
         "restaurant": ["restaurants"], "fast_food": ["restaurants"],
         "food_court": ["restaurants"], "diner": ["restaurants"],
@@ -2385,30 +2481,29 @@ public actor DefaultZimService: ZimService {
         log("loading search-data/manifest.json from \(pair.name)…")
         guard let entry = try pair.reader.read(path: "search-data/manifest.json") else {
             manifests[pair.name] = [:]
-            subChunkMaps[pair.name] = [:]
             return [:]
         }
-        let parsed = (try? JSONSerialization.jsonObject(with: entry.content)) as? [String: Any]
-        let chunks = (parsed?["chunks"] as? [String: Int]) ?? [:]
-        manifests[pair.name] = chunks
-        // Large builds fan hot prefixes out into FNV-1a sub-chunks
-        // ("st" → st-0-0 … st-f-f, recursive to depth 5) and record the
-        // leaf list under `sub_chunks`. The bucketing hashes the full
-        // record NAME, so a substring query can't route to one leaf —
-        // the client contract (the viewer's `expandPrefix`) is: fetch
-        // every leaf under the prefix and filter by query content.
-        subChunkMaps[pair.name] =
-            (parsed?["sub_chunks"] as? [String: [String]]) ?? [:]
-        return chunks
+        // A manifest that does not parse is treated like an empty one: the
+        // key is read directly, as on a legacy ZIM without a manifest.
+        let parsed = (try? JSONSerialization.jsonObject(with: entry.content)) as? [String: Any] ?? [:]
+        let manifest = StreetzimSearch.Manifest(json: parsed)
+        searchManifests[pair.name] = manifest
+        manifests[pair.name] = manifest.chunks
+        return manifest.chunks
     }
 
-    /// Leaf chunk names for a prefix that was fan-out split (see
-    /// `loadManifest`). Empty when the prefix is a plain single chunk.
-    /// `loadManifest(pair:)` must have run first (it populates the map).
+    /// Every leaf the viewer would read for a whole prefix (`expandPrefix`:
+    /// a plain chunk, its sub_chunks, recursive or tree-shaped fan-out).
+    /// Empty when the prefix holds nothing. `loadManifest(pair:)` must have
+    /// run first.
     func subChunkLeaves(
         pair: (name: String, reader: ZimReader), prefix: String
     ) -> [String] {
-        subChunkMaps[pair.name]?[prefix] ?? []
+        guard let m = searchManifests[pair.name] else { return [] }
+        var seen = Set<String>()
+        var out: [String] = []
+        m.expand(prefix, seen: &seen, into: &out)
+        return out
     }
 
     private func loadChunk(
@@ -2430,7 +2525,8 @@ public actor DefaultZimService: ZimService {
     /// Cache raw JSON, whose byte size is measurable. Decode only small
     /// batches, retaining matching rows rather than every shard dictionary.
     private func loadMatchingChunk(
-        pair: (name: String, reader: ZimReader), leaf: String, query: String
+        pair: (name: String, reader: ZimReader), leaf: String, bytesRead: inout Int,
+        where keep: ([String: Any]) -> Bool
     ) throws -> [[String: Any]] {
         try Task.checkCancellation()
         let key = LeafKey(zim: pair.name, leaf: leaf)
@@ -2449,6 +2545,7 @@ public actor DefaultZimService: ZimService {
             }
             guard let owned else { return [] }
             data = owned
+            bytesRead += owned.count
             while !leafLRU.isEmpty && (cachedLeafBytes + data.count > Self.maxCachedLeafBytes
                 || leafLRU.count >= Self.maxCachedLeaves) {
                 let victim = leafLRU.removeFirst()
@@ -2460,7 +2557,7 @@ public actor DefaultZimService: ZimService {
                 cachedLeafBytes += data.count
             }
         }
-        return try FilteredPlaceJSON.matching(data, query: query)
+        return try FilteredPlaceJSON.matching(data, where: keep)
     }
 
     // MARK: - Chunk-cache LRU
