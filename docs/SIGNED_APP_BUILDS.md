@@ -145,16 +145,25 @@ The script:
    `ios/build-bonsai/SourcePackages`. Override that location with
    `MCPZIM_PACKAGE_CACHE_DIR` only when deliberately using another complete
    Xcode SourcePackages cache.
-2. Uses automatic signing for team `A6G8H8NGAM`; Xcode may create a
-   cloud-managed Apple Distribution certificate and App Store profile.
-3. Runs the same signature gate used by development builds.
+2. Archives **unsigned** (`CODE_SIGNING_ALLOWED=NO`, so a locked keychain
+   cannot fail a headless run), checks the archived bundle ID, and strips the
+   ad-hoc signatures of embedded frameworks so export re-signs them. The full
+   signature gate (`verify-app-signature.sh`) runs only when the archive
+   carries a signature, e.g. the emergency asset-catalog path below.
+3. Distribution signing happens at export: automatic signing for team
+   `A6G8H8NGAM`; Xcode may create a cloud-managed Apple Distribution
+   certificate and App Store profile.
 4. Exports with `method=app-store-connect` and `destination=upload`, which
    validates and submits the build to App Store Connect.
 5. Waits for the exact uploaded build number to become eligible for internal
    testing, assigns it to the existing `InternalTesters` group, and verifies
    that relationship through the App Store Connect API. Set
    `MCPZIM_SKIP_INTERNAL_ASSIGNMENT=1` only when deliberately uploading a
-   build that should not be distributed internally.
+   build that should not be distributed internally. This step needs the API
+   key; with Xcode-account authentication it is skipped with a message.
+   If it fails, the script exits **3** after printing "THE UPLOAD WAS
+   ACCEPTED": the build is in App Store Connect, so do **not** upload again —
+   re-run only the printed `testflight-assign-internal.rb` command.
 
 The script intentionally gives Xcode a system-only `PATH`. During IPA export,
 Apple's `/usr/bin/rsync` starts a helper through `PATH`; resolving that helper
@@ -181,8 +190,8 @@ ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000 \
   ios/scripts/testflight-upload.sh
 ```
 
-Never commit the `.p8` key or its issuer metadata. The archive and upload logs
-remain under `ios/build-testflight/<version>-<build>/`.
+Never commit the `.p8` key or its issuer metadata. The archive and export
+output remain under `ios/build-testflight/<version>-<build>/`.
 
 If the archive succeeded but an account or network problem blocked the upload,
 reuse it instead of rebuilding:
@@ -193,13 +202,16 @@ MCPZIM_EXISTING_ARCHIVE="$PWD/ios/build-testflight/1.0-<build>/Zimfo.xcarchive" 
 ```
 
 This retry uses the same private config automatically. Do not rebuild merely
-because export reports `Failed to Use Accounts`: the signed archive is valid,
+because export reports `Failed to Use Accounts`: the archive is valid,
 and retrying it with the API-key config avoids another multi-minute compile.
 
-Successful completion must include all of these lines:
+Successful completion must include all of these lines. The first is the
+archive gate: the normal (unsigned-archive) flow prints the line shown; an
+archive that carries a signature prints
+`signature gate: OK · com.tiltastech.zimfo · team A6G8H8NGAM` instead.
 
 ```text
-signature gate: OK · com.tiltastech.zimfo · team A6G8H8NGAM
+testflight: archive unsigned by design — distribution signing + validation happen at export/upload
 Progress 98%: Upload succeeded.
 ** EXPORT SUCCEEDED **
 testflight: upload submitted · Zimfo <version> (<build>)

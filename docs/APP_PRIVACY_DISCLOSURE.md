@@ -52,6 +52,25 @@ Google Signals, Analytics user IDs, Google Ads linking, or other
 identity/data-sharing features without re-auditing both “linked” and
 “tracking.”
 
+## Optional debug-log upload (`DiagnosticsUploader`)
+
+Release builds link `FirebaseStorage` and ship the Settings toggle **Share
+debug logs for analysis** (`LibraryView`, outside `#if DEBUG`). It is off by
+default. When the user turns it on, `DiagnosticsUploader.uploadFinishedLogs`
+uploads each finished session log to `debug-logs/<8-char per-install
+tag>/<session>.log` in the project's Firebase Storage bucket (rules:
+`firebase/storage.rules`: anonymous write, no read or list, under 8 MB,
+`text/plain`). A log contains the
+user's questions and the answers, speech transcripts, retrieved article titles
+and passages, archive names, and GPS coordinates.
+
+The public privacy policy describes this switch (`privacy.html#debug-logs`).
+Whether an opt-in, user-initiated upload like this must be declared in App
+Store Connect (Precise Location, Search History, Other User Content, linked or
+not) is an open decision for the account holder: re-check Apple's "optional
+disclosure" criteria before answering the rows below, and do not answer them
+as "not collected" without having made that call.
+
 ## Data types not collected by the release configuration
 
 Do **not** select the following types based on the current normal app flow:

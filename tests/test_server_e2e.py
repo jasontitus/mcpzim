@@ -440,3 +440,27 @@ def test_cli_rejects_unknown_log_level(capsys):
         cli.main(["--log-level", "bogus"])
     assert exc.value.code == 2
     assert "invalid log level 'bogus'" in capsys.readouterr().err
+
+
+def test_http_transport_answers_a_one_shot_tool_call(zim_dir):
+    # A plain POST — no initialize handshake, no SSE Accept header — is what
+    # simple HTTP clients (mobile/android/README.md, curl) send. FastMCP's
+    # defaults answered 406 and then 400 "Missing session ID".
+    from starlette.testclient import TestClient
+
+    server = build_server(scan_paths([zim_dir]), host="127.0.0.1", port=8765)
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {"query": "aspirin"}},
+    }
+    with TestClient(server.streamable_http_app()) as client:
+        resp = client.post(
+            "/mcp",
+            json=body,
+            headers={"Accept": "application/json", "Host": "127.0.0.1:8765"},
+        )
+    assert resp.status_code == 200, resp.text
+    payload = json.loads(resp.json()["result"]["content"][0]["text"])
+    assert [h["path"] for h in payload["hits"]] == ["Aspirin"]

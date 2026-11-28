@@ -28,45 +28,35 @@ A minimal SwiftUI chat app that:
 
 ## Prerequisites
 
-- macOS 14+ with Xcode 15.3+.
+- macOS with Xcode 26 (the app targets iOS 18 / macOS 15; see
+  `ios/project.yml`).
 - An Apple Developer account (free is fine for sideloading to your own
-  device; App Store distribution obviously needs a paid account).
-- An iPhone with at least 6 GB RAM for Gemma 4 4-bit (iPhone 14 Pro / 15 /
-  15 Pro / 16, or an M-series iPad). Simulator works for UI development
-  with the `MockProvider`.
+  device; TestFlight/App Store distribution needs a paid account).
+- An iPhone with enough RAM for the chosen model (the shipping LFM2.5 IQ3_XS
+  peaks around 3.6 GB). The simulator works for UI development with the
+  `MockProvider`.
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen): `brew install xcodegen`.
 
 ## One-time setup
+
+Follow [`HOW_TO_BUILD.md`](../HOW_TO_BUILD.md): *First-time setup after a
+fresh clone*, *Firebase config* (the gitignored `GoogleService-Info*.plist`
+files), and *Metal Toolchain*. Two artifacts are not in git and must be put in
+place before the first build:
+
+- `CoreKiwix.xcframework` in `ios/MCPZimChat/Frameworks/` — download the
+  release from [kiwix-build](https://github.com/kiwix/kiwix-build/releases)
+  (see the note in `.gitignore`). `project.yml` already links it.
+- The llama.cpp xcframework, as described in *First-time setup after a fresh
+  clone*.
+
+Then:
 
 ```sh
 cd ios
 xcodegen generate          # produces MCPZimChat.xcodeproj from project.yml
 open MCPZimChat.xcodeproj
 ```
-
-### 1. Vendor CoreKiwix.xcframework
-
-Drop `CoreKiwix.xcframework` into `ios/MCPZimChat/Frameworks/`. Two ways to
-get it:
-
-- **Easy**: download the latest release artifact from
-  [kiwix/kiwix-apple](https://github.com/kiwix/kiwix-apple) (their Brewfile
-  points at the URL their CI publishes).
-- **From source**: `pip install kiwix-build && kiwix-build --target libkiwix
-  --config apple_all_static` — outputs an xcframework under
-  `BUILD_apple_all_static/INSTALL/`.
-
-Then open `ios/project.yml`, uncomment the `framework:` dependency line, and
-re-run `xcodegen generate`.
-
-### 2. Add Swift-Gemma4-Core
-
-In Xcode: *File > Add Package Dependencies*, URL
-`https://github.com/yejingyang8963-byte/Swift-gemma4-core.git`, version
-`0.1.0+`. Then add product `Gemma4SwiftCore` to the `MCPZimChat` target.
-
-(`Gemma4Provider.swift` detects the package via `#if canImport(Gemma4SwiftCore)`
-so the app still builds — with a "not linked" model entry — before you add it.)
 
 ### 3. Sign
 
@@ -115,12 +105,11 @@ all on-device:
   (`requiresOnDeviceRecognition = true`) as the iOS 17+/macOS 14+
   fallback. App overhead: ~50–100 MB RSS for the streaming session;
   weights are owned by the OS.
-- **TTS** — `AVSpeechSynthesizer` (system voices, ~5 MB) by default.
-  For higher-quality neural TTS, drop the `KokoroSwift` SPM package
-  into `project.yml` (see the commented entry under `packages:`),
-  install the Kokoro v1.0 model file (`kokoro-v1_0.safetensors`,
-  ~165 MB fp16) under `Documents/voices/`, and `TTSFactory.makeBest()`
-  will pick it up. Steady-state Kokoro RSS ≈ 220 MB; synth runs
+- **TTS** — neural voices (Kokoro, linked via `project.yml`, and
+  Supertonic) when their models are installed — download them in Settings
+  or receive them over Nearby Sharing — with `AVSpeechSynthesizer` (system
+  voices, ~5 MB) as the always-available fallback. `TTSFactory.makeBest()`
+  picks the best voice that fits the current memory headroom. Steady-state Kokoro RSS ≈ 220 MB; synth runs
   ~3.3× real-time on iPhone 13 Pro.
 
 End-to-end memory delta with neural TTS enabled: roughly

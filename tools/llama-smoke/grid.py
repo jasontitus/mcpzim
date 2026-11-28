@@ -23,6 +23,7 @@ Usage:
 import argparse
 import dataclasses
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,11 @@ from typing import Optional
 
 
 HERE = Path(__file__).resolve().parent
+# Resolved from this checkout rather than one developer's home directory, so
+# the fine-tuned model paths below work from any clone.
+TOOLS_DIR = HERE.parent
+HF_HUB = Path(os.environ.get("HF_HUB_CACHE",
+                             Path.home() / ".cache" / "huggingface" / "hub"))
 VENV_PYTHON = HERE / ".venv" / "bin" / "python"
 EVAL_SCRIPT = HERE / "eval.py"
 
@@ -71,7 +77,7 @@ MODELS: list[ModelSpec] = [
         key="gemma4-e4b-qat",
         quants=["Q4_0"],
         local_paths={
-            "Q4_0": "/Users/jasontitus/.cache/huggingface/hub/"
+            "Q4_0": f"{HF_HUB}/"
                     "models--google--gemma-4-E4B-it-qat-q4_0-gguf/snapshots/"
                     "bb3b92e6f031fa438b409f898dd9f14f499a0cb0/"
                     "gemma-4-E4B_q4_0-it.gguf",
@@ -103,7 +109,7 @@ MODELS: list[ModelSpec] = [
         key="gemma3-4b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-gemma3-4b/gemma3-4b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -111,7 +117,7 @@ MODELS: list[ModelSpec] = [
         key="gemma3-1b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-gemma3-1b/gemma3-1b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -119,7 +125,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3-4b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3-4b/qwen3-4b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -127,7 +133,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3-1.7b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3-1.7b/qwen3-1.7b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -135,7 +141,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3.5-4b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3.5-4b/qwen3.5-4b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -143,7 +149,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3-8b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3-8b/qwen3-8b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -151,7 +157,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3.5-9b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3.5-9b/qwen3.5-9b-it-ft.Q4_K_M.gguf",
         },
     ),
@@ -165,7 +171,7 @@ MODELS: list[ModelSpec] = [
         key="qwen3.6-27b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-qwen3.6-27b-unsloth-bsz2/"
                       "qwen3.6-27b-it-ft-iter500.Q4_K_M.gguf",
         },
@@ -191,7 +197,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-8b-a1b-ft",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-lfm2.5-8b/lfm2.5-8b-a1b-ft.Q4_K_M.gguf",
         },
         tool_format="json",
@@ -206,7 +212,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-8b-a1b-ft-native",
         quants=["Q4_K_M"],
         local_paths={
-            "Q4_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q4_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-lfm2.5-native-pulled/"
                       "lfm2.5-8b-a1b-ft-native.Q4_K_M.gguf",
         },
@@ -226,7 +232,7 @@ MODELS: list[ModelSpec] = [
         local_paths={
             # 2026-06-10: ft-out-lfm2.5-8b/ was removed in the fine-tune
             # cleanup; the shipping v7-full artifact lives in -v7full.
-            "Q3_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q3_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-lfm2.5-8b-v7full/"
                       "lfm2.5-8b-a1b-ft.Q3_K_M.gguf",
         },
@@ -239,7 +245,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-v7-imx",
         quants=["IQ3_XXS", "IQ3_XS", "Q3_K_S", "IQ2_M", "Q3_K_M"],
         local_paths={
-            q: "/Users/jasontitus/experiments/mcpzim/tools/fine-tune/"
+            q: f"{TOOLS_DIR}/fine-tune/"
                f"ft-out-lfm2.5-8b-v7full/imx/lfm2.5-8b-a1b-ft.imx.{q}.gguf"
             for q in ["IQ3_XXS", "IQ3_XS", "Q3_K_S", "IQ2_M", "Q3_K_M"]
         },
@@ -252,7 +258,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-8b-a1b-ft-v8hist-q3km",
         quants=["Q3_K_M"],
         local_paths={
-            "Q3_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q3_K_M": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-lfm2.5-8b-v8hist/"
                       "lfm2.5-8b-a1b-ft.Q3_K_M.gguf",
         },
@@ -262,7 +268,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-8b-a1b-ft-q3kl",
         quants=["Q3_K_L"],
         local_paths={
-            "Q3_K_L": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q3_K_L": f"{TOOLS_DIR}/"
                       "fine-tune/ft-out-lfm2.5-8b/lfm2.5-8b-a1b-ft.Q3_K_L.gguf",
         },
         tool_format="json",
@@ -271,7 +277,7 @@ MODELS: list[ModelSpec] = [
         key="lfm2.5-8b-a1b-ft-q2k",
         quants=["Q2_K"],
         local_paths={
-            "Q2_K": "/Users/jasontitus/experiments/mcpzim/tools/"
+            "Q2_K": f"{TOOLS_DIR}/"
                     "fine-tune/ft-out-lfm2.5-8b/lfm2.5-8b-a1b-ft.Q2_K.gguf",
         },
         tool_format="json",
@@ -281,14 +287,14 @@ MODELS: list[ModelSpec] = [
     ModelSpec(
         key="lfm2.5-v6-q3km",
         quants=["Q3_K_M"],
-        local_paths={"Q3_K_M": "/Users/jasontitus/experiments/mcpzim/tools/"
+        local_paths={"Q3_K_M": f"{TOOLS_DIR}/"
                      "fine-tune/ft-out-lfm2.5-8b-v6/lfm2.5-8b-a1b-ft.Q3_K_M.gguf"},
         tool_format="json",
     ),
     ModelSpec(
         key="lfm2.5-v6-q2k",
         quants=["Q2_K"],
-        local_paths={"Q2_K": "/Users/jasontitus/experiments/mcpzim/tools/"
+        local_paths={"Q2_K": f"{TOOLS_DIR}/"
                      "fine-tune/ft-out-lfm2.5-8b-v6/lfm2.5-8b-a1b-ft.Q2_K.gguf"},
         tool_format="json",
     ),

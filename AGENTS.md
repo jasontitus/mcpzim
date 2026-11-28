@@ -17,6 +17,8 @@ team `A6G8H8NGAM`. Never commit the private key or local authentication file.
 
 If archiving succeeds but export or upload fails, do not compile again. Retry
 the retained archive with `MCPZIM_EXISTING_ARCHIVE` as documented in the
-runbook. Treat the upload as accepted only after the signature gate, Xcode's
-`Upload succeeded` and `EXPORT SUCCEEDED` messages, and the script's final
-`upload submitted` message are present.
+runbook. Treat the upload as accepted only after the archive gate line
+(`archive unsigned by design …`, or `signature gate: OK` for a signed archive),
+Xcode's `Upload succeeded` and `EXPORT SUCCEEDED` messages, and the script's
+`upload submitted` message are present. Exit code 3 means the upload was
+accepted and only internal-group assignment failed: never upload again.

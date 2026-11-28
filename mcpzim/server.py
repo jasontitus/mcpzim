@@ -70,7 +70,12 @@ def build_server(
         settings["host"] = host
     if port is not None:
         settings["port"] = port
-    mcp = FastMCP(name, **settings)
+    # HTTP transports only: answer each POST on its own, as plain JSON. With
+    # FastMCP's defaults a one-shot client (the Android sample, curl) gets
+    # 406 without an SSE Accept header and then 400 "Missing session ID"
+    # unless it first runs the initialize handshake. Full MCP clients work
+    # either way, and every tool here is a single request/response.
+    mcp = FastMCP(name, stateless_http=True, json_response=True, **settings)
     state = ServerState(library=library, router=RouterCache(), geocoder=Geocoder())
 
     _register_core_tools(mcp, state)

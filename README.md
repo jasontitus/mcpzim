@@ -4,7 +4,10 @@
 questions from locally-loaded [ZIM](https://wiki.openzim.org/) archives —
 Wikipedia, OpenStreetMap street data ([streetzim](https://github.com/jasontitus/streetzim)),
 and medical ([mdwiki](https://mdwiki.org/)) — using a local fine-tuned LLM
-that drives a tool loop over those archives. **Nothing leaves the device.**
+that drives a tool loop over those archives. **Questions, voice, location
+and library content stay on the device** (apart from limited Firebase
+crash/usage telemetry and an off-by-default debug-log upload — see
+[`docs/APP_PRIVACY_DISCLOSURE.md`](docs/APP_PRIVACY_DISCLOSURE.md)).
 
 Ask *"tell me about the Duchy of Lithuania"*, *"how do solar panels work?"*,
 *"what's near me?"*, *"how far is it to the cathedral?"*, or *"compare Musk
@@ -117,8 +120,9 @@ addressed to a loopback name. Binding another address (as in the LAN example)
 serves anyone who can reach it, with no authentication — the server logs a
 warning when you do.
 
-Add to `~/.config/claude-desktop/claude_desktop_config.json` (or the
-equivalent for your MCP client):
+Add to Claude Desktop's `claude_desktop_config.json`
+(`~/Library/Application Support/Claude/` on macOS,
+`%APPDATA%\Claude\` on Windows) or the equivalent for your MCP client:
 
 ```json
 {

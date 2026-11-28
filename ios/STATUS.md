@@ -1,5 +1,9 @@
 # iOS app — status & hand-off
 
+> **Historical note:** this is the pre-hardware hand-off status from early
+> development. For current build and run instructions see
+> [`../HOW_TO_BUILD.md`](../HOW_TO_BUILD.md) and [`README.md`](README.md).
+
 **What this doc is.** The iOS app was scaffolded from a Linux host (no Xcode,
 no device), so everything compiles *in principle* but has not been exercised
 on Apple hardware. This file lists exactly what's done, what's guessed, and
