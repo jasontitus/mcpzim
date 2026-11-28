@@ -2241,6 +2241,7 @@ public final class ChatSession {
         let existingPaths = Set(library.map { $0.url.path })
         let fresh = opened.filter { !existingPaths.contains($0.url.path) }
         library.append(contentsOf: fresh)
+        dropDormantBookmarks(forPaths: Set(fresh.map { $0.url.standardizedFileURL.path }))
         persistBookmarks()
         await rebuildService()
         // New ZIM changes the tool preamble (per-ZIM guidance) so the
@@ -2278,7 +2279,11 @@ public final class ChatSession {
                     isEnabled: !disabled.contains(ArchiveFilePolicy.identity(url, documents: docs))))
             } catch {
                 debug("open failed for \(url.lastPathComponent): \(error)", category: "Library")
-                libraryError = "Could not open \(url.lastPathComponent): \(error)"
+                // Launch restore keeps the bookmark and retries next launch;
+                // an alert there would recur every launch with no way to act.
+                if !restoringBookmarks {
+                    libraryError = "Could not open \(url.lastPathComponent): \(error)"
+                }
             }
         }
         return opened
@@ -2296,7 +2301,13 @@ public final class ChatSession {
     /// unplugged, file provider offline). They are written back unchanged so
     /// one bad launch doesn't drop an external archive forever; `addReaders`
     /// dedupes by URL if the same file is later added again.
-    @ObservationIgnored private var dormantBookmarkBlobs: [Data] = []
+    /// `path` is the file the bookmark resolved to, when it resolved at all;
+    /// it lets a later add or remove of that same file drop the stale copy
+    /// (otherwise a removed archive came back on the next launch).
+    @ObservationIgnored private var dormantBookmarks: [(blob: Data, path: String?)] = []
+    /// True while launch restore opens bookmarked archives: a failure there
+    /// is retried next launch, so it must not raise an alert every launch.
+    @ObservationIgnored private var restoringBookmarks = false
     private static let selectedModelKey = "chat.selectedModelId"
     private static let articleCapKBKey = "chat.articleCapKB"
 
@@ -2325,9 +2336,9 @@ public final class ChatSession {
             return try? url.bookmarkData()
             #endif
         }
-        UserDefaults.standard.set(blobs + dormantBookmarkBlobs, forKey: Self.bookmarksKey)
+        UserDefaults.standard.set(blobs + dormantBookmarks.map(\.blob), forKey: Self.bookmarksKey)
         debug("persisted \(blobs.count) external bookmark(s)"
-              + (dormantBookmarkBlobs.isEmpty ? "" : " + \(dormantBookmarkBlobs.count) unavailable this launch"),
+              + (dormantBookmarks.isEmpty ? "" : " + \(dormantBookmarks.count) unavailable this launch"),
               category: "Library")
     }
 
@@ -2338,49 +2349,69 @@ public final class ChatSession {
               !blobs.isEmpty else { return }
         var urls: [URL] = []
         var resolved: [(url: URL, blob: Data)] = []
-        dormantBookmarkBlobs = []
+        dormantBookmarks = []
         for blob in blobs {
-            var isStale = false
-            #if os(macOS)
-            let url = try? URL(
-                resolvingBookmarkData: blob,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #else
-            let url = try? URL(
-                resolvingBookmarkData: blob,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #endif
-            if let url {
-                if isStale {
+            if let resolvedBookmark = Self.resolveBookmark(blob) {
+                let url = resolvedBookmark.url
+                if resolvedBookmark.isStale {
                     debug("bookmark stale for \(url.lastPathComponent); will refresh after open", category: "Library")
                 }
                 urls.append(url)
                 resolved.append((url: url, blob: blob))
             } else {
                 debug("bookmark unresolvable this launch; keeping it for next time", category: "Library")
-                dormantBookmarkBlobs.append(blob)
+                dormantBookmarks.append((blob: blob, path: nil))
             }
         }
         if !urls.isEmpty {
+            restoringBookmarks = true
             await addReaders(
                 urls: urls,
                 invalidatePromptCache: false)
+            restoringBookmarks = false
         }
         // addReaders → persistBookmarks() kept only archives that opened;
         // re-attach bookmarks that resolved but could not be opened.
         let openedURLs = Set(library.map { $0.url.standardizedFileURL })
         let unopened = resolved
             .filter { !openedURLs.contains($0.url.standardizedFileURL) }
-            .map(\.blob)
+            .map { (blob: $0.blob, path: Optional($0.url.standardizedFileURL.path)) }
         if !unopened.isEmpty {
-            dormantBookmarkBlobs.append(contentsOf: unopened)
+            dormantBookmarks.append(contentsOf: unopened)
             persistBookmarks()
+        }
+    }
+
+    private static func resolveBookmark(_ blob: Data) -> (url: URL, isStale: Bool)? {
+        var isStale = false
+        #if os(macOS)
+        let url = try? URL(
+            resolvingBookmarkData: blob,
+            options: [.withSecurityScope],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        #else
+        let url = try? URL(
+            resolvingBookmarkData: blob,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        #endif
+        return url.map { ($0, isStale) }
+    }
+
+    /// Forget dormant bookmarks for `path`: the file was just added again
+    /// (its fresh bookmark replaces the stale one) or deliberately removed.
+    /// A dormant bookmark that never resolved is re-resolved to check.
+    private func dropDormantBookmarks(forPaths paths: Set<String>) {
+        guard !dormantBookmarks.isEmpty, !paths.isEmpty else { return }
+        dormantBookmarks.removeAll { dormant in
+            let path = dormant.path
+                ?? Self.resolveBookmark(dormant.blob)?.url.standardizedFileURL.path
+            guard let path else { return false }
+            return paths.contains(path)
         }
     }
 
@@ -2497,6 +2528,7 @@ public final class ChatSession {
             debug("unlinked external \(entry.url.lastPathComponent)", category: "Library")
         }
         library.remove(at: idx)
+        dropDormantBookmarks(forPaths: [entry.url.standardizedFileURL.path])
         persistBookmarks()
         await rebuildService()
         invalidateSetupCache()

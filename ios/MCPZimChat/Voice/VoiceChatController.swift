@@ -790,10 +790,15 @@ public final class VoiceChatController {
         // below would point at the PREVIOUS reply and read it aloud again.
         guard session.messages.count > messagesBeforeSend else {
             log("session.send ignored the utterance — re-arming microphone")
+            // Say why, or every utterance vanishes while the mic re-arms.
+            voiceFallbackReason = session.isSwitchingModel || session.setupState != .ready
+                ? "Not sent — Zimfo is still loading its model. Try again in a moment."
+                : "Not sent — the previous answer is still running. Try again in a moment."
             lastSubmittedTranscript = ""
             resumeListeningAfterCycle()
             return
         }
+        if voiceFallbackReason?.hasPrefix("Not sent") == true { voiceFallbackReason = nil }
         beginTTSPreparationIfSafe()
         pendingAssistantIndex = max(0, session.messages.count - 1)
         watchForReply()

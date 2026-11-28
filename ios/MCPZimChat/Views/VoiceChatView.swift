@@ -26,7 +26,9 @@ struct VoiceChatView: View {
                 stateIcon
             }
             .buttonStyle(.plain)
-            .allowsHitTesting(canRestart)
+            // .disabled, not just hit-testing: VoiceOver's activate action
+            // would otherwise restart the session mid-turn.
+            .disabled(!canRestart)
             .accessibilityLabel(canRestart ? "Restart voice chat" : "Voice chat status")
             VStack(alignment: .leading, spacing: 2) {
               Text(previewText)

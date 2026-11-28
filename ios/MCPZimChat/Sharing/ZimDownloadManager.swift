@@ -857,9 +857,15 @@ private final class SessionDelegateShim: NSObject, URLSessionDownloadDelegate {
             // A 404/5xx body is correctly rejected above, but "NSURLErrorDomain
             // error -1011" tells the user nothing; dated catalog URLs go stale
             // when the mirror rotates editions, and a refresh fixes that.
-            let message = (status == 200 || status == 206)
-                ? "Couldn't save \(filename): \(error.localizedDescription)"
-                : "The server no longer has \(filename) (HTTP \(status)). Pull down to refresh the catalog, then choose it again."
+            let isCatalogItem = label?.kind != "model"
+            let message: String
+            if status == 200 || status == 206 {
+                message = "Couldn't save \(filename): \(error.localizedDescription)"
+            } else if (status == 404 || status == 410) && isCatalogItem {
+                message = "The server no longer has \(filename) (HTTP \(status)). Pull down to refresh the catalog, then choose it again."
+            } else {
+                message = "Downloading \(filename) failed (HTTP \(status)). Try again later."
+            }
             Task { @MainActor [weak manager] in
                 manager?.failed(taskID: taskID, label: label, message: message, resumeData: nil)
             }

@@ -292,7 +292,10 @@ private func makeMediaWebView(spec: HeroMediaView.Spec, session: ChatSession) ->
     let html = mediaHTML(spec: spec)
     // Base URL matters so relative refs inside the HTML resolve
     // against the ZIM, not about:blank.
-    let base = URL(string: "zim://\(spec.zimName)/")
+    // Encoded like `absolute` above: a name with a space ("… 2.zim")
+    // otherwise makes URL(string:) nil and drops the base.
+    let encodedZim = spec.zimName.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? spec.zimName
+    let base = URL(string: "zim://\(encodedZim)/")
     webView.loadHTMLString(html, baseURL: base)
     return webView
 }

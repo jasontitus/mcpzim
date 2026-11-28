@@ -96,6 +96,13 @@ struct StartRouteIntent: AppIntent {
                     return .result(dialog: IntentDialog(stringLiteral: "I couldn't find \(destination) in your downloaded maps. Try a more specific name, or open Zimfo to add a map for that area."))
                 }
                 return .result(dialog: IntentDialog(stringLiteral: error.description))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // dispatchLocal_plan now throws; keep Siri's plain answer for
+                // any other failure (e.g. an unreadable routing graph).
+                trace.failed(error)
+                return .result(dialog: IntentDialog("Route planning failed."))
             }
             if let message = body["error"] as? String {
                 return .result(dialog: IntentDialog(stringLiteral: message))
