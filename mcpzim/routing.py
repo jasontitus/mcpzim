@@ -1311,9 +1311,9 @@ def plan_route(
     origin = snap(graph, "origin", origin_lat, origin_lon, zim_name, max_snap_m)
     goal = snap(graph, "destination", dest_lat, dest_lon, zim_name, max_snap_m)
     if getattr(graph, "is_spatial", False):
-        from .spatial import find_route_spatial
+        from .spatial import route_spatial
 
-        route = find_route_spatial(graph, origin, goal)
+        route = route_spatial(graph, origin, goal)
     else:
         route = astar(graph, origin, goal)
     if route is None:

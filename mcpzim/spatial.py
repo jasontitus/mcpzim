@@ -82,6 +82,10 @@ U_TURN_PENALTY_S = 45.0
 # Second arrivals at a node are only kept within this many steps of a
 # restriction (spatial_astar.TAINT_HOPS).
 TAINT_HOPS = 16
+# Longest restriction path kept. streetzim writes [u, v, w] for a via node and
+# the junctions along the via ways otherwise - a handful of nodes; a longer
+# path is not real data and would make the search quadratic in its length.
+MAX_TURN_PATH = 64
 
 # Cells resident at once. streetzim's viewer keeps 64-384 MB; one 0.1° cell
 # of a dense city is a few MB.
@@ -158,6 +162,14 @@ class SpatialIndex:
         self.num_cells = num_cells
         self.cell_scale = cell_scale
 
+    def cell_at(self) -> dict[tuple[int, int], int]:
+        """(lat index, lon index) -> cell id, built on first use."""
+        at = self.__dict__.get("_cell_at")
+        if at is None:
+            at = {(la, lo): cid for cid, (la, lo) in enumerate(zip(self.cell_lat, self.cell_lon))}
+            self._cell_at = at
+        return at
+
     def cell_of_node(self, node: int) -> int:
         cid = bisect.bisect_right(self.base_node, node) - 1
         if cid < 0 or node >= self.base_node[cid] + self.node_count[cid]:
@@ -217,14 +229,16 @@ class SpatialCell:
         self.cell_id = cell_id
         self.base = index.base_node[cell_id]
         self.node_count = n
-        self.nbytes = len(buf)
+        # Restriction paths live as tuples of Python ints, ~10x their bytes.
+        self.nbytes = len(buf) + 40 * sum(len(p) + 2 for _f, p in self.turns)
 
     def turn_roots(self) -> dict[tuple[int, int], list[int]]:
         """(path[0], path[1]) -> the restriction records starting there."""
         if self._roots is None:
             roots: dict[tuple[int, int], list[int]] = {}
-            for i, (_flags, path) in enumerate(self.turns):
-                roots.setdefault((path[0], path[1]), []).append(i)
+            for i, (flags, path) in enumerate(self.turns):
+                if flags:  # flags 0 binds no one (and may be a short path)
+                    roots.setdefault((path[0], path[1]), []).append(i)
             self._roots = roots
         return self._roots
 
@@ -245,8 +259,10 @@ def _parse_sztr(buf, off: int, num_nodes: int) -> list[tuple[int, tuple[int, ...
 
     Layout: "SZTR", u32 version, u32 R, u32 P, u32 offsets[R + 1], u8
     flags[R] padded to 4, u32 pool[P]. A path shorter than three nodes can't
-    be a turn; it is kept (so record numbers stay put) with flags 0, which
-    binds no one.
+    be a turn, and one longer than ``MAX_TURN_PATH`` or with a repeated
+    consecutive node is not one streetzim writes (and would make the search
+    quadratic); such a record is kept (so record numbers stay put) with
+    flags 0, which binds no one.
     """
     if len(buf) < off + 16 or bytes(buf[off : off + 4]) != SZTR_MAGIC:
         return []
@@ -268,7 +284,10 @@ def _parse_sztr(buf, off: int, num_nodes: int) -> list[tuple[int, tuple[int, ...
     out = []
     for i in range(r):
         path = tuple(pool[offsets[i] : offsets[i + 1]])
-        out.append((flags[i] if len(path) >= 3 else 0, path))
+        usable = 3 <= len(path) <= MAX_TURN_PATH and all(
+            a != b for a, b in zip(path, path[1:])
+        )
+        out.append((flags[i] if usable else 0, path))
     return out
 
 
@@ -495,6 +514,7 @@ def find_route_spatial(
     start: int,
     end: int,
     *,
+    max_pops: int | None = None,
     turn_restrictions: bool = True,
     uturn_penalty_s: float | None = None,
 ) -> Route | None:
@@ -513,8 +533,29 @@ def find_route_spatial(
     ``U_TURN_PENALTY_S`` unless there is no other way on; the penalty is left
     out of the reported duration.
 
-    Returns None when no drivable path exists. Raises ``ValueError`` for a
-    node outside the graph or a corrupt / missing cell.
+    Returns None when no drivable path exists, or when more than
+    ``max_pops`` states leave the queue (as the reference does). Raises
+    ``ValueError`` for a node outside the graph or a corrupt / missing cell.
+    """
+    return _spatial_search(
+        g, start, end, max_pops=max_pops, weight=1.0,
+        turn_restrictions=turn_restrictions, uturn_penalty_s=uturn_penalty_s,
+    )[1]
+
+
+def _spatial_search(
+    g: SpatialGraph,
+    start: int,
+    end: int,
+    *,
+    max_pops: int | None,
+    weight: float,
+    turn_restrictions: bool = True,
+    uturn_penalty_s: float | None = None,
+) -> tuple[str, Route | None]:
+    """:func:`find_route_spatial` with its heuristic multiplied by
+    ``weight`` (1 = admissible). Returns ("found", route), ("unreachable",
+    None) when the open set runs dry, or ("bailed", None) past ``max_pops``.
     """
     num_nodes = g.num_nodes
     if not (0 <= start < num_nodes and 0 <= end < num_nodes):
@@ -525,12 +566,14 @@ def find_route_spatial(
         uturn = uturn_penalty_s
     if start == end:
         pt = g.node_latlon(start)
-        return Route(
+        return "found", Route(
             origin=pt, destination=pt, origin_node=start, destination_node=end, distance_m=0.0,
             duration_s=0.0, roads=[], polyline=[pt], node_sequence=[start],
             turn_restrictions=turn_restrictions,
         )
 
+    # The heuristic is multiplied by weight, as the viewer's worker does; at
+    # weight 1 it is the reference's exact floating-point value.
     heur_mps = heuristic_speed_mps(g.max_speed_kmh)
     end_lat_e7, end_lon_e7 = g.node_e7(end)
     end_lat = end_lat_e7 / 1e7
@@ -574,19 +617,25 @@ def find_route_spatial(
             sid = vprev.get(sid, -1) if sid < 0 else prev.get(sid, -1)
         return False
 
+    saw_turns = False
+
     def cell_turns(node: int):
+        nonlocal saw_turns
         cid = g.cell_of_node(node)
         if cid < 0:
             return None, None
         cell = g.cell(cid)
-        return (cid, cell) if cell.turns else (None, None)
+        if not cell.turns:
+            return None, None
+        saw_turns = True
+        return cid, cell
 
     def h_of(node: int) -> float:
         t_lat_e7, t_lon_e7 = g.node_e7(node)
-        return haversine_m(t_lat_e7 / 1e7, t_lon_e7 / 1e7, end_lat, end_lon) / heur_mps
+        return haversine_m(t_lat_e7 / 1e7, t_lon_e7 / 1e7, end_lat, end_lon) / heur_mps * weight
 
     start_lat_e7, start_lon_e7 = g.node_e7(start)
-    h0 = haversine_m(start_lat_e7 / 1e7, start_lon_e7 / 1e7, end_lat, end_lon) / heur_mps
+    h0 = haversine_m(start_lat_e7 / 1e7, start_lon_e7 / 1e7, end_lat, end_lon) / heur_mps * weight
     heap: list[tuple[float, int, int]] = [(h0, 0, start)]
     heappush = heapq.heappush
     heappop = heapq.heappop
@@ -600,8 +649,12 @@ def find_route_spatial(
     _r_earth_2 = EARTH_R_M * 2.0
 
     goal = -1
+    pops = 0
     while heap:
         _, _, cur_sid = heappop(heap)
+        pops += 1
+        if max_pops is not None and pops > max_pops:
+            return "bailed", None
         current = node_of(cur_sid)
         if current == end:
             goal = cur_sid
@@ -631,6 +684,8 @@ def find_route_spatial(
         current_g = g_of(cur_sid)
         cell, e_lo, e_hi = g.edges_of(current)
         edges = cell.edges
+        if cell.turns:
+            saw_turns = True
 
         # Restrictions in force at this node.
         bans: set[int] | None = None
@@ -743,12 +798,12 @@ def find_route_spatial(
                 shd = _sin(dlat * 0.5)
                 shdlon = _sin(dlon * 0.5)
                 a = shd * shd + _cos(_radians(t_lat)) * _cos_end_lat * shdlon * shdlon
-                h = _r_earth_2 * _atan2(_sqrt(a), _sqrt(1 - a)) / heur_mps
+                h = _r_earth_2 * _atan2(_sqrt(a), _sqrt(1 - a)) / heur_mps * weight
                 counter += 1
                 heappush(heap, (new_g + h, counter, t_sid))
 
     if goal == -1:
-        return None
+        return "unreachable", None
 
     # Walk back from the goal state.
     node_rev = [end]
@@ -760,7 +815,7 @@ def find_route_spatial(
         pe = prev_edge.get(sid) if 0 <= sid < num_nodes else vprev_edge.get(sid)
         steps_left -= 1
         if pe is None or steps_left < 0:
-            return None
+            return "unreachable", None
         total_dist += pe[0]
         edge_rev.append(pe)
         sid = prev_of(sid)
@@ -785,7 +840,7 @@ def find_route_spatial(
             roads.append(RoadSegment(name=name, distance_m=dist_m, duration_s=time_s))
 
     penalties = sum(pe[5] for pe in recs)
-    return Route(
+    return "found", Route(
         origin=g.node_latlon(start),
         destination=g.node_latlon(end),
         origin_node=start,
@@ -795,8 +850,125 @@ def find_route_spatial(
         roads=roads,
         polyline=dedupe_polyline(polyline),
         node_sequence=nodes,
-        turn_restrictions=turn_restrictions,
+        # True only when a cell the search expanded carried restriction data
+        # (cells built before streetzim shipped restrictions have none).
+        turn_restrictions=turn_restrictions and saw_turns,
     )
+
+
+# The viewer worker's strategy chain (routing-worker.js
+# findRouteSpatialFiltered, POP_LIMIT_FULL_*), as the Swift engine runs it.
+OPTIMAL_MAX_KM = 200.0
+WEIGHTED_MAX_KM = 800.0
+SPATIAL_BUDGETS = {"optimal": 500_000, "weighted": 400_000, "greedy": 500_000}
+# streetzim DEST_COMPONENT_LIMIT.
+DEST_COMPONENT_LIMIT = 20_000
+
+
+class RouteSearchExhausted(ValueError):
+    """Every pass of the strategy chain ran out of budget."""
+
+
+def route_spatial(
+    g: SpatialGraph, start: int, end: int, *, budgets: dict[str, int] | None = None
+) -> Route | None:
+    """The fastest car route as the viewer's worker finds it on spatial data:
+
+    1. admissible A* (weight 1), only for crow-fly <= 200 km, 500k pops: the
+       guaranteed fastest route (identical to :func:`find_route_spatial`);
+    2. after a bail (or a skipped pass 1): :func:`dest_component_closed` - a
+       destination in a pocket no drivable edge enters is "no route" at once;
+    3. weighted A* x1.25, 400k pops, skipped above 800 km;
+    4. greedy A* x1.875, 500k pops.
+
+    A pass that empties its open set proves there is no route. Returns None
+    for no route; raises :class:`RouteSearchExhausted` when every pass bails,
+    so one request can't sweep a whole country's cells.
+    """
+    b = {**SPATIAL_BUDGETS, **(budgets or {})}
+    olat, olon = g.node_latlon(start)
+    dlat, dlon = g.node_latlon(end)
+    crow_km = haversine_m(olat, olon, dlat, dlon) / 1000.0
+
+    def run(weight: float, limit: int):
+        status, route = _spatial_search(g, start, end, max_pops=limit, weight=weight)
+        return route, status != "bailed"
+
+    if crow_km <= OPTIMAL_MAX_KM:
+        route, done = run(1.0, b["optimal"])
+        if done:
+            return route
+    if dest_component_closed(g, start, end):
+        return None
+    if crow_km <= WEIGHTED_MAX_KM:
+        route, done = run(1.25, b["weighted"])
+        if done:
+            return route
+    route, done = run(1.875, b["greedy"])
+    if done:
+        return route
+    raise RouteSearchExhausted(
+        f"the route search gave up after {b['greedy']:,} road junctions without reaching the "
+        f"destination ({crow_km:.0f} km away as the crow flies); try a nearer destination "
+        "or split the trip at a town along the way"
+    )
+
+
+def dest_component_closed(g: SpatialGraph, start: int, end: int) -> bool:
+    """The worker's ``destComponentClosed``: is ``end`` in a pocket no
+    drivable edge enters (a ferry-only island, a road cut at the extract
+    edge)? A forward drivable BFS from it; if that exhausts below
+    ``DEST_COMPONENT_LIMIT`` nodes without meeting ``start``, the cells the
+    pocket touches and their neighbours are scanned for a drivable edge
+    entering it. A one-way sink has an entrance and is not closed."""
+    seen = {end}
+    queue = [end]
+    head = 0
+    cids: set[int] = set()
+    while head < len(queue):
+        if len(seen) >= DEST_COMPONENT_LIMIT:
+            return False
+        cur = queue[head]
+        head += 1
+        if cur == start:
+            return False
+        cids.add(g.cell_of_node(cur))
+        c, lo, hi = g.edges_of(cur)
+        edges = c.edges
+        for ei in range(lo, hi):
+            if edges[5 * ei + 1] >> 24 == 0 or is_no_motor(edges[5 * ei + 4]):
+                continue
+            t = edges[5 * ei]
+            if t not in seen:
+                seen.add(t)
+                queue.append(t)
+                if len(seen) >= DEST_COMPONENT_LIMIT:
+                    return False
+    if start in seen:
+        return False
+    # An edge is stored in its source node's cell, so an entrance from across
+    # a cell boundary lives in a neighbouring cell.
+    at = g.index.cell_at()
+    idx = g.index
+    for cid in list(cids):
+        la, lo = idx.cell_lat[cid], idx.cell_lon[cid]
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                nid = at.get((la + dy, lo + dx))
+                if nid is not None:
+                    cids.add(nid)
+    for cid in cids:
+        cell = g.cell(cid)
+        edges = cell.edges
+        for local in range(cell.node_count):
+            if cell.base + local in seen:
+                continue
+            for ei in range(cell.adj[local], cell.adj[local + 1]):
+                if edges[5 * ei] not in seen:
+                    continue
+                if edges[5 * ei + 1] >> 24 != 0 and not is_no_motor(edges[5 * ei + 4]):
+                    return False  # an entrance from outside
+    return True
 
 
 __all__ = [
@@ -804,5 +976,8 @@ __all__ = [
     "SpatialIndex",
     "UnsupportedSpatialFormat",
     "cell_path",
+    "RouteSearchExhausted",
+    "dest_component_closed",
     "find_route_spatial",
+    "route_spatial",
 ]

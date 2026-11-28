@@ -28,7 +28,15 @@ from mcpzim.routing import (
     haversine_m,
     plan_route,
 )
-from mcpzim.spatial import SpatialGraph, UnsupportedSpatialFormat, find_route_spatial
+from mcpzim.spatial import (
+    MAX_TURN_PATH,
+    RouteSearchExhausted,
+    SpatialGraph,
+    UnsupportedSpatialFormat,
+    dest_component_closed,
+    find_route_spatial,
+    route_spatial,
+)
 from tests.test_routing import _zim
 
 FIXTURES = Path(__file__).parent / "fixtures" / "streetzim"
@@ -151,7 +159,12 @@ def test_plan_route_end_to_end_matches_streetzim(graphs, param):
         assert route.snapped_origin == graph.node_latlon(want["nodes"][0])
         assert route.snapped_destination == graph.node_latlon(want["nodes"][-1])
         d = route.to_dict()
-        assert d["turn_restrictions"] is (kind == "spatial")
+        # Spatial only, and only when a cell the search expanded carries
+        # restrictions: certainly so if one the route runs through does.
+        if kind == "mono" or not exp["restrictions"]:
+            assert d["turn_restrictions"] is False
+        elif any(graph.cell(graph.cell_of_node(n)).turns for n in want["nodes"]):
+            assert d["turn_restrictions"] is True
         assert all(-180.0 <= lon <= 180.0 for _lat, lon in d["polyline"])
         assert d["polyline"][0] == [round(v, 7) for v in graph.node_latlon(want["nodes"][0])]
         assert d["polyline"][-1] == [round(v, 7) for v in graph.node_latlon(want["nodes"][-1])]
@@ -363,6 +376,100 @@ def test_corrupt_cell_is_a_value_error(mutate, message):
 def test_unknown_sztr_version_is_ignored_like_the_reference():
     cid, sg = _mutated_cell(lambda b: struct.pack_into("<I", b, _sztr_at(b) + 4, 2))
     assert sg.cell(cid).turns == []
+
+
+def _with_trailer(records):
+    """The town's restriction cell with its SZTR trailer replaced by ``records``
+    [(flags, path)]."""
+    cid, data = _cell_with_turns()
+    blob = data[: _sztr_at(data)]
+    offsets, pool = [0], []
+    for _f, path in records:
+        pool.extend(path)
+        offsets.append(len(pool))
+    r = len(records)
+    flags = bytes(f for f, _p in records) + bytes(-r % 4)
+    blob += b"SZTR" + struct.pack("<3I", 1, r, len(pool))
+    blob += struct.pack(f"<{r + 1}I", *offsets) + flags + struct.pack(f"<{len(pool)}I", *pool)
+    cells = _cells("town")
+    cells[cid] = blob
+    return cid, SpatialGraph(_index("town"), cells.get)
+
+
+def _cell_nodes(sg, cid):
+    base = sg.index.base_node[cid]
+    return base, base + sg.index.node_count[cid]
+
+
+def _unrestricted(q):
+    """The town route for ``q`` with the restriction cell's trailer emptied."""
+    _cid, sg = _with_trailer([])
+    return find_route_spatial(sg, q["spatial_origin"], q["spatial_dest"]).node_sequence
+
+
+def test_short_restriction_paths_bind_no_one_and_do_not_crash():
+    q = _expected("town")["queries"]["no_left_turn"]
+    want = _unrestricted(q)
+    lo, _hi = _cell_nodes(_spatial("town"), _cell_with_turns()[0])
+    for records in ([(6, ())], [(6, (lo,))], [(6, (lo, lo + 1))], [(6, ()), (6, (lo,))]):
+        cid, sg = _with_trailer(records)
+        assert sg.cell(cid).turn_roots() == {}
+        route = find_route_spatial(sg, q["spatial_origin"], q["spatial_dest"])
+        assert route.node_sequence == want  # nothing restricts it
+
+
+def test_hostile_restriction_paths_are_ignored_not_quadratic():
+    """A restriction looping a-b-a-b... (or longer than any real one) once
+    made the search quadratic in its length; such records now bind no one."""
+    q = _expected("town")["queries"]["no_left_turn"]
+    want = _unrestricted(q)
+    a, b = want[0], want[1]
+    loop = (a, b) * 4000
+    long_path = tuple(want) * (MAX_TURN_PATH // len(want) + 1)
+    repeat = (a, a, b)
+    cid, sg = _with_trailer([(6, loop), (6, long_path), (6, repeat)])
+    assert [f for f, _p in sg.cell(cid).turns] == [0, 0, 0]
+    route = find_route_spatial(sg, q["spatial_origin"], q["spatial_dest"])
+    assert route.node_sequence == want
+
+
+def test_restriction_memory_is_counted_against_the_cache_budget():
+    q = _expected("town")["queries"]["no_left_turn"]
+    path = tuple(_unrestricted(q)[:3])
+    cid, sg = _with_trailer([(6, path)] * 2000)
+    _cid2, lean = _with_trailer([(6, path)])
+    assert sg.cell(cid).nbytes - lean.cell(cid).nbytes >= 40 * 5 * 1999
+
+
+def test_exhausted_search_budget_is_reported_not_swept():
+    q = _expected("town")["queries"]["long_pair"]
+    sg = _spatial("town")
+    with pytest.raises(RouteSearchExhausted, match="gave up"):
+        route_spatial(sg, q["spatial_origin"], q["spatial_dest"],
+                      budgets={"optimal": 2, "weighted": 2, "greedy": 2})
+    # The reference router's own budget: None past max_pops.
+    assert find_route_spatial(sg, q["spatial_origin"], q["spatial_dest"], max_pops=2) is None
+    route = route_spatial(sg, q["spatial_origin"], q["spatial_dest"])
+    assert route.node_sequence == q["spatial"]["nodes"]
+
+
+@pytest.mark.parametrize("param", QUERIES, ids=_ids)
+def test_pocket_check_never_closes_a_reachable_destination(graphs, param):
+    case, name = param
+    _g, sg, exp = graphs[case]
+    q = exp["queries"][name]
+    o, d = q["spatial_origin"], q["spatial_dest"]
+    closed = dest_component_closed(sg, o, d)
+    if q["spatial"] is not None:
+        assert closed is False
+        return
+    # No route: tiny budgets end as "no route" (a closed pocket) or as an
+    # exhausted search, never as a route; the default budgets prove it.
+    try:
+        assert route_spatial(sg, o, d, budgets={"optimal": 1, "weighted": 1, "greedy": 1}) is None
+    except RouteSearchExhausted:
+        assert not closed  # a closed pocket answers before any budget runs out
+    assert route_spatial(sg, o, d) is None
 
 
 # -- end to end through a real ZIM ------------------------------------------------
