@@ -63,28 +63,50 @@ final class HotSplitGeocoderTests: XCTestCase {
         return (DefaultZimService(readers: [("osm-test", reader)]), reader, targetBucket)
     }
 
-    func testExactCanonicalNameOnlyReadsPredictedFirstLevelBranch() async throws {
+    // These used to stop at the first exact name in the predicted branch
+    // (16 of 256 leaves read). That is not always the viewer's answer (a
+    // same-name city in another leaf outranks a POI), and results must be
+    // the viewer's whenever the read budget is not reached, so every leaf
+    // is now read; the predicted branch is still read first, which is what
+    // survives when a continent's fan-out does not fit the budget.
+    func testExactCanonicalNameReadsPredictedFirstLevelBranchFirst() async throws {
         let (service, reader, bucket) = try fixture()
         let hits = try await service.geocode(
             query: "Stanford University", limit: 1, zim: nil,
             kinds: ["place", "poi"])
         XCTAssertEqual(hits.first?.name, "Stanford University")
         let reads = reader.searchChunkReads()
-        XCTAssertEqual(reads.count, 16,
-                       "target sits in the last leaf of its 16-leaf branch")
-        XCTAssertTrue(reads.allSatisfy {
+        XCTAssertEqual(reads.count, 256)
+        XCTAssertTrue(reads.prefix(16).allSatisfy {
+            $0.hasPrefix("search-data/st-\(String(bucket, radix: 16))-")
+        })
+    }
+
+    func testExactNameSurvivesABudgetThatFitsOnlyItsBranch() async throws {
+        let (service, reader, bucket) = try fixture()
+        // Each leaf is one small record: a budget of ~16 leaves' bytes.
+        let leafBytes = try JSONSerialization.data(withJSONObject: [[
+            "n": "Street fixture st-0-0", "t": "street", "a": 0.0, "o": 0.0]]).count
+        await service.setSearchByteBudgets(first: leafBytes * 16, fallback: 0)
+        let hits = try await service.geocode(
+            query: "Stanford University", limit: 1, zim: nil, kinds: ["place", "poi"])
+        XCTAssertEqual(hits.first?.name, "Stanford University")
+        XCTAssertTrue(reader.searchChunkReads().allSatisfy {
             $0.hasPrefix("search-data/st-\(String(bucket, radix: 16))-")
         })
     }
 
     func testLowercaseVoiceQueryTriesTitleCaseBranchBeforeFullFanout() async throws {
-        let (service, reader, _) = try fixture()
+        let (service, reader, bucket) = try fixture()
         let hits = try await service.geocode(
             query: "stanford university", limit: 1, zim: nil,
             kinds: ["place", "poi"])
         XCTAssertEqual(hits.first?.name, "Stanford University")
-        XCTAssertLessThanOrEqual(reader.searchChunkReads().count, 32,
-            "lowercase hash branch plus title-case hash branch, not all 256")
+        let lower = String(Geocoder.subBucketFor(name: "stanford university"), radix: 16)
+        let reads = reader.searchChunkReads()
+        XCTAssertTrue(reads.prefix(16).allSatisfy {
+            $0.hasPrefix("search-data/st-\(lower)-") || $0.hasPrefix("search-data/st-\(String(bucket, radix: 16))-")
+        }, "lowercase hash branch, then the title-case one, first: \(reads.prefix(40))")
     }
 
     func testNamedAreaFindsCityPastHundredsOfStreetMatches() async throws {

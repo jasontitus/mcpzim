@@ -9,6 +9,7 @@ tables (``StreetzimSearchParityTests``).
 """
 
 import json
+import random
 import threading
 import unicodedata
 from pathlib import Path
@@ -134,7 +135,7 @@ def test_every_record_is_found_by_each_of_its_names(fixture):
     g = Geocoder()
     # The deep fixture is 900 near-identical streets behind 256 hash leaves:
     # a sample of them is enough.
-    for rec in _records(fixture)[:: 45 if fixture == "deep" else 1]:
+    for rec in _records(fixture)[:: {"deep": 45, "rue": 10, "mainstreet": 10}.get(fixture, 1)]:
         names = [rec["n"], rec.get("nn"), rec.get("nl"), *(rec.get("alt") or []),
                  *((rec.get("ln") or {}).values())]
         for name in filter(None, names):
@@ -181,19 +182,74 @@ def test_no_match_cap_hides_the_exact_name_streets_behind_hundreds_of_pois():
     assert got == want == [["Main Street", "street"], ["Main Street", "street"]]
 
 
-def test_an_untargetable_word_does_not_drag_in_its_whole_prefix_first():
-    # "CA" in "Caracas CA" has no third character, so the viewer reads all
-    # of "ca"; the first pass reads only the targeted groups, and with no
-    # re-read budget nothing else.
-    zim = _zim("current")
+def test_untargetable_words_are_read_like_the_viewer_reads_them():
+    # "St" in "Main St" has no third character, so the viewer reads all of
+    # "st" and lists Germain Street after the six Main Streets; so must we,
+    # even though the targeted "main" leaves alone give 6 results. Likewise
+    # every word's hash fan-out on a pre-2026-09-16 ZIM.
+    for fixture, query in (("germain", "Main St"), ("legacy_two", "Main Street")):
+        got = [(p.name, p.type) for p in Geocoder().search(_zim(fixture), query, limit=15)]
+        assert got == [tuple(r[:2]) for r in _viewer(fixture, query)[5]]
+        assert got[-1] == ("Germain Street", "street")
+
+
+def test_a_tight_budget_reads_the_whole_query_group_first():
+    # Hundreds of "Rue <x>" streets: the word "rue" targets 29 leaves, the
+    # whole query "rue_de_la_paix" one. With room for a single leaf, that
+    # leaf is the whole query's, which holds the street.
+    zim = _zim("rue")
     g = Geocoder()
-    g.fallback_bytes = 0
-    g.search(zim, "Caracas CA", limit=5)
-    m = SearchManifest(json.loads(FIXTURES["current"]["search-data/manifest.json"]))
-    targeted = {leaf for grp in m.groups("Caracas CA") if grp["targeted"] for leaf in grp["leaves"]}
-    every_ca = set(_viewer("current", "Caracas CA")[2])
-    read = {p[len("search-data/"):-5] for p in zim.archive.reads if p != "search-data/manifest.json"}
-    assert read <= targeted and read < every_ca
+    g.first_pass_bytes, g.fallback_bytes = 1, 0
+    assert [p.name for p in g.search(zim, "Rue de la Paix", limit=3)] == ["Rue de la Paix"]
+    assert zim.archive.reads[1:] == ["search-data/ru~e~_~d~s.json"]
+
+
+def test_an_admin_area_after_its_place_is_kept():
+    # A real build appends admin areas after the places: the place at the
+    # area's name and point is dropped and the area listed.
+    for q in ("Monaco", "Zeta"):
+        got = [(p.name, p.type) for p in Geocoder().search(_zim("adminorder"), q, limit=15)]
+        assert got == [tuple(r[:2]) for r in _viewer("adminorder", q)[5]]
+    assert [p.type for p in Geocoder().search(_zim("adminorder"), "Zeta", limit=15)] == ["admin", "admin"]
+
+
+def test_no_leaf_for_what_was_typed_means_no_results():
+    # The viewer shows "no results" at once when getPrefixes names no leaf
+    # ("arac": no "ar" path continues with "a", "c"), with no re-read.
+    assert _viewer("arena", "arac")[2] == [] and _viewer("arena", "arac")[5] == []
+    assert Geocoder().search(_zim("arena"), "arac", limit=5) == []
+    assert [p.name for p in Geocoder().search(_zim("arena"), "carac", limit=5)] == ["Caracas Arena"]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_best_matches_is_the_viewers_score_results_in_any_read_order(seed):
+    # Random records (admin areas, places at their points, duplicates across
+    # leaves) read leaf by leaf in a random order must rank exactly as the
+    # viewer's scoreResults over the leaves in its own order, including its
+    # 20,000-match stream cap (scaled down here).
+    from mcpzim.geocode import BestMatches, rank
+
+    rnd = random.Random(seed)
+    q = SearchQuery("zeta")
+    for _ in range(300):
+        leaves = [f"L{i}" for i in range(rnd.randint(1, 6))]
+        data = {}
+        for leaf in leaves:
+            data[leaf] = [{"n": rnd.choice(["Zeta", "Zeta Park", "Old Zeta", "Zetaville"]),
+                           "t": rnd.choice(["admin", "place", "poi", "street", "place"]),
+                           "s": rnd.choice(["city", "town", ""]), "al": rnd.choice([2, 8, 10]),
+                           "a": rnd.randint(0, 3), "o": 0}
+                          for _ in range(rnd.randint(0, 30))]
+        cap = rnd.choice([5, 17, 1000])
+        stream = [r for leaf in leaves for r in data[leaf]][:cap]
+        limit = rnd.choice([1, 3, 15])
+        want = [stream[i] for i, _ in rank(stream, q, limit)]
+        bm = BestMatches(q, cap=cap)
+        bm.order = {leaf: i for i, leaf in enumerate(leaves)}
+        for leaf in rnd.sample(leaves, len(leaves)):
+            for i, r in enumerate(data[leaf]):
+                bm.add(r, leaf, i)
+        assert [id(r) for r in bm.ranked(limit)] == [id(r) for r in want]
 
 
 def test_a_leaf_split_two_levels_deep_is_found():

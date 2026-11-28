@@ -91,8 +91,9 @@ Verified against streetzim `203250a` (2026-11): the writer
 Unicode 3.2 code point, and real search-data written by streetzim's own
 passes (character, tier, range and hash leaves; a pre-2026-09-16 hash split,
 flat and tree-shaped; a word-rule-1 ZIM; exact-name streets behind hundreds of
-POIs; a leaf hash-split two levels deep) with the leaves and the ranked
-results the viewer gives for 123 queries.
+POIs; a leaf hash-split two levels deep; places before their admin areas, as
+builds write them; hot first words; old two-key hash fan-outs) with the leaves and the ranked
+results the viewer gives for 137 queries.
 
 ### Records
 
@@ -175,33 +176,35 @@ in reading order.
 
 ### How mcpzim reads them (and where it deliberately differs)
 
-The viewer streams every leaf of `getPrefixes` in a desktop browser; a phone
-answering an LLM cannot read GBs per query, so `geocode`
-(`DefaultZimService.searchPair`, Python `Geocoder.search`) reads the same
-leaves in two bounded passes and ranks exactly as the viewer would over what
-it read:
+The viewer streams every leaf of `getPrefixes` in a desktop browser.
+`geocode` (`DefaultZimService.searchPair`, Python `Geocoder.search`) reads
+exactly the same leaves and ranks exactly as the viewer does, so **on any
+ZIM where no read budget is reached its results are the viewer's** (the
+parity tests check this on every fixture):
 
-1. **First pass** (96 MB of leaves): every character-targeted group, every
-   plain (unsplit) chunk, and the whole query's group. Left for the second
-   pass: a word that cannot be targeted on a split prefix ("CA" in "Caracas
-   CA": no third character, so the viewer reads all of `ca`, GBs on a US
-   ZIM) and a word's pre-2026-09-16 hash fan-out (256 leaves; the whole
-   query's key is still read first, as before). Leaves are read places
-   first (tier `c`, plain chunks, `p`, hash leaves, `s`, `a`); no match
-   count stops the pass, so exact-name streets in tier `s` are read after
-   hundreds of POI matches in tier `p`.
-2. **Second pass**, when the first gives fewer than 5 results and targeting
-   or the deferred groups could add more: the viewer's whole-prefix re-read
-   minus the leaves already read, places first, within 48 MB. Its matches
-   are merged with the first pass's, never substituted. Skipped for
-   exact-name lookups (`near_named_place`): an exact name is in the whole
-   query's group.
+1. **First pass:** every group `getPrefixes` reads (each query word's
+   targeted leaves or whole prefix, and the whole query's), within 96 MB.
+2. **Re-read**, when that gives fewer than 5 results and some group was
+   targeted (as in `doSearchWords`; not when the plan names no leaf at all,
+   where the viewer shows "no results" at once): every leaf of the same
+   prefixes, minus those already read, within 48 MB, merged with the first
+   pass.
 
-Matches are kept as a bounded best-of set (`BestMatches`: at most
-4 × max(64, 2 × limit) records at a time) by the viewer's score, with dedup,
-the admin rule and ties resolved in the viewer's reading order, not the
-order leaves were read, so the priority reading only changes which leaves
-fit a budget. Other deliberate differences:
+Matches are the viewer's `streamFilterChunks` + `scoreResults`
+(`BestMatches`): the first 20,000 matches in the viewer's reading order (its
+`MAX_RESULTS`), deduplicated on name and point (a place at an admin area's
+name and point is dropped without counting as that copy, so the area listed
+after it is kept), ordered by score with ties in the viewer's leaf order —
+not the order leaves were read in. The budgets therefore only matter on a
+ZIM where a pass does not fit (a continent's hot prefix); there leaves are
+read most precise first, so results degrade toward the exact name: the
+whole query's group, then the targeted groups smallest first (by manifest
+record counts), then the untargeted ones (a 2-character word's whole
+prefix; an old hash fan-out with the branch an exact name hashes to first).
+On one ZIM every query variant (`geocodeVariants`, Swift) is answered from
+one scan of each leaf. There is no early stop by match count: none is
+provably exact (a later leaf can always hold a higher-scoring or tie-winning
+record). Other deliberate differences:
 
 * No proximity factor (no map centre).
 * `kinds=["addr"]` reads addresses, and plans the `a` tier of a split
@@ -209,14 +212,14 @@ fit a budget. Other deliberate differences:
 * A leaf hash-split two levels deep (`ca~r~r~e~s-3-a`, every first-level
   bucket split again, so no `ca~r~r~e~s-3` chunk) is resolved: every
   ancestor of a hash leaf is registered. The viewer's `_hashParents`
-  registers only the immediate parent and reads nothing there (it recovers
-  only through its whole-prefix re-read); the parity tables use the viewer
-  with that patched and record what the real one reads (`realLeaves`).
+  registers only the immediate parent and reads nothing there (so it shows
+  no results); the parity tables use the viewer with that patched and record
+  what the real one reads and returns (`realLeaves`, `realResults`).
 * `sub_chunks` chains deeper than 32 levels (the writer nests at most 5)
   are malformed and not followed.
-* On a pre-2026-09-16 hash-split prefix a single-result lookup reads the
-  branch the exact name hashes to first and stops at the first exact match
-  (as before).
+* On a pre-2026-09-16 hash-split prefix the branch an exact name hashes to
+  is read first, but reading no longer stops at the first exact match (a
+  same-name city elsewhere outranks it in the viewer).
 * A "…, <place>" qualifier (`geocodeVariants`) is compared under the
   writer's fold and, as before the fold changed, under Foundation's
   diacritic folding (", Tromso" still matches "Tromsø" where Foundation

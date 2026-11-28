@@ -381,6 +381,74 @@ def main_street_features() -> list[dict]:
     return out
 
 
+def germain_features() -> list[dict]:
+    """Six "Main Street"s and a "Germain Street" among hot "st" names: the
+    viewer reads all of "st" for the 2-character word "St" and lists
+    Germain Street after the six exact names."""
+    out = [feat("Main Street", "street", 41.0 + i / 100, -76.0, "residential", f"Town{i}") for i in range(6)]
+    out += [feat("Germain Street", "street", 42.0, -77.0, "residential", "Halifax")]
+    out += [feat(f"Stone Road {i}", "street", 40 + i / 1000, -70.0, "residential", "X") for i in range(80)]
+    out += [feat(f"Station {i}", "poi", 40 + i / 1000, -71.0, "station", "X") for i in range(80)]
+    out += [feat(f"Market {i}", "poi", 40 + i / 1000, -72.0, "shop", "X") for i in range(80)]
+    return out
+
+
+def admin_order_features() -> list[dict]:
+    """Places followed by the administrative areas at their name and point,
+    the order a real build writes them (admin areas are appended last)."""
+    return [feat("Monaco", "place", 43.7384, 7.4246, "city", ""),
+            feat("Monaco", "admin", 43.7384, 7.4246, "country", "", admin_level=2),
+            feat("Zeta", "place", 1.0, 1.0, "town", "Q"),
+            feat("Zeta", "admin", 1.0, 1.0, "city", "Q", admin_level=8),
+            feat("Zeta", "admin", 2.0, 2.0, "city", "Q", admin_level=8),
+            feat("Zeta", "place", 2.0, 2.0, "town", "Q")]
+
+
+def arena_features() -> list[dict]:
+    """A query ("arac") whose word target finds no records but whose
+    whole-prefix re-read finds a mid-word match (Caracas Arena)."""
+    out = [feat(f"Arlington {i}", "street", 38 + i / 1000, -77.0, "residential", "VA") for i in range(60)]
+    out += [feat(f"Arbor {i}", "poi", 38 + i / 1000, -78.0, "shop", "VA") for i in range(60)]
+    out += [feat("Caracas Arena", "poi", 10.5, -66.9, "stadium", "Caracas")]
+    out += [feat(f"Cafe {i}", "poi", 10 + i / 1000, -66.0, "cafe", "X") for i in range(60)]
+    return out
+
+
+def rue_features() -> list[dict]:
+    """Hundreds of "Rue <x>" streets and one "Rue de la Paix": under a tight
+    budget the whole query's group (the most precise) must be read first."""
+    import random
+    rnd = random.Random(5)
+    out = []
+    for i in range(400):
+        w = "".join(rnd.choice("bcdfghjklmnprstvz") + rnd.choice("aeiou") for _ in range(3))
+        out.append(feat(f"Rue {w.capitalize()}", "street", 48 + i / 1e4, 2.3, "residential", "Paris"))
+    out += [feat("Rue de la Paix", "street", 48.869, 2.331, "residential", "Paris")]
+    return out
+
+
+def legacy_two_keys() -> dict[str, str]:
+    """Old hash fan-outs of two keys ("ma", "st") with "Main Street" in both
+    and "Germain Street" only under "st" and its own "ge"."""
+    def rec(n, a, o):
+        return {"n": n, "t": "street", "s": "residential", "a": a, "o": o, "l": "Town"}
+    ma = [rec("Main Street", 41 + i / 100, -76.0) for i in range(6)] + [rec(f"Maple {i}", 1 + i / 1000, 2.0) for i in range(40)]
+    st = ([rec("Main Street", 41 + i / 100, -76.0) for i in range(6)] + [rec("Germain Street", 42.0, -77.0)]
+          + [rec(f"Stone {i}", 3 + i / 1000, 2.0) for i in range(40)])
+    files, chunks, sub = {}, {}, {}
+    for key, recs in (("ma", ma), ("st", st)):
+        leaves = split_records_recursive(recs, key, threshold_bytes=600, n_buckets=16, max_depth=2)
+        for name, data, cnt in leaves:
+            files[f"search-data/{name}.json"] = data.decode("utf-8")
+            chunks[name] = cnt
+        sub[key] = sorted(n for n, _, _ in leaves)
+    files["search-data/ge.json"] = json.dumps([rec("Germain Street", 42.0, -77.0)], separators=(",", ":"))
+    chunks["ge"] = 1
+    files["search-data/manifest.json"] = json.dumps(
+        {"total": len(ma) + len(st) - 6, "chunks": chunks, "sub_chunks": sub}, separators=(",", ":"))
+    return dict(sorted(files.items()))
+
+
 def deep_features() -> list[dict]:
     """Enough distinct street names under one character leaf that its hash
     split goes two levels deep (every first-level bucket split again)."""
@@ -435,6 +503,11 @@ QUERIES = {
     "rule1": ["เชียงใหม่", "พัทยา", "कोलकाता", "Bangkok", "ยงใหม"],
     "mainstreet": ["Main Street", "main street", "Main Street Deli 7"],
     "deep": ["Carrera Siete", "Carrera Siete 15", "Casa Grande"],
+    "germain": ["Main St", "main st", "Main Street"],
+    "adminorder": ["Monaco", "Zeta"],
+    "arena": ["arac", "Arac", "carac"],
+    "rue": ["Rue de la Paix", "rue de la paix", "Paix"],
+    "legacy_two": ["Main Street", "main street", "Germain"],
 }
 
 
@@ -655,6 +728,12 @@ def main() -> None:
         "rule1": rule1_fixture(),
         "mainstreet": only_keys(written_fixture(split_mb=0.01, feats=main_street_features()), {"ma", "st"}),
         "deep": only_keys(written_fixture(split_mb=0.004, feats=deep_features()), {"ca"}),
+        "germain": only_keys(written_fixture(split_mb=0.004, feats=germain_features()), {"ma", "st"}),
+        "adminorder": {k: v for k, v in written_fixture(split_mb=0.004, feats=admin_order_features()).items()
+                       if k.startswith("search-data/")},
+        "arena": only_keys(written_fixture(split_mb=0.004, feats=arena_features()), {"ar", "ca"}),
+        "rue": only_keys(written_fixture(split_mb=0.004, feats=rue_features()), {"ru", "pa", "de", "la"}),
+        "legacy_two": legacy_two_keys(),
     }
     ans = oracle(fixtures)
     check_agreement(rows, ans["names"])

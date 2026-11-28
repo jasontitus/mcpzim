@@ -417,19 +417,6 @@ class SearchManifest:
         return out, targeted
 
 
-def _tier_rank(leaf: str) -> int:
-    """Reading priority: places (``~c``), plain chunks, POIs, hash leaves,
-    streets, addresses."""
-    _, sep, tier = leaf.rpartition("~")
-    if not sep:
-        return 3 if "-" in leaf else 1
-    return {"c": 0, "p": 2, "s": 4}.get(tier[:1], 5)
-
-
-def _by_tier(leaves: list[str]) -> list[str]:
-    return sorted(leaves, key=_tier_rank)  # stable
-
-
 # ---------------------------------------------------------------------------
 # Matching and ranking (viewer _szFormsContain / _szTextScore / scoreResults)
 # ---------------------------------------------------------------------------
@@ -600,43 +587,50 @@ def rank(entries: list[dict], q: SearchQuery, limit: int) -> list[tuple[int, int
 
 
 class BestMatches:
-    """The best matches across leaves in bounded memory: the viewer's
-    ``scoreResults`` (dedup on name and point, the first copy in the viewer's
-    reading order winning; a non-admin record at an admin area's name and
-    point dropped; score descending, ties in reading order) over at most
-    ``4 * keep`` records at a time. Reading order comes from ``order`` (leaf
-    -> position in the viewer's list), not from the order leaves were read."""
+    """The viewer's ``streamFilterChunks`` + ``scoreResults`` over leaves
+    read in any order: the first ``cap`` (the viewer's ``MAX_RESULTS``,
+    20,000) matching records in the viewer's reading order, deduplicated on
+    name and point (the first copy wins; a non-admin record at an admin
+    area's name and point is dropped without counting as that copy),
+    ordered by score with ties in reading order. Reading order comes from
+    ``order`` (leaf -> position in the viewer's list) and the record index,
+    not from the order leaves were read. At most 1.25 x ``cap`` records are
+    held (the latest positions go first: the viewer never sees them)."""
 
-    def __init__(self, q: SearchQuery, keep: int) -> None:
+    VIEWER_CAP = 20_000
+
+    def __init__(self, q: SearchQuery, cap: int = VIEWER_CAP) -> None:
         self.q = q
-        self.keep = max(keep, 5)
+        self.cap = max(cap, 1)
         self.order: dict[str, int] = {}
         self._entries: list[tuple[int, str, int, tuple, bool, dict]] = []
-        self._admin_keys: set[tuple] = set()
 
     def add(self, rec: dict, leaf: str, index: int) -> None:
         s = text_score(rec, self.q)
         if s < 0:
             return
-        key = _dedup_key(rec)
-        admin = rec.get("t") == "admin"
-        if admin:
-            self._admin_keys.add(key)
-        self._entries.append((s, leaf, index, key, admin, rec))
-        if len(self._entries) > 4 * self.keep:
-            self._entries = self._ranked(self.keep)
+        self._entries.append((s, leaf, index, _dedup_key(rec), rec.get("t") == "admin", rec))
+        if len(self._entries) > self.cap + self.cap // 4:
+            self._entries = self._stream()
+
+    def _stream(self) -> list:
+        unknown = 1 << 60
+        return sorted(self._entries, key=lambda e: (self.order.get(e[1], unknown), e[1], e[2]))[: self.cap]
 
     def _ranked(self, limit: int) -> list:
-        unknown = 1 << 60
-        by_pos = sorted(self._entries, key=lambda e: (self.order.get(e[1], unknown), e[1], e[2]))
+        stream = self._stream()
+        admin_keys = {e[3] for e in stream if e[4]}
         seen: set[tuple] = set()
         kept = []
-        for e in by_pos:
+        for e in stream:
+            # The viewer's order: skip a duplicate, then drop a place at an
+            # admin area's name and point WITHOUT marking its key, so the
+            # area after it (the writer appends areas last) still counts.
             if e[3] in seen:
                 continue
-            seen.add(e[3])
-            if not e[4] and e[3] in self._admin_keys:
+            if not e[4] and e[3] in admin_keys:
                 continue
+            seen.add(e[3])
             kept.append(e)
         kept.sort(key=lambda e: -e[0])  # stable: ties keep reading order
         return kept[:limit]
@@ -776,15 +770,17 @@ class Geocoder:
     ) -> list[Place]:
         """The places the map viewer would list for ``query``, best first.
 
-        First pass: every character-targeted group of leaves, every plain
-        chunk, and the whole query's prefix, places first, within
-        ``first_pass_bytes`` (a word that cannot be targeted on a split
-        prefix -- "CA" in "Caracas CA" -- or a word's pre-2026-09-16 hash
-        fan-out is left for the second pass). Second pass, when that gives
-        fewer than 5 results: the viewer's whole-prefix re-read, minus the
-        leaves already read, places first, within ``fallback_bytes``; its
-        matches are merged, never substituted. Results are the best by the
-        viewer's score, ties in the viewer's reading order."""
+        Both passes read exactly the viewer's leaves and rank exactly as it
+        does (ties in its reading order), so on a ZIM where the budgets are
+        not reached the results are the viewer's: the first pass reads every
+        group ``getPrefixes`` reads, and when that gives fewer than 5
+        results with any targeting, the viewer's whole-prefix re-read is
+        merged in. The budgets (``first_pass_bytes``, ``fallback_bytes``)
+        only decide what a pass leaves out when it does not fit; to degrade
+        toward the most precise leaves they are read in this order: the whole
+        query's group, the targeted groups smallest first, then the
+        untargeted ones smallest first (an old hash fan-out with the branch
+        an exact name hashes to first)."""
         query = (query or "").strip()
         if not query or limit <= 0:
             return []
@@ -803,11 +799,10 @@ class Geocoder:
                 return False
             return forms_contain(rec, q)
 
-        best = BestMatches(q, max(64, 2 * limit))
+        best = BestMatches(q)
         read: set[str] = set()
-        exact: list[dict] = []
 
-        def read_leaves(leaves: list[str], budget: int, prioritized: bool = False) -> None:
+        def read_leaves(leaves: list[str], budget: int) -> None:
             spent = 0
             for leaf in leaves:
                 if leaf in read:
@@ -815,16 +810,8 @@ class Geocoder:
                 if spent >= budget:
                     log.info("geocode: stopped at the %d MB search budget", budget >> 20)
                     return
-
-                def each(rec: dict, i: int, leaf: str = leaf) -> None:
-                    best.add(rec, leaf, i)
-                    if prioritized and not exact and has_exact_name(rec, q) and _place(rec) is not None:
-                        exact.append(rec)
-
                 read.add(leaf)
-                spent += self._scan(zim, leaf, keep, each)
-                if exact:
-                    return
+                spent += self._scan(zim, leaf, keep, lambda rec, i, leaf=leaf: best.add(rec, leaf, i))
 
         def results() -> list[Place]:
             places: list[Place] = []
@@ -841,42 +828,42 @@ class Geocoder:
             read_leaves([normalize_prefix(query)], self.first_pass_bytes)  # legacy: no manifest
             return results()
 
+        def order(groups: list[dict]) -> dict[str, int]:
+            o: dict[str, int] = {}
+            for g in groups:
+                for leaf in g["leaves"]:
+                    o.setdefault(leaf, len(o))
+            return o
+
+        def reading_order(groups: list[dict]) -> list[str]:
+            def size(g: dict) -> int:
+                return sum(max(1, _int(manifest.chunks.get(leaf)) or 1) for leaf in g["leaves"])
+
+            whole = [g for g in groups if g["whole"]]
+            targeted = sorted((g for g in groups if not g["whole"] and g["targeted"]), key=size)
+            rest = sorted((g for g in groups if not g["whole"] and not g["targeted"]), key=size)
+            out: dict[str, None] = {}
+            for g in whole + targeted + rest:
+                leaves = g["leaves"]
+                if not g["targeted"] and any("-" in x and "~" not in x for x in leaves):
+                    leaves = prioritize_leaves(leaves, "", query)
+                out.update(dict.fromkeys(leaves))
+            return list(out)
+
         addresses = True if wants_addrs else None
         groups = manifest.groups(query, addresses=addresses)
-        any_targeted = any(g["targeted"] for g in groups)
-
-        def first_pass(g: dict) -> bool:
-            return g["targeted"] or len(g["leaves"]) <= 1 or g["whole"]
-
-        skipped = any(g["leaves"] and not first_pass(g) for g in groups)
-        order: dict[str, int] = {}
-        for g in groups:
-            for leaf in g["leaves"]:
-                order.setdefault(leaf, len(order))
-        best.order = order
-        first = list(dict.fromkeys(leaf for g in groups if first_pass(g) for leaf in g["leaves"]))
-        whole_group = groups[-1]
-        hashed = (not any_targeted and len(whole_group["leaves"]) > 1
-                  and all("-" in leaf and "~" not in leaf for leaf in whole_group["leaves"]))
-        if limit == 1 and hashed:
-            # Old hash fan-out, one result wanted: the predicted branch first.
-            lead = prioritize_leaves(whole_group["leaves"], "", query)
-            read_leaves(lead + [x for x in first if x not in set(whole_group["leaves"])],
-                        self.first_pass_bytes, prioritized=True)
-            if exact:
-                return [_place(exact[0])]  # type: ignore[list-item]
-        else:
-            read_leaves(_by_tier(first), self.first_pass_bytes)
-
-        if (any_targeted or skipped) and len(best.ranked(5)) < 5:
-            whole, _ = manifest.plan(query, no_targeting=True, addresses=addresses)
-            if any_targeted:
-                # The viewer's results then come from its whole-prefix read.
-                o: dict[str, int] = {}
-                for leaf in whole + first:
-                    o.setdefault(leaf, len(o))
-                best.order = o
-            read_leaves(_by_tier(whole), self.fallback_bytes)
+        best.order = order(groups)
+        if not best.order:
+            return []  # the viewer: no leaf for what was typed means no results, no re-read
+        read_leaves(reading_order(groups), self.first_pass_bytes)
+        if any(g["targeted"] for g in groups) and len(best.ranked(5)) < 5:
+            whole_groups = manifest.groups(query, no_targeting=True, addresses=addresses)
+            # The viewer's results then come from its whole-prefix read.
+            o = order(whole_groups)
+            for leaf in best.order:
+                o.setdefault(leaf, len(o))
+            best.order = o
+            read_leaves(reading_order(whole_groups), self.fallback_bytes)
         return results()
 
 

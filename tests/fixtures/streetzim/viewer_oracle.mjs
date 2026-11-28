@@ -117,9 +117,11 @@ function stream(files, leaves, query, V) {
 function search(V, files, q) {
   const targeted = V.getPrefixes(q);
   const whole = V.getPrefixes(q, { noTargeting: true });
-  let scored = V.scoreResults(stream(files, targeted, q, V), q);
+  // doSearchWords renders "no results" at once when getPrefixes names no
+  // leaf at all (a typed path no declared path covers): no re-read.
+  let scored = targeted.length ? V.scoreResults(stream(files, targeted, q, V), q) : [];
   let fellBack = false;
-  if (scored.length < 5 && targeted.targeted) {
+  if (targeted.length && scored.length < 5 && targeted.targeted) {
     scored = V.scoreResults(stream(files, whole, q, V), q);
     fellBack = true;
   }

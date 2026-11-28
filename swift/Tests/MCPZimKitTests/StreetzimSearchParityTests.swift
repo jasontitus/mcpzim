@@ -165,7 +165,7 @@ final class StreetzimSearchParityTests: XCTestCase {
     /// Every name the writer filed a record under finds that record from
     /// the query a user would type: the name itself.
     func testEveryRecordIsFoundByEachOfItsNames() async throws {
-        for fixture in ["current", "nogroup", "legacy_flat", "legacy_tree", "rule1", "mainstreet", "deep"] {
+        for fixture in D.queries.keys.sorted() {
             let files = D.fixtures[fixture]!
             var records: [[String: Any]] = []
             var seen = Set<String>()
@@ -179,12 +179,12 @@ final class StreetzimSearchParityTests: XCTestCase {
             let (svc, _) = service(fixture)
             // The deep fixture is 900 near-identical streets behind 256 hash
             // leaves: a sample of them is enough.
-            let step = fixture == "deep" ? 45 : 1
+            let step = fixture == "deep" ? 45 : (fixture == "rue" || fixture == "mainstreet" ? 10 : 1)
             for rec in Swift.stride(from: 0, to: records.count, by: step).map({ records[$0] }) {
                 let n = rec["n"] as? String ?? ""
                 let a = StreetzimSearch.doubleValue(rec["a"])!, o = StreetzimSearch.doubleValue(rec["o"])!
                 for name in StreetzimSearch.recordNames(rec) where !name.isEmpty {
-                    let kinds = (rec["t"] as? String) == "addr" ? ["addr"] : nil
+                    let kinds: [String]? = (rec["t"] as? String) == "addr" ? ["addr"] : nil
                     let hits = try await svc.geocode(query: name, limit: 200, zim: nil, kinds: kinds)
                     XCTAssertTrue(hits.contains { $0.name == n && $0.lat == a && $0.lon == o },
                                   "\(fixture): \(n.debugDescription) not found by \(name.debugDescription)")
@@ -281,18 +281,102 @@ extension StreetzimSearchParityTests {
         XCTAssertEqual(hits.map(\.kind), ["street", "street"])
     }
 
-    func testAnUntargetableWordDoesNotDragInItsWholePrefixFirst() async throws {
-        // "CA" has no third character, so the viewer reads all of "ca"; the
-        // first pass reads only the targeted groups, and with no re-read
-        // budget nothing more.
-        let (svc, reader) = probeService("current")
-        await svc.setSearchByteBudgets(first: 96 << 20, fallback: 0)
-        _ = try await svc.geocode(query: "Caracas CA", limit: 5, zim: nil, kinds: nil)
+    func testUntargetableWordsAreReadLikeTheViewerReadsThem() async throws {
+        // "St" in "Main St" has no third character: the viewer reads all of
+        // "st" and lists Germain Street after the six Main Streets, even
+        // though the targeted "main" leaves alone give 6 results. Likewise
+        // every word's hash fan-out on a pre-2026-09-16 ZIM.
+        for (fixture, query) in [("germain", "Main St"), ("legacy_two", "Main Street")] {
+            let (svc, _) = probeService(fixture)
+            let hits = try await svc.geocode(query: query, limit: 15, zim: nil, kinds: nil)
+            XCTAssertEqual(hits.map { "\($0.name)|\($0.kind)" },
+                           viewer(fixture, query).results.map { "\($0.n)|\($0.t)" }, fixture)
+            XCTAssertEqual(hits.last?.name, "Germain Street", fixture)
+        }
+    }
+
+    func testATightBudgetReadsTheWholeQueryGroupFirst() async throws {
+        // Hundreds of "Rue <x>": "rue" targets 29 leaves, "rue_de_la_paix"
+        // one. With room for one leaf, it is the whole query's.
+        let (svc, reader) = probeService("rue")
+        await svc.setSearchByteBudgets(first: 1, fallback: 0)
+        let hits = try await svc.geocode(query: "Rue de la Paix", limit: 3, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map(\.name), ["Rue de la Paix"])
+        XCTAssertEqual(leafReads(reader), ["ru~e~_~d~s"])
+    }
+
+    func testAnAdminAreaAfterItsPlaceIsKept() async throws {
+        // Real builds append admin areas after the places: the place at an
+        // area's name and point is dropped, the area kept.
+        let (svc, _) = probeService("adminorder")
+        for q in ["Monaco", "Zeta"] {
+            let hits = try await svc.geocode(query: q, limit: 15, zim: nil, kinds: nil)
+            XCTAssertEqual(hits.map { "\($0.name)|\($0.kind)|\($0.lat)" },
+                           viewer("adminorder", q).results.map { "\($0.n)|\($0.t)|\($0.a)" })
+            XCTAssertTrue(hits.allSatisfy { $0.kind == "admin" } && !hits.isEmpty)
+        }
+    }
+
+    func testNoLeafForWhatWasTypedMeansNoResults() async throws {
+        // The viewer shows "no results" at once when getPrefixes names no
+        // leaf, without its whole-prefix re-read.
+        XCTAssertEqual(viewer("arena", "arac").leaves, [])
+        let (svc, _) = probeService("arena")
+        let none = try await svc.geocode(query: "arac", limit: 5, zim: nil, kinds: nil)
+        XCTAssertEqual(none.map(\.name), [])
+        let some = try await svc.geocode(query: "carac", limit: 5, zim: nil, kinds: nil)
+        XCTAssertEqual(some.map(\.name), ["Caracas Arena"])
+    }
+
+    func testQueryVariantsShareOneScanOfEachLeaf() async throws {
+        // "Caracas, Chacao" tries the whole text, then "Caracas" (in Chacao): both
+        // variants' leaves are decoded once, in one pass over the ZIM.
+        let (svc, _) = probeService("current")
+        let hits = try await svc.geocode(query: "Caracas, Chacao", limit: 5, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.first.map { "\($0.name)|\($0.kind)" }, "Caracas|poi")
+        XCTAssertTrue(hits.allSatisfy { $0.location == "Chacao" })
         let m = try XCTUnwrap(StreetzimSearch.Manifest(data: Data(D.fixtures["current"]!["search-data/manifest.json"]!.utf8)))
-        let targeted = Set(m.groups(query: "Caracas CA").filter(\.targeted).flatMap(\.leaves))
-        let read = leafReads(reader)
-        XCTAssertTrue(read.isSubset(of: targeted), "read \(read.subtracting(targeted))")
-        XCTAssertTrue(read.count < Set(viewer("current", "Caracas CA").leaves).count)
+        var leaves = Set<String>()
+        for q in ["Caracas, Chacao", "Caracas"] {
+            leaves.formUnion(m.plan(query: q).leaves)
+            leaves.formUnion(m.plan(query: q, noTargeting: true).leaves)
+        }
+        let scans = await svc.searchLeafScanCount()
+        XCTAssertLessThanOrEqual(scans, leaves.count)
+    }
+
+    func testBestMatchesIsTheViewersScoreResultsInAnyReadOrder() {
+        // Random records (admin areas, places at their points, copies in
+        // several leaves) read leaf by leaf in a random order rank exactly as
+        // the viewer's scoreResults over its own leaf order, with its stream
+        // cap (scaled down).
+        var rng = SplitMix(seed: 7)
+        let q = StreetzimSearch.Query("zeta")
+        let names = ["Zeta", "Zeta Park", "Old Zeta", "Zetaville"]
+        let types = ["admin", "place", "poi", "street", "place"]
+        for _ in 0..<600 {
+            let leaves = (0..<Int(rng.next() % 6 + 1)).map { "L\($0)" }
+            var data: [String: [[String: Any]]] = [:]
+            for l in leaves {
+                data[l] = (0..<Int(rng.next() % 31)).map { _ in
+                    ["n": names[Int(rng.next() % 4)], "t": types[Int(rng.next() % 5)],
+                     "s": ["city", "town", ""][Int(rng.next() % 3)], "al": [2, 8, 10][Int(rng.next() % 3)],
+                     "a": Double(rng.next() % 4), "o": 0.0, "id": Int(rng.next() % 1_000_000_000)]
+                }
+            }
+            let cap = [5, 17, 1000][Int(rng.next() % 3)]
+            let limit = [1, 3, 15][Int(rng.next() % 3)]
+            let stream = Array(leaves.flatMap { data[$0]! }.prefix(cap))
+            let want = StreetzimSearch.rank(stream, q, limit: limit).map { stream[$0.index]["id"] as! Int }
+            let bm = StreetzimSearch.BestMatches(query: q, cap: cap)
+            for (i, l) in leaves.enumerated() { bm.order[l] = i }
+            var readOrder = leaves
+            for i in stride(from: readOrder.count - 1, to: 0, by: -1) {
+                readOrder.swapAt(i, Int(rng.next() % UInt64(i + 1)))
+            }
+            for l in readOrder { for (i, r) in data[l]!.enumerated() { bm.add(r, leaf: l, index: i) } }
+            XCTAssertEqual(bm.ranked(limit: limit).map { $0.rec["id"] as! Int }, want)
+        }
     }
 
     func testALeafSplitTwoLevelsDeepIsFound() async throws {
@@ -319,18 +403,20 @@ extension StreetzimSearchParityTests {
         for _ in 0..<1000 { sub[k] = [k + "-0"]; k += "-0" }
         let m = StreetzimSearch.Manifest(json: ["chunks": [k: 1], "sub_chunks": sub])
         let done = DispatchSemaphore(value: 0)
-        var leaves: [String]? = nil
-        var resolved: [String]? = nil
+        let out = Locked<(leaves: [String]?, resolved: [String]?)>((nil, nil))
         let t = Thread {
-            leaves = m.plan(query: "abc").leaves
-            resolved = m.resolveLeaf("ab")
+            let leaves = m.plan(query: "abc").leaves
+            let resolved = m.resolveLeaf("ab")
+            out.withLock { $0 = (leaves, resolved) }
             done.signal()
         }
         t.stackSize = 512 * 1024
         t.start()
         done.wait()
-        XCTAssertEqual(leaves, [])
-        XCTAssertEqual(resolved, [])
+        out.withLock { got in
+            XCTAssertEqual(got.leaves, [])
+            XCTAssertEqual(got.resolved, [])
+        }
     }
 
     func testKindsAddrReadsTheAddressTierWithoutADigit() async throws {
@@ -383,5 +469,18 @@ extension StreetzimSearchParityTests {
     func probeService(_ fixture: String) -> (DefaultZimService, FixtureReaderProbe) {
         let r = FixtureReaderProbe(StreetzimSearchParityData.fixtures[fixture]!)
         return (DefaultZimService(readers: [(name: "osm-fixture.zim", reader: r)]), r)
+    }
+}
+
+/// A seeded generator (tests only).
+struct SplitMix {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
     }
 }

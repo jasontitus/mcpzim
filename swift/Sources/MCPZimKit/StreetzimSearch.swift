@@ -789,14 +789,17 @@ final class Locked<Value>: @unchecked Sendable {
 }
 
 extension StreetzimSearch {
-    /// The best matches of a query across leaves, in bounded memory: the
-    /// viewer's `scoreResults` (dedup on name and point, the first copy in
-    /// the viewer's reading order winning; a non-admin record at an admin
-    /// area's name and point dropped; score descending, ties in reading
-    /// order) over at most `4 × keep` records at a time. Reading order is
-    /// the viewer's leaf order (`order`), not the order leaves were read in,
-    /// so a reader may fetch leaves by priority without changing which
-    /// record wins a tie.
+    /// The viewer's `streamFilterChunks` + `scoreResults` over leaves read
+    /// in any order: the viewer keeps the first 20,000 matching records in
+    /// its reading order (`MAX_RESULTS`), then deduplicates on name and
+    /// point (the first copy wins; a non-admin record at an admin area's
+    /// name and point is dropped without counting as that copy) and orders
+    /// by score, ties in reading order. Reading order is the viewer's leaf
+    /// order (`order`) then the record's index, not the order leaves were
+    /// read in, so a reader may fetch leaves by priority and still get the
+    /// viewer's answer. Memory: at most 1.25 × `cap` records (the ones with
+    /// the latest positions are dropped first, as the viewer never sees
+    /// them).
     final class BestMatches {
         struct Entry {
             let rec: [String: Any]
@@ -806,16 +809,17 @@ extension StreetzimSearch {
             let key: DedupKey
             let admin: Bool
         }
+        /// The viewer's `MAX_RESULTS`.
+        static let viewerCap = 20_000
         let query: Query
-        let keep: Int
+        let cap: Int
         private var entries: [Entry] = []
-        private var adminKeys = Set<DedupKey>()
         /// Leaf → its position in the viewer's reading order.
         var order: [String: Int] = [:]
 
-        init(query: Query, keep: Int) {
+        init(query: Query, cap: Int = BestMatches.viewerCap) {
             self.query = query
-            self.keep = max(keep, 5)
+            self.cap = max(cap, 1)
         }
 
         var isEmpty: Bool { entries.isEmpty }
@@ -823,26 +827,35 @@ extension StreetzimSearch {
         func add(_ rec: [String: Any], leaf: String, index: Int) {
             let s = textScore(rec, query)
             guard s >= 0 else { return }
-            let key = DedupKey(rec)
-            let admin = (rec["t"] as? String) == "admin"
-            if admin { adminKeys.insert(key) }
-            entries.append(Entry(rec: rec, score: s, leaf: leaf, index: index, key: key, admin: admin))
-            if entries.count > 4 * keep { entries = ranked(limit: keep) }
+            entries.append(Entry(rec: rec, score: s, leaf: leaf, index: index, key: DedupKey(rec),
+                                 admin: (rec["t"] as? String) == "admin"))
+            if entries.count > cap + cap / 4 { entries = Array(inViewerOrder().prefix(cap)) }
         }
 
-        func ranked(limit: Int) -> [Entry] {
+        private func inViewerOrder() -> [Entry] {
             let unknown = Int.max / 2
-            let byPosition = entries.sorted {
+            return entries.sorted {
                 let a = order[$0.leaf] ?? unknown, b = order[$1.leaf] ?? unknown
                 if a != b { return a < b }
                 if $0.leaf != $1.leaf { return $0.leaf < $1.leaf }
                 return $0.index < $1.index
             }
+        }
+
+        func ranked(limit: Int) -> [Entry] {
+            let stream = inViewerOrder().prefix(cap)
+            var adminKeys = Set<DedupKey>()
+            for e in stream where e.admin { adminKeys.insert(e.key) }
             var seen = Set<DedupKey>()
             var kept: [Entry] = []
-            for e in byPosition {
-                guard seen.insert(e.key).inserted else { continue }
+            for e in stream {
+                // The viewer's order: a duplicate is skipped, then a place at
+                // an admin area's name and point is dropped WITHOUT marking
+                // its key, so the area after it still counts (the writer
+                // appends admin areas after the places).
+                if seen.contains(e.key) { continue }
                 if !e.admin && adminKeys.contains(e.key) { continue }
+                seen.insert(e.key)
                 kept.append(e)
             }
             let sorted = kept.enumerated().sorted {
