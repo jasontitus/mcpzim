@@ -90,8 +90,9 @@ Verified against streetzim `203250a` (2026-11): the writer
 (Python) check: keys for 95 names in every script, the fold over every
 Unicode 3.2 code point, and real search-data written by streetzim's own
 passes (character, tier, range and hash leaves; a pre-2026-09-16 hash split,
-flat and tree-shaped; a word-rule-1 ZIM) with the leaves and the ranked
-results the viewer gives for 112 queries.
+flat and tree-shaped; a word-rule-1 ZIM; exact-name streets behind hundreds of
+POIs; a leaf hash-split two levels deep) with the leaves and the ranked
+results the viewer gives for 123 queries.
 
 ### Records
 
@@ -172,16 +173,54 @@ hides a non-admin record with its name and point. The viewer multiplies by a
 proximity factor; mcpzim has no map view and ranks by the text score, ties
 in reading order.
 
-### Where mcpzim deliberately differs
+### How mcpzim reads them (and where it deliberately differs)
+
+The viewer streams every leaf of `getPrefixes` in a desktop browser; a phone
+answering an LLM cannot read GBs per query, so `geocode`
+(`DefaultZimService.searchPair`, Python `Geocoder.search`) reads the same
+leaves in two bounded passes and ranks exactly as the viewer would over what
+it read:
+
+1. **First pass** (96 MB of leaves): every character-targeted group, every
+   plain (unsplit) chunk, and the whole query's group. Left for the second
+   pass: a word that cannot be targeted on a split prefix ("CA" in "Caracas
+   CA": no third character, so the viewer reads all of `ca`, GBs on a US
+   ZIM) and a word's pre-2026-09-16 hash fan-out (256 leaves; the whole
+   query's key is still read first, as before). Leaves are read places
+   first (tier `c`, plain chunks, `p`, hash leaves, `s`, `a`); no match
+   count stops the pass, so exact-name streets in tier `s` are read after
+   hundreds of POI matches in tier `p`.
+2. **Second pass**, when the first gives fewer than 5 results and targeting
+   or the deferred groups could add more: the viewer's whole-prefix re-read
+   minus the leaves already read, places first, within 48 MB. Its matches
+   are merged with the first pass's, never substituted. Skipped for
+   exact-name lookups (`near_named_place`): an exact name is in the whole
+   query's group.
+
+Matches are kept as a bounded best-of set (`BestMatches`: at most
+4 × max(64, 2 × limit) records at a time) by the viewer's score, with dedup,
+the admin rule and ties resolved in the viewer's reading order, not the
+order leaves were read, so the priority reading only changes which leaves
+fit a budget. Other deliberate differences:
 
 * No proximity factor (no map centre).
-* `kinds=["addr"]` reads addresses without a digit in the query.
-* The few-results whole-prefix re-read is capped at 48 MB of leaves, and is
-  skipped for exact-name lookups (`near_named_place`), whose match is always
-  in the targeted leaves.
+* `kinds=["addr"]` reads addresses, and plans the `a` tier of a split
+  prefix, without a digit in the query.
+* A leaf hash-split two levels deep (`ca~r~r~e~s-3-a`, every first-level
+  bucket split again, so no `ca~r~r~e~s-3` chunk) is resolved: every
+  ancestor of a hash leaf is registered. The viewer's `_hashParents`
+  registers only the immediate parent and reads nothing there (it recovers
+  only through its whole-prefix re-read); the parity tables use the viewer
+  with that patched and record what the real one reads (`realLeaves`).
+* `sub_chunks` chains deeper than 32 levels (the writer nests at most 5)
+  are malformed and not followed.
 * On a pre-2026-09-16 hash-split prefix a single-result lookup reads the
   branch the exact name hashes to first and stops at the first exact match
-  (as before); reading stops early after 200 candidates outside tier `c`.
+  (as before).
+* A "…, <place>" qualifier (`geocodeVariants`) is compared under the
+  writer's fold and, as before the fold changed, under Foundation's
+  diacritic folding (", Tromso" still matches "Tromsø" where Foundation
+  folds ø).
 * Not supported, as in the current viewer: one-character queries reading
   every chunk that starts with the character; the pre-`u<hex>` layout that
   filed every non-ASCII name under `__`; `_add_search_in_memory` ZIMs (small

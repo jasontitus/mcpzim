@@ -165,7 +165,7 @@ final class StreetzimSearchParityTests: XCTestCase {
     /// Every name the writer filed a record under finds that record from
     /// the query a user would type: the name itself.
     func testEveryRecordIsFoundByEachOfItsNames() async throws {
-        for fixture in ["current", "nogroup", "legacy_flat", "legacy_tree", "rule1"] {
+        for fixture in ["current", "nogroup", "legacy_flat", "legacy_tree", "rule1", "mainstreet", "deep"] {
             let files = D.fixtures[fixture]!
             var records: [[String: Any]] = []
             var seen = Set<String>()
@@ -177,7 +177,10 @@ final class StreetzimSearchParityTests: XCTestCase {
                 }
             }
             let (svc, _) = service(fixture)
-            for rec in records {
+            // The deep fixture is 900 near-identical streets behind 256 hash
+            // leaves: a sample of them is enough.
+            let step = fixture == "deep" ? 45 : 1
+            for rec in Swift.stride(from: 0, to: records.count, by: step).map({ records[$0] }) {
                 let n = rec["n"] as? String ?? ""
                 let a = StreetzimSearch.doubleValue(rec["a"])!, o = StreetzimSearch.doubleValue(rec["o"])!
                 for name in StreetzimSearch.recordNames(rec) where !name.isEmpty {
@@ -241,5 +244,144 @@ final class StreetzimSearchParityTests: XCTestCase {
         let restaurants = try await svc.nearPlaces(lat: 10.48, lon: -66.9, radiusKm: 5, limit: 50,
                                                    kinds: ["restaurant"], zim: nil, hasWiki: false)
         XCTAssertEqual(restaurants.results.map(\.place.name), ["Caracas"])
+    }
+}
+
+// MARK: - Review regressions: budgets, caps, depth, odd input
+
+extension StreetzimSearchParityTests {
+    private func viewer(_ fixture: String, _ q: String) -> D.Query {
+        D.queries[fixture]!.first { $0.q == q }!
+    }
+
+    private func leafReads(_ reader: FixtureReaderProbe) -> Set<String> {
+        Set(reader.paths(prefix: "search-data/").filter { $0 != "search-data/manifest.json" }
+            .map { String($0.dropFirst("search-data/".count).dropLast(".json".count)) })
+    }
+
+    func testFallbackMergesWithTheTargetedMatchesEvenWhenItsBudgetRunsOut() async throws {
+        // "Catedral": one targeted leaf, one result (< 5), so the viewer
+        // re-reads the whole prefix. A re-read budget too small to reach the
+        // targeted leaf again used to REPLACE its match with nothing.
+        let (svc, _) = probeService("current")
+        await svc.setSearchByteBudgets(first: 96 << 20, fallback: 1)
+        let hits = try await svc.geocode(query: "Catedral", limit: 15, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map(\.name), viewer("current", "Catedral").results.map(\.n))
+        XCTAssertEqual(hits.map(\.name), ["Catedral de Caracas"])
+    }
+
+    func testNoMatchCapHidesTheExactNameStreetsBehindHundredsOfPOIs() async throws {
+        // 210 "Main Street Deli N" POIs (tier p) before two streets named
+        // "Main Street" (tier s): the viewer ranks the streets first, and a
+        // 200-match stop after tier p used to return delis.
+        let (svc, _) = probeService("mainstreet")
+        let hits = try await svc.geocode(query: "Main Street", limit: 2, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map { "\($0.name)|\($0.kind)" },
+                       viewer("mainstreet", "Main Street").results.prefix(2).map { "\($0.n)|\($0.t)" })
+        XCTAssertEqual(hits.map(\.kind), ["street", "street"])
+    }
+
+    func testAnUntargetableWordDoesNotDragInItsWholePrefixFirst() async throws {
+        // "CA" has no third character, so the viewer reads all of "ca"; the
+        // first pass reads only the targeted groups, and with no re-read
+        // budget nothing more.
+        let (svc, reader) = probeService("current")
+        await svc.setSearchByteBudgets(first: 96 << 20, fallback: 0)
+        _ = try await svc.geocode(query: "Caracas CA", limit: 5, zim: nil, kinds: nil)
+        let m = try XCTUnwrap(StreetzimSearch.Manifest(data: Data(D.fixtures["current"]!["search-data/manifest.json"]!.utf8)))
+        let targeted = Set(m.groups(query: "Caracas CA").filter(\.targeted).flatMap(\.leaves))
+        let read = leafReads(reader)
+        XCTAssertTrue(read.isSubset(of: targeted), "read \(read.subtracting(targeted))")
+        XCTAssertTrue(read.count < Set(viewer("current", "Caracas CA").leaves).count)
+    }
+
+    func testALeafSplitTwoLevelsDeepIsFound() async throws {
+        // Every first-level bucket of ca~r~r~e~s is split again (no
+        // ca~r~r~e~s-0 chunk). The real viewer resolves nothing there; we
+        // register every ancestor of a hash leaf.
+        let row = viewer("deep", "Carrera Siete")
+        XCTAssertEqual(row.realLeaves, [], "the table shows the viewer's gap")
+        XCTAssertFalse(row.leaves.isEmpty)
+        let m = try XCTUnwrap(StreetzimSearch.Manifest(data: Data(D.fixtures["deep"]!["search-data/manifest.json"]!.utf8)))
+        XCTAssertEqual(m.plan(query: "Carrera Siete").leaves, row.leaves)
+        let (svc, _) = probeService("deep")
+        await svc.setSearchByteBudgets(first: 96 << 20, fallback: 0)
+        let hits = try await svc.geocode(query: "Carrera Siete 15", limit: 1, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map(\.name), ["Carrera Siete 15"])
+    }
+
+    func testAMalformedSubChunksChainIsCutNotRecursedToDeath() {
+        // A 1000-deep sub_chunks chain overflowed a 512 KB thread stack
+        // (an iOS crash); the writer never nests past 5 levels, so the
+        // expansion stops at 32 and the chain reads as nothing.
+        var sub: [String: Any] = [:]
+        var k = "ab"
+        for _ in 0..<1000 { sub[k] = [k + "-0"]; k += "-0" }
+        let m = StreetzimSearch.Manifest(json: ["chunks": [k: 1], "sub_chunks": sub])
+        let done = DispatchSemaphore(value: 0)
+        var leaves: [String]? = nil
+        var resolved: [String]? = nil
+        let t = Thread {
+            leaves = m.plan(query: "abc").leaves
+            resolved = m.resolveLeaf("ab")
+            done.signal()
+        }
+        t.stackSize = 512 * 1024
+        t.start()
+        done.wait()
+        XCTAssertEqual(leaves, [])
+        XCTAssertEqual(resolved, [])
+    }
+
+    func testKindsAddrReadsTheAddressTierWithoutADigit() async throws {
+        let m = try XCTUnwrap(StreetzimSearch.Manifest(data: Data(D.fixtures["current"]!["search-data/manifest.json"]!.utf8)))
+        XCTAssertFalse(m.plan(query: "Carrera").leaves.contains { $0.contains("~a-") })
+        XCTAssertTrue(m.plan(query: "Carrera", addresses: true).leaves.contains { $0.contains("~a-") })
+        let (svc, _) = probeService("current")
+        let hits = try await svc.geocode(query: "Carrera", limit: 50, zim: nil, kinds: ["addr"])
+        XCTAssertFalse(hits.isEmpty)
+        XCTAssertTrue(hits.allSatisfy { $0.kind == "addr" })
+        XCTAssertTrue(hits.contains { $0.name == "Carrera 7 # 10-13" })
+    }
+
+    func testQualifierKeepsTheFoundationFoldedMatch() throws {
+        // The writer's fold leaves ø and ł alone; Foundation's diacritic
+        // folding (Geocoder.matchKey before the change; Apple platforms)
+        // takes them to o and l. A qualifier matches under either.
+        let q = try XCTUnwrap(DefaultZimService.LocationQualifier("Tromso"))
+        let legacy = DefaultZimService.LocationQualifier.legacyFold("Tromsø, Troms")
+        XCTAssertEqual(q.matches(["l": "Tromsø, Troms"]), legacy.contains("tromso"))
+        XCTAssertTrue(try XCTUnwrap(DefaultZimService.LocationQualifier("Montreal")).matches(["l": "Montréal, Québec"]))
+        XCTAssertFalse(try XCTUnwrap(DefaultZimService.LocationQualifier("Salinas")).matches(["l": "Monterey"]))
+    }
+}
+
+/// A fixture reader that records which entries were read.
+final class FixtureReaderProbe: ZimReader, @unchecked Sendable {
+    let store: [String: Data]
+    private let lock = NSLock()
+    private var reads: [String] = []
+    init(_ files: [String: String]) { store = files.mapValues { Data($0.utf8) } }
+    var metadata: ZimMetadata { ZimMetadata(name: "osm-fixture") }
+    var kind: ZimKind { .streetzim }
+    var hasFullTextIndex: Bool { false }
+    var hasTitleIndex: Bool { false }
+    var hasRoutingData: Bool { true }
+    func read(path: String) throws -> ZimEntry? {
+        lock.lock(); reads.append(path); lock.unlock()
+        guard let d = store[path] else { return nil }
+        return ZimEntry(path: path, title: path, mimetype: "application/json", content: d)
+    }
+    func readMainPage() throws -> ZimEntry? { nil }
+    func paths(prefix: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return reads.filter { $0.hasPrefix(prefix) }
+    }
+}
+
+extension StreetzimSearchParityTests {
+    func probeService(_ fixture: String) -> (DefaultZimService, FixtureReaderProbe) {
+        let r = FixtureReaderProbe(StreetzimSearchParityData.fixtures[fixture]!)
+        return (DefaultZimService(readers: [(name: "osm-fixture.zim", reader: r)]), r)
     }
 }

@@ -22,9 +22,24 @@ enum FilteredPlaceJSON {
         return try matching(data) { StreetzimSearch.formsContain($0, q) }
     }
 
-    /// Records of the array that `keep` accepts, decoded 128 at a time.
+    /// Records of the array that `keep` accepts, decoded 128 at a time
+    /// (at most 5,000: more is `tooManyMatches`).
     static func matching(_ data: Data, where keep: ([String: Any]) -> Bool) throws -> [[String: Any]] {
-        return try data.withUnsafeBytes { raw in
+        var result: [[String: Any]] = []
+        try scan(data, where: keep) { rec, _ in
+            guard result.count < 5_000 else { throw Failure.tooManyMatches }
+            result.append(rec)
+        }
+        return result
+    }
+
+    /// Hand each record `keep` accepts, with its index in the array, to
+    /// `each`, decoding 128 at a time; nothing is retained here, so a
+    /// caller that keeps a bounded best-of set scans any leaf in bounded
+    /// memory. A malformed array throws (possibly after some records).
+    static func scan(_ data: Data, where keep: ([String: Any]) -> Bool,
+                     each: ([String: Any], Int) throws -> Void) throws {
+        try data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var cursor = 0
             func whitespace(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 10 || b == 13 }
@@ -34,25 +49,25 @@ enum FilteredPlaceJSON {
             cursor += 1
             var batch = Data([91])
             var count = 0
-            var result: [[String: Any]] = []
+            var base = 0
             func flush() throws {
                 guard count > 0 else { return }
                 try Task.checkCancellation()
                 batch.append(93)
-                let matches: [[String: Any]] = try autoreleasepool {
+                let matches: [([String: Any], Int)] = try autoreleasepool {
                     guard let rows = try JSONSerialization.jsonObject(with: batch) as? [[String: Any]]
                     else { throw Failure.malformed }
-                    return rows.filter(keep)
+                    return rows.enumerated().compactMap { keep($0.element) ? ($0.element, base + $0.offset) : nil }
                 }
-                guard result.count + matches.count <= 5_000 else { throw Failure.tooManyMatches }
-                result.append(contentsOf: matches)
+                for (rec, i) in matches { try each(rec, i) }
+                base += count
                 batch = Data([91]); count = 0
             }
             skipSpace()
             if cursor < bytes.count, bytes[cursor] == 93 {
                 cursor += 1; skipSpace()
                 guard cursor == bytes.count else { throw Failure.malformed }
-                return []
+                return
             }
             while cursor < bytes.count {
                 guard bytes[cursor] == 123 else { throw Failure.malformed }
@@ -82,7 +97,7 @@ enum FilteredPlaceJSON {
                     cursor += 1; skipSpace()
                     guard cursor == bytes.count else { throw Failure.malformed }
                     try flush()
-                    return result
+                    return
                 }
                 guard bytes[cursor] == 44 else { throw Failure.malformed }
                 cursor += 1; skipSpace()

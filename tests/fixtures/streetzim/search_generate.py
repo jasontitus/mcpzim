@@ -267,7 +267,7 @@ class _Creator:
         self.items[it.path] = it.data
 
 
-def written_fixture(split_mb: float, group: bool = True) -> dict[str, str]:
+def written_fixture(split_mb: float, group: bool = True, feats=None) -> dict[str, str]:
     """search-data/ as streetzim writes it for features(): search pass 1
     over a features JSONL, then pass 2 with hot prefixes split at
     ``split_mb`` (tiny, so the fixture has character, tier, range and hash
@@ -279,16 +279,16 @@ def written_fixture(split_mb: float, group: bool = True) -> dict[str, str]:
     # (2026-10): char_split, no range tokens (Aggregator.leaves(group_bytes=0)).
     SS.GROUP_BYTES = saved if group else 0
     try:
-        return _written(W, split_mb)
+        return _written(W, split_mb, feats if feats is not None else features())
     finally:
         SS.GROUP_BYTES = saved
 
 
-def _written(W, split_mb: float) -> dict[str, str]:
+def _written(W, split_mb: float, feats: list[dict]) -> dict[str, str]:
     import cloud.chip_shards as CS
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "search.jsonl"
-        path.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in features()),
+        path.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in feats),
                         encoding="utf-8")
         chunks = Path(td) / "chunks"
         chunks.mkdir()
@@ -350,6 +350,45 @@ def legacy_hash_fixture(tree: bool) -> dict[str, str]:
     return dict(sorted(files.items()))
 
 
+def only_keys(files: dict[str, str], keys: set[str]) -> dict[str, str]:
+    """``files``' search-data restricted to the leaves of ``keys`` (the
+    manifest pruned to match), to keep a writer-built fixture small: the
+    queries run on it read no other key."""
+    def key_of(leaf: str) -> str:
+        return leaf.split("~", 1)[0].split("-", 1)[0]
+    m = json.loads(files["search-data/manifest.json"])
+    m["chunks"] = {k: v for k, v in m["chunks"].items() if key_of(k) in keys}
+    for part in ("sub_chunks", "char_split", "char_ranges"):
+        if part in m:
+            m[part] = {k: v for k, v in m[part].items() if key_of(k) in keys}
+            if not m[part]:
+                del m[part]
+    out = {"search-data/manifest.json": json.dumps(m, separators=(",", ":"))}
+    for k, v in files.items():
+        leaf = k[len("search-data/"):-len(".json")] if k.startswith("search-data/") else ""
+        if leaf in m["chunks"]:
+            out[k] = v
+    return dict(sorted(out.items()))
+
+
+def main_street_features() -> list[dict]:
+    """Hundreds of POIs named "Main Street Deli N" and two streets named
+    "Main Street": the exact-name streets are in tier s, read after the
+    POIs' tier p, and must still rank first."""
+    out = [feat(f"Main Street Deli {i}", "poi", 40 + i / 1000, -75.0, "shop", "PA") for i in range(210)]
+    out += [feat("Main Street", "street", 41.0, -76.0, "residential", "Springfield"),
+            feat("Main Street", "street", 41.5, -76.5, "residential", "Shelbyville")]
+    return out
+
+
+def deep_features() -> list[dict]:
+    """Enough distinct street names under one character leaf that its hash
+    split goes two levels deep (every first-level bucket split again)."""
+    return ([feat(f"Carrera Siete {i}", "street", 4 + i / 1000, -74.0, "residential", "Bogotá")
+             for i in range(900)]
+            + [feat("Casa Grande", "poi", 4.6, -74.1, "shop", "Bogotá")])
+
+
 def rule1_fixture() -> dict[str, str]:
     """A word-rule-1 ZIM (no ``word_rule``: every ZIM before 2026-10),
     small enough to have no split: Thai/Devanagari names keyed under their
@@ -372,7 +411,8 @@ def rule1_fixture() -> dict[str, str]:
 
 QUERIES = {
     "current": [
-        "Union Market", "union", "Unity", "Uni Mensa",
+        "Union Market", "union", "Unity", "Uni Mensa", "Caracas CA", "Catedral de Caracas",
+        "Stanford CA", "St Mary", "Ca",
         "Caracas", "caracas", "CARACAS", "Cara", "Car", "Caiçara", "Caicara", "Casa",
         "Catedral", "Café", "Cafe Negro", "Calle", "Calle 7", "Carrera 7 # 21",
         "Stanford", "Stanford University", "stanford university", "Starbucks",
@@ -393,6 +433,8 @@ QUERIES = {
     "legacy_flat": ["Stanford University", "stanford", "Stone Street", "Street 17", "New York"],
     "legacy_tree": ["Stanford University", "stanford", "Stone Street", "Street 17", "New York"],
     "rule1": ["เชียงใหม่", "พัทยา", "कोलकाता", "Bangkok", "ยงใหม"],
+    "mainstreet": ["Main Street", "main street", "Main Street Deli 7"],
+    "deep": ["Carrera Siete", "Carrera Siete 15", "Casa Grande"],
 }
 
 
@@ -510,14 +552,18 @@ def render_python(data: dict) -> str:
     lines.append("}")
     lines.append("")
     lines.append("# per fixture: [query, targeted, leaves read, whole-prefix leaves, fell back,")
-    lines.append("#               results [[n, t, a, o, text score], ...]] from the viewer")
+    lines.append("#               results [[n, t, a, o, text score], ...],")
+    lines.append("#               real viewer's leaves and results where they differ (else None)]")
+    lines.append("# from the viewer with every hash ancestor registered (viewer_oracle.mjs)")
     lines.append("QUERIES = {")
     for fid, rows in data["queries"].items():
         lines.append(f"    {py_str(fid)}: [")
         for q in rows:
             lines.append("        [" + ", ".join(py_val(q[k]) for k in
                                                  ("q", "targeted", "leaves", "wholeLeaves",
-                                                  "fellBack", "results")) + "],")
+                                                  "fellBack", "results")) + ", "
+                         + ("None" if "realLeaves" not in q else py_val(q["realLeaves"])) + ", "
+                         + ("None" if "realResults" not in q else py_val(q["realResults"])) + "],")
         lines.append("    ],")
     lines.append("}")
     lines.append("")
@@ -538,7 +584,7 @@ def render_swift(data: dict) -> str:
          "@testable import MCPZimKit", "",
          "enum StreetzimSearchParityData {"]
     L.append("    struct Name { let n, fold, whole: String; let words1, words2, keys1, keys2: [String]; let fnv16: Int; let fnv32: UInt32 }")
-    L.append("    struct Query { let q: String; let targeted: Bool; let leaves, wholeLeaves: [String]; let fellBack: Bool; let results: [Result] }")
+    L.append("    struct Query { let q: String; let targeted: Bool; let leaves, wholeLeaves: [String]; let fellBack: Bool; let results: [Result]; var realLeaves: [String]? = nil; var realResults: [Result]? = nil }")
     L.append("    struct Result { let n, t: String; let a, o: Double; let score: Int }")
     L.append("    struct ChipCase { let lat, lon, km: Double; let entries: [String: (shards: [String]?, near: [String])] }")
     L.append("")
@@ -571,9 +617,14 @@ def render_swift(data: dict) -> str:
         for q in rows:
             res = ", ".join("Result(n: %s, t: %s, a: %r, o: %r, score: %d)" % (
                 swift_str(r[0]), swift_str(r[1]), float(r[2]), float(r[3]), r[4]) for r in q["results"])
-            L.append("            Query(q: %s, targeted: %s, leaves: %s, wholeLeaves: %s, fellBack: %s, results: [%s])," % (
+            real = ""
+            if "realLeaves" in q:
+                rres = ", ".join("Result(n: %s, t: %s, a: %r, o: %r, score: %d)" % (
+                    swift_str(r[0]), swift_str(r[1]), float(r[2]), float(r[3]), r[4]) for r in q["realResults"])
+                real = ", realLeaves: %s, realResults: [%s]" % (swift_val(q["realLeaves"]), rres)
+            L.append("            Query(q: %s, targeted: %s, leaves: %s, wholeLeaves: %s, fellBack: %s, results: [%s]%s)," % (
                 swift_str(q["q"]), swift_val(q["targeted"]), swift_val(q["leaves"]),
-                swift_val(q["wholeLeaves"]), swift_val(q["fellBack"]), res))
+                swift_val(q["wholeLeaves"]), swift_val(q["fellBack"]), res, real))
         L.append("        ],")
     L.append("    ]")
     L.append("")
@@ -602,6 +653,8 @@ def main() -> None:
         "legacy_flat": legacy_hash_fixture(tree=False),
         "legacy_tree": legacy_hash_fixture(tree=True),
         "rule1": rule1_fixture(),
+        "mainstreet": only_keys(written_fixture(split_mb=0.01, feats=main_street_features()), {"ma", "st"}),
+        "deep": only_keys(written_fixture(split_mb=0.004, feats=deep_features()), {"ca"}),
     }
     ans = oracle(fixtures)
     check_agreement(rows, ans["names"])
@@ -610,6 +663,12 @@ def main() -> None:
     (ROOT / "tests" / "streetzim_search_parity_data.py").write_text(render_python(data), encoding="utf-8")
     (ROOT / "swift" / "Tests" / "MCPZimKitTests" / "StreetzimSearchParityData.swift").write_text(
         render_swift(data), encoding="utf-8")
+    deep = [r["q"] for r in ans["fixtures"]["deep"] if "realLeaves" in r]
+    if not deep:
+        raise SystemExit("the deep fixture no longer shows the viewer's two-level hash gap")
+    print("real viewer reads less (two-level hash split) for:", deep,
+          "elsewhere:", [(f, r["q"]) for f, rows_ in ans["fixtures"].items() if f != "deep"
+                         for r in rows_ if "realLeaves" in r])
     m = json.loads(fixtures["current"]["search-data/manifest.json"])
     print(f"streetzim {rev}: {len(rows)} names, {len(data['blocks'])} fold blocks, "
           f"current fixture {len(fixtures['current'])} files "

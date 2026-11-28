@@ -14,7 +14,18 @@
 import fs from 'node:fs';
 
 const SZ = process.env.STREETZIM || '/home/user/jasontitus/streetzim';
-const SRC = fs.readFileSync(`${SZ}/resources/viewer/src/index/300-search.js`, 'utf8');
+const REAL_SRC = fs.readFileSync(`${SZ}/resources/viewer/src/index/300-search.js`, 'utf8');
+// mcpzim deliberately resolves a character leaf whose hash split went two
+// levels deep (`ca~r~e~s-3-a`, no `ca~r~e~s-3` chunk): the viewer's
+// _hashParents registers only a chunk's immediate parent, so its
+// resolveLeaf finds nothing there. The tables use this patched viewer (every
+// ancestor registered) and record where the real one reads less
+// (`realLeaves` / `realResults`).
+const DEEP_FROM = "var cut = k.lastIndexOf('-');\n        if (cut > 0) parents[k.slice(0, cut)] = 1;";
+const DEEP_TO = "for (var cut = k.indexOf('-'); cut > 0; cut = k.indexOf('-', cut + 1)) parents[k.slice(0, cut)] = 1;";
+if (!REAL_SRC.includes(DEEP_FROM)) throw new Error('viewer _hashParents changed: revisit the deep-hash patch');
+const PATCHED_SRC = REAL_SRC.replace(DEEP_FROM, DEEP_TO);
+let SRC = PATCHED_SRC;
 const CHIP_SRC = fs.readFileSync(`${SZ}/resources/viewer/src/index/230-chip-shards.js`, 'utf8');
 
 function block(name, src = SRC) {
@@ -43,7 +54,7 @@ function nested(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-const BODY = [
+function bodyOf() { return [
   // Globals the blocks touch: a visitor who reads no language of `ln`
   // (mcpzim answers an LLM, not a browser), and a Math whose exp() is 1 so
   // scoreResults' proximity factor is the same 10x for every record -- the
@@ -65,8 +76,11 @@ const BODY = [
   nested('keyFor'),
   'return { S: SEARCH_SHARDS, keyFor: keyFor, getPrefixes: getPrefixes, scoreResults: scoreResults,',
   '  formsContain: _szFormsContain, setManifest: function (m) { manifest = m; } };',
-].join('\n');
-const V = new Function(BODY)();
+].join('\n'); }
+const V = new Function(bodyOf())();
+SRC = REAL_SRC;
+const VR = new Function(bodyOf())();
+SRC = PATCHED_SRC;
 
 const req = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = { names: [], fixtures: {} };
@@ -81,7 +95,7 @@ for (const n of req.names) {
 
 // streamFilterChunks without the network: leaves read in order, the same
 // per-record filter (addresses only for a query with a digit).
-function stream(files, leaves, query) {
+function stream(files, leaves, query, V) {
   const qNorm = V.S.fold(query || '');
   const includeAddrs = /\d/.test(qNorm);
   const got = [];
@@ -98,31 +112,44 @@ function stream(files, leaves, query) {
   return got;
 }
 
+// doSearchWords: the targeted leaves, and the whole prefixes when they give
+// fewer than 5 results.
+function search(V, files, q) {
+  const targeted = V.getPrefixes(q);
+  const whole = V.getPrefixes(q, { noTargeting: true });
+  let scored = V.scoreResults(stream(files, targeted, q, V), q);
+  let fellBack = false;
+  if (scored.length < 5 && targeted.targeted) {
+    scored = V.scoreResults(stream(files, whole, q, V), q);
+    fellBack = true;
+  }
+  return {
+    targeted: targeted.targeted, leaves: Array.from(targeted), wholeLeaves: Array.from(whole), fellBack,
+    results: scored.map((m) => [m.item.n, m.item.t, m.item.a, m.item.o, Math.round(m.score / 10)]),
+  };
+}
+
 for (const [id, fx] of Object.entries(req.fixtures)) {
   const files = fx.files;
-  const manifest = JSON.parse(files['search-data/manifest.json']);
-  V.setManifest(manifest);
   const rows = [];
   for (const q of fx.queries) {
-    const targeted = V.getPrefixes(q);
-    const whole = V.getPrefixes(q, { noTargeting: true });
-    // doSearchWords: the targeted leaves, and the whole prefixes when they
-    // give fewer than 5 results.
-    let scored = V.scoreResults(stream(files, targeted, q), q);
-    let fellBack = false;
-    if (scored.length < 5 && targeted.targeted) {
-      scored = V.scoreResults(stream(files, whole, q), q);
-      fellBack = true;
+    // A fresh manifest object per viewer and query (the viewer caches
+    // _hashParents on it); records are re-parsed per query (they cache
+    // their forms).
+    V.setManifest(JSON.parse(files['search-data/manifest.json']));
+    const row = Object.assign({ q }, search(V, files, q));
+    VR.setManifest(JSON.parse(files['search-data/manifest.json']));
+    const real = search(VR, files, q);
+    if (JSON.stringify(real.leaves) !== JSON.stringify(row.leaves)
+        || JSON.stringify(real.results) !== JSON.stringify(row.results)) {
+      row.realLeaves = real.leaves;
+      row.realResults = real.results;
     }
-    rows.push({
-      q, targeted: targeted.targeted, leaves: Array.from(targeted), wholeLeaves: Array.from(whole),
-      fellBack,
-      results: scored.map((m) => [m.item.n, m.item.t, m.item.a, m.item.o, Math.round(m.score / 10)]),
-    });
-    // Records are cached with their forms (__szf): drop them between queries.
+    rows.push(row);
   }
   out.fixtures[id] = rows;
 }
+
 // Find chips and sharded categories (CHIP_SHARDS, 230-chip-shards.js): for
 // a point and radius, the geo shards whose great-circle lower bound is
 // within the radius, and the records of the whole chip within it.

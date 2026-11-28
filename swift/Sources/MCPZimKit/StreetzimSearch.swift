@@ -27,23 +27,85 @@ public enum StreetzimSearch {
         var ascii = true
         for b in text.utf8 where b >= 0x80 { ascii = false; break }
         if ascii { return text.lowercased() }
+        var buf: [UInt8] = []
+        foldUTF8(text, into: &buf)
+        return String(decoding: buf, as: UTF8.self)
+    }
+
+    /// `fold` as UTF-8 into a reusable buffer (cleared first): the form the
+    /// matcher compares, without building a String per record name.
+    ///
+    /// Scalar by scalar: NFKD's canonical reordering only permutes marks of
+    /// class != 0, which the fold drops, and lowercasing is context-free but
+    /// for final sigma, so the fold of a string is the concatenation of its
+    /// scalars' folds (memoized); a string holding a capital sigma takes the
+    /// whole-string path for its context rule.
+    static func foldUTF8(_ text: String, into buf: inout [UInt8]) {
+        buf.removeAll(keepingCapacity: true)
+        var sigma = false
+        decompositions.withLock { memo in
+            for s in text.unicodeScalars {
+                let v = s.value
+                if v < 0x80 {
+                    buf.append(v >= 0x41 && v <= 0x5A ? UInt8(v + 32) : UInt8(v))
+                } else if v >= 0x4E00 && v <= 0x9FFF {
+                    // CJK ideographs are inert: their own 3 UTF-8 bytes.
+                    buf.append(UInt8(0xE0 | (v >> 12)))
+                    buf.append(UInt8(0x80 | ((v >> 6) & 0x3F)))
+                    buf.append(UInt8(0x80 | (v & 0x3F)))
+                } else {
+                    let f: ScalarFold
+                    if let m = memo[v] { f = m } else { f = ScalarFold(s); memo[v] = f }
+                    if f.sigma { sigma = true; return }
+                    buf.append(contentsOf: f.utf8)
+                }
+            }
+        }
+        if sigma {
+            buf.removeAll(keepingCapacity: true)
+            buf.append(contentsOf: foldWithContext(text).utf8)
+        }
+    }
+
+    /// One scalar's fold: NFKD, class-0 scalars only, lowercased, as UTF-8.
+    struct ScalarFold {
+        let stripped: [Unicode.Scalar]
+        let utf8: [UInt8]
+        let sigma: Bool
+        init(_ s: Unicode.Scalar) {
+            stripped = String(Character(s)).decomposedStringWithCompatibilityMapping.unicodeScalars
+                .filter { $0.properties.canonicalCombiningClass.rawValue == 0 }
+            sigma = stripped.contains { $0.value == 0x3A3 }
+            var out = String.UnicodeScalarView()
+            for c in stripped { out.append(contentsOf: c.properties.lowercaseMapping.unicodeScalars) }
+            utf8 = Array(String(out).utf8)
+        }
+    }
+
+    /// The whole-string fold with Python's final-sigma context.
+    private static func foldWithContext(_ text: String) -> String {
         var kept: [Unicode.Scalar] = []
-        for s in text.decomposedStringWithCompatibilityMapping.unicodeScalars
-        where s.properties.canonicalCombiningClass.rawValue == 0 {
-            kept.append(s)
+        decompositions.withLock { memo in
+            for s in text.unicodeScalars {
+                let f: ScalarFold
+                if let m = memo[s.value] { f = m } else { f = ScalarFold(s); memo[s.value] = f }
+                kept.append(contentsOf: s.value < 0x80 ? [s] : f.stripped)
+            }
         }
         var out = String.UnicodeScalarView()
         for (i, s) in kept.enumerated() {
             if s.value == 0x3A3 {
                 out.append(finalSigma(kept, i) ? "\u{3C2}" : "\u{3C3}")
-            } else if s.isASCII {
-                out.append(s.value >= 0x41 && s.value <= 0x5A ? Unicode.Scalar(s.value + 32)! : s)
             } else {
                 out.append(contentsOf: s.properties.lowercaseMapping.unicodeScalars)
             }
         }
         return String(out)
     }
+
+    /// Code point → its fold (`ScalarFold`). Grows with the distinct
+    /// non-ASCII code points seen, a few thousand in practice.
+    private static let decompositions = Locked<[UInt32: ScalarFold]>([:])
 
     /// Python's `str.lower` maps U+03A3 to final ς when a cased letter
     /// precedes it (case-ignorables skipped) and none follows. Swift's
@@ -219,14 +281,36 @@ public enum StreetzimSearch {
         /// writer inserted them, which the viewer's scans walk.
         private let chunkNames: [String]
         private let subChunkNames: [String]
+        /// Every name with hash children below it, at any depth: a leaf
+        /// split twice (`ca~r~e~s-3-a`, every first-level bucket split
+        /// again) has no chunk named `ca~r~e~s-3`, so registering only the
+        /// immediate parent (as the viewer's `_hashParents` does) left the
+        /// character leaf `ca~r~e~s` unresolvable and the query found
+        /// nothing. Deliberately better than the viewer here.
         private lazy var hashParents: Set<String> = {
             var p = Set<String>()
             for k in chunkNames {
-                if let cut = k.lastIndex(of: "-"), cut > k.startIndex { p.insert(String(k[..<cut])) }
+                // From the last dash back, as deep as a hash split can go
+                // (a malformed name with thousands of dashes must not cost
+                // thousands of prefixes).
+                var end = k.endIndex
+                var levels = 0
+                while levels < Self.maxExpandDepth,
+                      let dash = k[k.startIndex..<end].lastIndex(of: "-"), dash > k.startIndex {
+                    p.insert(String(k[..<dash]))
+                    end = dash
+                    levels += 1
+                }
             }
             p.formUnion(subChunkNames)
             return p
         }()
+
+        /// The writer splits at most 5 levels deep (`split_records_recursive`
+        /// max_depth 5, plus the character path); a sub_chunks chain deeper
+        /// than this is malformed and is not followed (it used to recurse
+        /// until the stack overflowed).
+        static let maxExpandDepth = 32
         private let lock = NSLock()
 
         public init(json: [String: Any]) {
@@ -280,17 +364,21 @@ public enum StreetzimSearch {
         /// (`sub_chunks[prefix] = []`, fan-out one level down) — any
         /// sub_chunks / chunks name under `prefix-` or `prefix~`.
         public func expand(_ k: String, seen: inout Set<String>, into out: inout [String]) {
-            guard seen.insert(k).inserted else { return }
+            expand(k, depth: 0, seen: &seen, into: &out)
+        }
+
+        private func expand(_ k: String, depth: Int, seen: inout Set<String>, into out: inout [String]) {
+            guard depth <= Self.maxExpandDepth, seen.insert(k).inserted else { return }
             if chunks[k] != nil { out.append(k); return }
             if let direct = subChunks[k], !direct.isEmpty {
-                for d in direct { expand(d, seen: &seen, into: &out) }
+                for d in direct { expand(d, depth: depth + 1, seen: &seen, into: &out) }
                 return
             }
             var found = false
             for sep in ["-", "~"] {
                 for sk in Self.withPrefix(k + sep, in: subChunkNames) {
                     found = true
-                    expand(sk, seen: &seen, into: &out)
+                    expand(sk, depth: depth + 1, seen: &seen, into: &out)
                 }
             }
             if found { return }
@@ -324,8 +412,10 @@ public enum StreetzimSearch {
         /// split by character (read it whole), `[]` when no path holds the
         /// typed characters (no records), else the leaves of the covering
         /// paths, tier c, then p, then s, and a (addresses) only for a query
-        /// with a digit and 4+ word characters.
-        public func leavesFor(prefix: String, word: String, query: String) -> [String]? {
+        /// with a digit and 4+ word characters (`addresses` overrides that
+        /// rule: true when the caller asked for addresses).
+        public func leavesFor(prefix: String, word: String, query: String,
+                              addresses: Bool? = nil) -> [String]? {
             guard let cs = splitPaths(prefix), !cs.isEmpty else { return nil }
             let typed = StreetzimSearch.pathTokens(prefix: prefix, word: word)
             guard !typed.isEmpty else { return nil }
@@ -333,10 +423,9 @@ public enum StreetzimSearch {
             guard !paths.isEmpty else { return [] }
             var tiers = ["c", "p", "s"]
             let ascii = query.unicodeScalars.filter { $0.isASCII }
-            if ascii.contains(where: { $0.value >= 0x30 && $0.value <= 0x39 }),
-               ascii.filter({ $0.properties.isAlphabetic || ($0.value >= 0x30 && $0.value <= 0x39) || $0 == "_" }).count >= 4 {
-                tiers.append("a")
-            }
+            let viewerRule = ascii.contains(where: { $0.value >= 0x30 && $0.value <= 0x39 })
+                && ascii.filter({ $0.properties.isAlphabetic || ($0.value >= 0x30 && $0.value <= 0x39) || $0 == "_" }).count >= 4
+            if addresses ?? viewerRule { tiers.append("a") }
             var out: [String] = []
             var seen = Set<String>()
             for t in tiers {
@@ -356,25 +445,65 @@ public enum StreetzimSearch {
         /// than 5 results). `noTargeting`: every leaf of each prefix.
         /// `wholeNameOnly`: only the whole query's key.
         public func plan(query: String, noTargeting: Bool = false,
-                         wholeNameOnly: Bool = false) -> (leaves: [String], targeted: Bool) {
-            let q = StreetzimSearch.fold(query)
+                         wholeNameOnly: Bool = false, addresses: Bool? = nil) -> (leaves: [String], targeted: Bool) {
             var seen = Set<String>()
             var out: [String] = []
             var targeted = false
-            func add(_ word: String) {
-                let key = StreetzimSearch.keyFor(folded: word)
-                if !noTargeting, let leaves = leavesFor(prefix: key, word: word, query: q) {
-                    targeted = true
-                    for l in leaves where seen.insert(l).inserted { out.append(l) }
-                } else {
-                    expand(key, seen: &seen, into: &out)
-                }
+            for g in groups(query: query, noTargeting: noTargeting, wholeNameOnly: wholeNameOnly,
+                            addresses: addresses) {
+                targeted = targeted || g.targeted
+                for l in g.leaves where seen.insert(l).inserted { out.append(l) }
             }
-            if !wholeNameOnly {
-                for w in StreetzimSearch.queryWords(q, rule: wordRule) { add(w) }
-            }
-            add(StreetzimSearch.underscored(q))
             return (out, targeted)
+        }
+
+        /// One key's share of `plan`: the leaves of one query word (or of
+        /// the whole query, `whole`), each expanded on its own (`plan`
+        /// concatenates them, dropping repeats, which is the viewer's list).
+        public struct Group: Sendable {
+            public let key: String
+            public let leaves: [String]
+            /// Chosen by character path (a split prefix and a typed path).
+            public let targeted: Bool
+            public let whole: Bool
+            /// A whole split prefix read untargeted: a 2-character word on a
+            /// character-split prefix, or a pre-2026-09-16 hash fan-out.
+            public var wholeSplitPrefix: Bool { !targeted && leaves.count > 1 }
+        }
+
+        public func groups(query: String, noTargeting: Bool = false, wholeNameOnly: Bool = false,
+                           addresses: Bool? = nil) -> [Group] {
+            let q = StreetzimSearch.fold(query)
+            func group(_ word: String, whole: Bool) -> Group {
+                let key = StreetzimSearch.keyFor(folded: word)
+                if !noTargeting, let leaves = leavesFor(prefix: key, word: word, query: q, addresses: addresses) {
+                    return Group(key: key, leaves: leaves, targeted: true, whole: whole)
+                }
+                var seen = Set<String>()
+                var out: [String] = []
+                expand(key, seen: &seen, into: &out)
+                return Group(key: key, leaves: out, targeted: false, whole: whole)
+            }
+            var out: [Group] = []
+            if !wholeNameOnly {
+                for w in StreetzimSearch.queryWords(q, rule: wordRule) { out.append(group(w, whole: false)) }
+            }
+            out.append(group(StreetzimSearch.underscored(q), whole: true))
+            return out
+        }
+
+        /// Reading priority of a leaf: places (`~c`), then plain chunks and
+        /// POIs, then hash leaves, streets and addresses.
+        static func tierRank(_ leaf: String) -> Int {
+            guard let t = leaf.range(of: "~", options: .backwards) else {
+                return leaf.contains("-") ? 3 : 1
+            }
+            switch leaf[t.upperBound...].prefix(1) {
+            case "c": return 0
+            case "p": return 2
+            case "s": return 4
+            default: return 5
+            }
         }
 
         /// Whether a leaf holds place-like records only (tier c), which the
@@ -518,11 +647,22 @@ public enum StreetzimSearch {
     /// the whole query; an admin area's forms match word by word.
     public static func formsContain(_ rec: [String: Any], _ q: Query) -> Bool {
         if q.bytes.isEmpty { return true }
-        let f = forms(rec)
         if (rec["t"] as? String) != "admin" {
-            return f.contains { find(q.bytes, in: $0.text) != nil }
+            // The forms of a non-admin record are its names: test them one
+            // at a time and stop at the first that contains the query.
+            var buf: [UInt8] = []
+            func hit(_ v: Any?) -> Bool {
+                guard let s = v as? String, !s.isEmpty else { return false }
+                foldUTF8(s, into: &buf)
+                return find(q.bytes, in: buf) != nil
+            }
+            if hit(rec["n"]) || hit(rec["nn"]) || hit(rec["nl"]) { return true }
+            if let ln = rec["ln"] as? [String: Any] {
+                for v in ln.values where hit(v) { return true }
+            }
+            return false
         }
-        return f.contains { wordsScore($0.text, q, admin: true) >= 0 }
+        return forms(rec).contains { wordsScore($0.text, q, admin: true) >= 0 }
     }
 
     /// `_szTextScore` with no visitor languages, or -1 when the record does
@@ -632,5 +772,83 @@ enum GeoShards {
         let dLon = min(lonGap(lon, w, e), 180)
         let cosMin = max(0, min(cos(s * d2r), cos(n * d2r)))
         return havKm(hav(dLat * d2r) + max(0, cos(lat * d2r)) * cosMin * hav(dLon * d2r))
+    }
+}
+
+/// A value behind a lock (the fold's decomposition memo is shared by every
+/// leaf scan).
+final class Locked<Value>: @unchecked Sendable {
+    private var value: Value
+    private let lock = NSLock()
+    init(_ value: Value) { self.value = value }
+    func withLock<R>(_ body: (inout Value) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
+    }
+}
+
+extension StreetzimSearch {
+    /// The best matches of a query across leaves, in bounded memory: the
+    /// viewer's `scoreResults` (dedup on name and point, the first copy in
+    /// the viewer's reading order winning; a non-admin record at an admin
+    /// area's name and point dropped; score descending, ties in reading
+    /// order) over at most `4 × keep` records at a time. Reading order is
+    /// the viewer's leaf order (`order`), not the order leaves were read in,
+    /// so a reader may fetch leaves by priority without changing which
+    /// record wins a tie.
+    final class BestMatches {
+        struct Entry {
+            let rec: [String: Any]
+            let score: Int
+            let leaf: String
+            let index: Int
+            let key: DedupKey
+            let admin: Bool
+        }
+        let query: Query
+        let keep: Int
+        private var entries: [Entry] = []
+        private var adminKeys = Set<DedupKey>()
+        /// Leaf → its position in the viewer's reading order.
+        var order: [String: Int] = [:]
+
+        init(query: Query, keep: Int) {
+            self.query = query
+            self.keep = max(keep, 5)
+        }
+
+        var isEmpty: Bool { entries.isEmpty }
+
+        func add(_ rec: [String: Any], leaf: String, index: Int) {
+            let s = textScore(rec, query)
+            guard s >= 0 else { return }
+            let key = DedupKey(rec)
+            let admin = (rec["t"] as? String) == "admin"
+            if admin { adminKeys.insert(key) }
+            entries.append(Entry(rec: rec, score: s, leaf: leaf, index: index, key: key, admin: admin))
+            if entries.count > 4 * keep { entries = ranked(limit: keep) }
+        }
+
+        func ranked(limit: Int) -> [Entry] {
+            let unknown = Int.max / 2
+            let byPosition = entries.sorted {
+                let a = order[$0.leaf] ?? unknown, b = order[$1.leaf] ?? unknown
+                if a != b { return a < b }
+                if $0.leaf != $1.leaf { return $0.leaf < $1.leaf }
+                return $0.index < $1.index
+            }
+            var seen = Set<DedupKey>()
+            var kept: [Entry] = []
+            for e in byPosition {
+                guard seen.insert(e.key).inserted else { continue }
+                if !e.admin && adminKeys.contains(e.key) { continue }
+                kept.append(e)
+            }
+            let sorted = kept.enumerated().sorted {
+                $0.element.score != $1.element.score ? $0.element.score > $1.element.score : $0.offset < $1.offset
+            }.map(\.element)
+            return Array(sorted.prefix(limit))
+        }
     }
 }

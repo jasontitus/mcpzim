@@ -44,11 +44,13 @@ log = logging.getLogger(__name__)
 # only matches are kept, so no shard's object graph is ever retained.
 _LEAF_CACHE_BYTES = 24 * 1024 * 1024
 _LEAF_CACHE_MAX = 64
-# Stop reading further leaves once this many candidates are in hand (never
-# inside the place tier, which the viewer reads in full).
-_ENOUGH_MATCHES = 200
-# Bytes a whole-prefix re-read (the viewer's few-results fallback) may load.
+# Bytes of leaves a geocode's first pass (targeted leaves, plain chunks, the
+# whole query's prefix) and its few-results whole-prefix re-read may scan.
+_FIRST_PASS_BYTES = 96 * 1024 * 1024
 _WHOLE_PREFIX_FALLBACK_BYTES = 48 * 1024 * 1024
+# The writer splits at most 5 levels deep; a deeper sub_chunks chain is
+# malformed and not followed.
+_MAX_EXPAND_DEPTH = 32
 
 
 @dataclass
@@ -113,7 +115,8 @@ def words(folded: str, rule: int = 2) -> list[str]:
 
 
 def _utf16_len(s: str) -> int:
-    return len(s.encode("utf-16-le")) // 2
+    # surrogatepass: a query can hold a lone surrogate (it counts as one unit).
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def query_words(folded: str, rule: int) -> list[str]:
@@ -166,7 +169,9 @@ def sub_bucket_for(name: str, n_buckets: int = 16) -> int:
     """FNV-1a 32-bit over UTF-8 bytes, mod ``n_buckets`` — the writer's
     ``sub_bucket_for_name`` (and Swift ``Geocoder.subBucketFor``)."""
     h = 0x811C9DC5
-    for b in name.encode("utf-8"):
+    # surrogatepass: a lone surrogate in a query must hash, not raise (record
+    # names never hold one: the writer could not have encoded them).
+    for b in name.encode("utf-8", "surrogatepass"):
         h ^= b
         h = (h * 0x01000193) & 0xFFFFFFFF
     return h % n_buckets
@@ -296,9 +301,9 @@ class SearchManifest:
             i += 1
         return out
 
-    def expand(self, k: str, seen: set[str], out: list[str]) -> None:
-        """The viewer's ``expandPrefix``."""
-        if k in seen:
+    def expand(self, k: str, seen: set[str], out: list[str], depth: int = 0) -> None:
+        """The viewer's ``expandPrefix`` (depth-capped)."""
+        if depth > _MAX_EXPAND_DEPTH or k in seen:
             return
         seen.add(k)
         if k in self.chunks:
@@ -307,13 +312,13 @@ class SearchManifest:
         direct = self.sub_chunks.get(k)
         if direct:
             for d in direct:
-                self.expand(d, seen, out)
+                self.expand(d, seen, out, depth + 1)
             return
         found = False
         for sep in ("-", "~"):
             for sk in self._with_prefix(k + sep, self._sub_names):
                 found = True
-                self.expand(sk, seen, out)
+                self.expand(sk, seen, out, depth + 1)
         if found:
             return
         for sep in ("-", "~"):
@@ -323,11 +328,22 @@ class SearchManifest:
                     out.append(ck)
 
     def resolve_leaf(self, name: str) -> list[str]:
-        """The viewer's ``resolveLeaf``: a leaf, or its hash children."""
+        """The viewer's ``resolveLeaf``: a leaf, or its hash children.
+
+        Every ancestor of a hash leaf is registered, not only its immediate
+        parent as in the viewer: a leaf split two levels deep
+        (``ca~r~e~s-3-a``, no ``ca~r~e~s-3`` chunk) was otherwise
+        unreachable. Deliberately better than the viewer."""
         if name in self.chunks:
             return [name]
         if self._hash_parents is None:
-            parents = {k[: k.rindex("-")] for k in self._chunk_names if k.rfind("-") > 0}
+            parents: set[str] = set()
+            for k in self._chunk_names:
+                # From the last dash back, as deep as a hash split can go.
+                i, levels = k.rfind("-"), 0
+                while i > 0 and levels < _MAX_EXPAND_DEPTH:
+                    parents.add(k[:i])
+                    i, levels = k.rfind("-", 0, i), levels + 1
             parents.update(self._sub_names)
             self._hash_parents = parents
         if name not in self._hash_parents:
@@ -336,11 +352,11 @@ class SearchManifest:
         self.expand(name, set(), out)
         return out
 
-    def leaves_for(self, prefix: str, word: str, query: str) -> list[str] | None:
+    def leaves_for(self, prefix: str, word: str, query: str, addresses: bool | None = None) -> list[str] | None:
         """``SEARCH_SHARDS.leavesFor``: None when the prefix is not split by
         character, [] when no path holds the typed characters, else the
-        covering leaves tier c, p, s (and a: addresses, only for a query
-        with a digit and 4+ ASCII word characters)."""
+        covering leaves tier c, p, s (and a: addresses, for a query with a
+        digit and 4+ ASCII word characters, or when ``addresses``)."""
         cs = self.char_split.get(prefix) or self.char_ranges.get(prefix)
         if not cs:
             return None
@@ -351,7 +367,8 @@ class SearchManifest:
         if not paths:
             return []
         tiers = ["c", "p", "s"]
-        if re.search(r"[0-9]", query) and len(re.sub(r"[^A-Za-z0-9_]", "", query)) >= 4:
+        viewer_rule = re.search(r"[0-9]", query) is not None and len(re.sub(r"[^A-Za-z0-9_]", "", query)) >= 4
+        if viewer_rule if addresses is None else addresses:
             tiers.append("a")
         out: list[str] = []
         seen: set[str] = set()
@@ -363,37 +380,54 @@ class SearchManifest:
                         out.append(leaf)
         return out
 
-    def plan(self, query: str, *, no_targeting: bool = False, whole_name_only: bool = False) -> tuple[list[str], bool]:
-        """The viewer's ``getPrefixes``: (leaves to read in order, whether
-        character targeting chose them)."""
+    def groups(self, query: str, *, no_targeting: bool = False, whole_name_only: bool = False,
+               addresses: bool | None = None) -> list[dict]:
+        """One entry per query word and one for the whole query (``whole``):
+        its key, its leaves (expanded on their own) and whether character
+        targeting chose them. ``plan`` concatenates them without repeats."""
         q = fold(query)
+
+        def group(word: str, whole: bool) -> dict:
+            key = key_for(word)
+            leaves = None if no_targeting else self.leaves_for(key, word, q, addresses)
+            if leaves is not None:
+                return {"key": key, "leaves": leaves, "targeted": True, "whole": whole}
+            out: list[str] = []
+            self.expand(key, set(), out)
+            return {"key": key, "leaves": out, "targeted": False, "whole": whole}
+
+        out = [] if whole_name_only else [group(w, False) for w in query_words(q, self.word_rule)]
+        out.append(group(_underscored(q), True))
+        return out
+
+    def plan(self, query: str, *, no_targeting: bool = False, whole_name_only: bool = False,
+             addresses: bool | None = None) -> tuple[list[str], bool]:
+        """The viewer's ``getPrefixes``: (leaves to read in order, whether
+        character targeting chose any)."""
         seen: set[str] = set()
         out: list[str] = []
         targeted = False
-
-        def add(word: str) -> None:
-            nonlocal targeted
-            key = key_for(word)
-            leaves = None if no_targeting else self.leaves_for(key, word, q)
-            if leaves is None:
-                self.expand(key, seen, out)
-                return
-            targeted = True
-            for leaf in leaves:
+        for g in self.groups(query, no_targeting=no_targeting, whole_name_only=whole_name_only,
+                             addresses=addresses):
+            targeted = targeted or g["targeted"]
+            for leaf in g["leaves"]:
                 if leaf not in seen:
                     seen.add(leaf)
                     out.append(leaf)
-
-        if not whole_name_only:
-            for w in query_words(q, self.word_rule):
-                add(w)
-        add(_underscored(q))
         return out, targeted
 
 
-def _is_place_tier(leaf: str) -> bool:
+def _tier_rank(leaf: str) -> int:
+    """Reading priority: places (``~c``), plain chunks, POIs, hash leaves,
+    streets, addresses."""
     _, sep, tier = leaf.rpartition("~")
-    return bool(sep) and (tier == "c" or tier.startswith("c-"))
+    if not sep:
+        return 3 if "-" in leaf else 1
+    return {"c": 0, "p": 2, "s": 4}.get(tier[:1], 5)
+
+
+def _by_tier(leaves: list[str]) -> list[str]:
+    return sorted(leaves, key=_tier_rank)  # stable
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +512,15 @@ def forms_contain(rec: dict, q: SearchQuery) -> bool:
     if not q.folded:
         return True
     if rec.get("t") != "admin":
-        return any(q.folded in f for f, _ in _forms(rec))
+        # A non-admin record's forms are its names: stop at the first hit.
+        for k in ("n", "nn", "nl"):
+            v = rec.get(k)
+            if isinstance(v, str) and v and q.folded in fold(v):
+                return True
+        ln = rec.get("ln")
+        if isinstance(ln, dict):
+            return any(isinstance(v, str) and v and q.folded in fold(v) for v in ln.values())
+        return False
     return any(_words_score(f, q, True) >= 0 for f, _ in _forms(rec))
 
 
@@ -557,6 +599,52 @@ def rank(entries: list[dict], q: SearchQuery, limit: int) -> list[tuple[int, int
     return scored[:limit]
 
 
+class BestMatches:
+    """The best matches across leaves in bounded memory: the viewer's
+    ``scoreResults`` (dedup on name and point, the first copy in the viewer's
+    reading order winning; a non-admin record at an admin area's name and
+    point dropped; score descending, ties in reading order) over at most
+    ``4 * keep`` records at a time. Reading order comes from ``order`` (leaf
+    -> position in the viewer's list), not from the order leaves were read."""
+
+    def __init__(self, q: SearchQuery, keep: int) -> None:
+        self.q = q
+        self.keep = max(keep, 5)
+        self.order: dict[str, int] = {}
+        self._entries: list[tuple[int, str, int, tuple, bool, dict]] = []
+        self._admin_keys: set[tuple] = set()
+
+    def add(self, rec: dict, leaf: str, index: int) -> None:
+        s = text_score(rec, self.q)
+        if s < 0:
+            return
+        key = _dedup_key(rec)
+        admin = rec.get("t") == "admin"
+        if admin:
+            self._admin_keys.add(key)
+        self._entries.append((s, leaf, index, key, admin, rec))
+        if len(self._entries) > 4 * self.keep:
+            self._entries = self._ranked(self.keep)
+
+    def _ranked(self, limit: int) -> list:
+        unknown = 1 << 60
+        by_pos = sorted(self._entries, key=lambda e: (self.order.get(e[1], unknown), e[1], e[2]))
+        seen: set[tuple] = set()
+        kept = []
+        for e in by_pos:
+            if e[3] in seen:
+                continue
+            seen.add(e[3])
+            if not e[4] and e[3] in self._admin_keys:
+                continue
+            kept.append(e)
+        kept.sort(key=lambda e: -e[0])  # stable: ties keep reading order
+        return kept[:limit]
+
+    def ranked(self, limit: int) -> list[dict]:
+        return [e[5] for e in self._ranked(limit)]
+
+
 def iter_records(raw: bytes) -> Iterator[object]:
     """The elements of a JSON array, one at a time (never the whole list)."""
     text = raw.decode("utf-8")
@@ -620,6 +708,8 @@ class Geocoder:
     """Per-ZIM cache of search manifests and raw leaf bytes."""
 
     def __init__(self) -> None:
+        self.first_pass_bytes = _FIRST_PASS_BYTES
+        self.fallback_bytes = _WHOLE_PREFIX_FALLBACK_BYTES
         self._leaves: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._leaf_bytes = 0
         self._manifests: dict[str, SearchManifest | None] = {}
@@ -661,59 +751,20 @@ class Geocoder:
                     self._leaf_bytes -= len(old)
         return raw
 
-    def _matching(self, zim: OpenZim, leaf: str, keep: Callable[[dict], bool]) -> tuple[list[dict], int]:
+    def _scan(self, zim: OpenZim, leaf: str, keep: Callable[[dict], bool],
+              each: Callable[[dict, int], None]) -> int:
+        """Hand each record of ``leaf`` that ``keep`` accepts (and its index)
+        to ``each``; returns the leaf's size in bytes."""
         raw = self._leaf(zim, leaf)
         if raw is None:
-            return [], 0
-        out: list[dict] = []
+            return 0
         try:
-            for rec in iter_records(raw):
+            for i, rec in enumerate(iter_records(raw)):
                 if isinstance(rec, dict) and isinstance(rec.get("n"), str) and rec["n"] and keep(rec):
-                    out.append(rec)
+                    each(rec, i)
         except (ValueError, UnicodeDecodeError):
             log.debug("bad JSON at search-data/%s.json in %s", leaf, zim.path.name)
-        return out, len(raw)
-
-    def _read(
-        self,
-        zim: OpenZim,
-        leaves: list[str],
-        q: SearchQuery,
-        kinds: set[str] | None,
-        limit: int,
-        *,
-        exact_early: bool = False,
-        budget: int | None = None,
-    ) -> tuple[list[dict], dict | None]:
-        include_addrs = q.has_digit or bool(kinds and "addr" in kinds)
-
-        def keep(rec: dict) -> bool:
-            t = rec.get("t")
-            if not include_addrs and t == "addr":
-                return False
-            if kinds and t not in kinds:
-                return False
-            return forms_contain(rec, q)
-
-        hashed = any("-" in leaf for leaf in leaves) and not any("~" in leaf for leaf in leaves)
-        ordered = prioritize_leaves(leaves, "", q.raw) if exact_early and hashed else leaves
-        enough = max(_ENOUGH_MATCHES, limit * 8)
-        matching: list[dict] = []
-        read = 0
-        for leaf in ordered:
-            if budget is not None and read >= budget:
-                log.info("geocode: whole-prefix re-read stopped at its byte budget")
-                break
-            got, n = self._matching(zim, leaf, keep)
-            read += n
-            matching += got
-            if exact_early and hashed:
-                for rec in got:
-                    if has_exact_name(rec, q) and _place(rec) is not None:
-                        return [], rec
-            if len(leaves) > 1 and len(matching) >= enough and not _is_place_tier(leaf):
-                break
-        return matching, None
+        return len(raw)
 
     def search(
         self,
@@ -723,39 +774,114 @@ class Geocoder:
         limit: int = 10,
         kinds: list[str] | None = None,
     ) -> list[Place]:
+        """The places the map viewer would list for ``query``, best first.
+
+        First pass: every character-targeted group of leaves, every plain
+        chunk, and the whole query's prefix, places first, within
+        ``first_pass_bytes`` (a word that cannot be targeted on a split
+        prefix -- "CA" in "Caracas CA" -- or a word's pre-2026-09-16 hash
+        fan-out is left for the second pass). Second pass, when that gives
+        fewer than 5 results: the viewer's whole-prefix re-read, minus the
+        leaves already read, places first, within ``fallback_bytes``; its
+        matches are merged, never substituted. Results are the best by the
+        viewer's score, ties in the viewer's reading order."""
         query = (query or "").strip()
         if not query or limit <= 0:
             return []
         q = SearchQuery(query)
         if not q.folded:
             return []
+        wanted = set(kinds) if kinds else None
+        wants_addrs = bool(wanted and "addr" in wanted)
+        include_addrs = q.has_digit or wants_addrs
+
+        def keep(rec: dict) -> bool:
+            t = rec.get("t")
+            if not include_addrs and t == "addr":
+                return False
+            if wanted and t not in wanted:
+                return False
+            return forms_contain(rec, q)
+
+        best = BestMatches(q, max(64, 2 * limit))
+        read: set[str] = set()
+        exact: list[dict] = []
+
+        def read_leaves(leaves: list[str], budget: int, prioritized: bool = False) -> None:
+            spent = 0
+            for leaf in leaves:
+                if leaf in read:
+                    continue
+                if spent >= budget:
+                    log.info("geocode: stopped at the %d MB search budget", budget >> 20)
+                    return
+
+                def each(rec: dict, i: int, leaf: str = leaf) -> None:
+                    best.add(rec, leaf, i)
+                    if prioritized and not exact and has_exact_name(rec, q) and _place(rec) is not None:
+                        exact.append(rec)
+
+                read.add(leaf)
+                spent += self._scan(zim, leaf, keep, each)
+                if exact:
+                    return
+
+        def results() -> list[Place]:
+            places: list[Place] = []
+            for rec in best.ranked(max(limit, 5) + 64):
+                p = _place(rec)
+                if p is not None:
+                    places.append(p)
+                    if len(places) >= limit:
+                        break
+            return places
+
         manifest = self._manifest(zim)
         if manifest is None or manifest.is_empty:
-            leaves, targeted = [normalize_prefix(query)], False  # legacy: no manifest
+            read_leaves([normalize_prefix(query)], self.first_pass_bytes)  # legacy: no manifest
+            return results()
+
+        addresses = True if wants_addrs else None
+        groups = manifest.groups(query, addresses=addresses)
+        any_targeted = any(g["targeted"] for g in groups)
+
+        def first_pass(g: dict) -> bool:
+            return g["targeted"] or len(g["leaves"]) <= 1 or g["whole"]
+
+        skipped = any(g["leaves"] and not first_pass(g) for g in groups)
+        order: dict[str, int] = {}
+        for g in groups:
+            for leaf in g["leaves"]:
+                order.setdefault(leaf, len(order))
+        best.order = order
+        first = list(dict.fromkeys(leaf for g in groups if first_pass(g) for leaf in g["leaves"]))
+        whole_group = groups[-1]
+        hashed = (not any_targeted and len(whole_group["leaves"]) > 1
+                  and all("-" in leaf and "~" not in leaf for leaf in whole_group["leaves"]))
+        if limit == 1 and hashed:
+            # Old hash fan-out, one result wanted: the predicted branch first.
+            lead = prioritize_leaves(whole_group["leaves"], "", query)
+            read_leaves(lead + [x for x in first if x not in set(whole_group["leaves"])],
+                        self.first_pass_bytes, prioritized=True)
+            if exact:
+                return [_place(exact[0])]  # type: ignore[list-item]
         else:
-            leaves, targeted = manifest.plan(query)
-        if not leaves:
-            return []
-        wanted = set(kinds) if kinds else None
-        matching, exact = self._read(zim, leaves, q, wanted, limit, exact_early=limit == 1)
-        if exact is not None:
-            return [_place(exact)]  # type: ignore[list-item]
-        # The viewer reads the whole prefixes again when the targeted leaves
-        # give fewer than 5 results (mid-word hits), byte-budgeted here.
-        if targeted and manifest is not None and len(rank(matching, q, 5)) < 5:
-            whole, _ = manifest.plan(query, no_targeting=True)
-            matching, _ = self._read(zim, whole, q, wanted, limit, budget=_WHOLE_PREFIX_FALLBACK_BYTES)
-        places: list[Place] = []
-        for i, _score in rank(matching, q, len(matching)):
-            p = _place(matching[i])
-            if p is not None:
-                places.append(p)
-                if len(places) >= limit:
-                    break
-        return places
+            read_leaves(_by_tier(first), self.first_pass_bytes)
+
+        if (any_targeted or skipped) and len(best.ranked(5)) < 5:
+            whole, _ = manifest.plan(query, no_targeting=True, addresses=addresses)
+            if any_targeted:
+                # The viewer's results then come from its whole-prefix read.
+                o: dict[str, int] = {}
+                for leaf in whole + first:
+                    o.setdefault(leaf, len(o))
+                best.order = o
+            read_leaves(_by_tier(whole), self.fallback_bytes)
+        return results()
 
 
 __all__ = [
+    "BestMatches",
     "Geocoder",
     "Place",
     "SearchManifest",

@@ -1033,126 +1033,179 @@ public actor DefaultZimService: ZimService {
         let limit = max(1, min(limit, 200))
         for attempt in Self.geocodeVariants(of: query) {
             let q = StreetzimSearch.Query(attempt)
+            // A stripped city qualifier remains a hard constraint.
+            // "Union Square, San Francisco" must not become any Union Square,
+            // and "Springfield, IL" must not become Springfield, Massachusetts.
+            var qualifier: LocationQualifier?
+            if attempt != query {
+                let suffix = String(query.dropFirst(attempt.count))
+                    .replacingOccurrences(of: #"^[,\s]*(?:in\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive])
+                qualifier = LocationQualifier(suffix)
+            }
             for pair in candidates {
                 _ = try loadManifest(pair: pair)
-                // The leaves the map viewer reads for this query
-                // (`getPrefixes`): each word's prefix and the whole query's,
-                // through the manifest's character paths and tiers when a
-                // prefix is split that way, else every leaf of the prefix
-                // (hash fan-out, recursive and tree-shaped sub_chunks). A ZIM
-                // without a manifest (legacy) is read at the key directly.
-                let plan: (leaves: [String], targeted: Bool)
                 let manifest = searchManifests[pair.name].flatMap { $0.isEmpty ? nil : $0 }
-                if let manifest {
-                    plan = manifest.plan(query: attempt)
-                } else {
-                    plan = ([Geocoder.normalizePrefix(attempt)], false)
-                }
-                guard !plan.leaves.isEmpty else { continue }
-                let read = try readSearchLeaves(
-                    pair: pair, leaves: plan.leaves, query: q, kinds: filterSet,
+                let found = try searchPair(
+                    pair: pair, manifest: manifest, attempt: attempt, query: q, kinds: filterSet,
                     limit: limit, exactNameOnly: exactNameOnly,
-                    exactEarlyReturn: limit == 1 && attempt == query)
-                if let exact = read.exact {
-                    log("geocode exact hit in hot prefix after \(read.leavesRead)/\(plan.leaves.count) leaf/leaves")
-                    return [(exact, pair.name)]
-                }
-                var matching = read.records
-                // The viewer reads the whole prefixes again when the targeted
-                // leaves give fewer than 5 results (mid-word hits: "Caiçara"
-                // for "car"). An exact name is always in the targeted leaves
-                // (its whole-name path), so an exact-name lookup never needs
-                // it; the re-read is byte-budgeted, as a phone cannot pay for
-                // a 2 GB hot prefix the way a desktop browser can.
-                if plan.targeted, !exactNameOnly, let manifest,
-                   StreetzimSearch.rank(matching, q, limit: 5).count < 5 {
-                    let whole = manifest.plan(query: attempt, noTargeting: true).leaves
-                    let more = try readSearchLeaves(
-                        pair: pair, leaves: whole, query: q, kinds: filterSet,
-                        limit: limit, exactNameOnly: false, exactEarlyReturn: false,
-                        byteBudget: Self.maxWholePrefixFallbackBytes)
-                    matching = more.records
-                }
-                if exactNameOnly {
-                    matching = matching.filter { StreetzimSearch.hasExactName($0, q) }
-                }
-                // A stripped city qualifier remains a hard constraint.
-                // "Union Square, San Francisco" must not become any Union Square,
-                // and "Springfield, IL" must not become Springfield, Massachusetts.
-                if attempt != query {
-                    let suffix = String(query.dropFirst(attempt.count))
-                        .replacingOccurrences(of: #"^[,\s]*(?:in\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive])
-                    matching = Self.applyQualifier(suffix, to: matching)
-                }
-                let ranked = StreetzimSearch.rank(matching, q, limit: limit).map { Geocoder.place(matching[$0.index]) }
-                if !ranked.isEmpty {
+                    exactEarlyReturn: limit == 1 && attempt == query, qualifier: qualifier)
+                if !found.isEmpty {
                     if attempt != query {
                         log("geocode fallback: '\(query)' → '\(attempt)' matched in \(pair.name)")
                     }
-                    return ranked.map { ($0, pair.name) }
+                    return found.map { ($0, pair.name) }
                 }
             }
         }
         return []
     }
 
-    /// Bytes of search leaves a whole-prefix re-read (`geocodeResolved`'s
-    /// few-results fallback) may load: a hot prefix on a continent is GBs.
+    /// Bytes of search leaves the first pass of a geocode may read (the
+    /// targeted leaves and plain chunks), and the few-results whole-prefix
+    /// re-read after it: a hot prefix on a continent is GBs.
+    static let maxFirstPassBytes = 96 * 1024 * 1024
     static let maxWholePrefixFallbackBytes = 48 * 1024 * 1024
+    private var searchByteBudgets = (first: maxFirstPassBytes, fallback: maxWholePrefixFallbackBytes)
 
-    /// Read `leaves` in order, keeping the records the viewer's streaming
-    /// filter keeps (a name form contains the query; addresses only for a
-    /// query with a digit, or when `kinds` asks for them) and of `kinds`.
-    /// Leaves go through the raw-byte LRU and are decoded in small batches,
-    /// so no shard's object graph is retained. Stops early once plenty of
-    /// candidates are in hand, but never inside the place tier (`~c`
-    /// leaves), which the viewer reads in full because it holds the cities
-    /// its ranking lifts. `exactEarlyReturn` (a single-result lookup on a
-    /// hash-split prefix): read the branch an exact name hashes to first and
-    /// return the first exact match of `kinds` at once.
-    private func readSearchLeaves(
-        pair: (name: String, reader: ZimReader), leaves: [String],
-        query q: StreetzimSearch.Query, kinds: Set<String>?, limit: Int,
-        exactNameOnly: Bool, exactEarlyReturn: Bool, byteBudget: Int = .max
-    ) throws -> (records: [[String: Any]], exact: Place?, leavesRead: Int) {
-        let includeAddrs = q.hasDigit || (kinds?.contains("addr") ?? false)
-        // A pre-2026-09-16 hash fan-out (names `key-h-h`). A character split
-        // keeps the viewer's tier order: no reordering, no early return.
-        let hashed = leaves.contains { $0.contains("-") } && !leaves.contains { $0.contains("~") }
-        let ordered = exactEarlyReturn && hashed
-            ? Geocoder.prioritizeHashLeaves(leaves, query: q.raw) : leaves
-        let enough = max(200, limit * 8)
-        var matching: [[String: Any]] = []
-        var bytes = 0
-        var read = 0
-        for leaf in ordered {
-            guard bytes < byteBudget else {
-                log("geocode: whole-prefix re-read stopped at its \(byteBudget >> 20) MB budget after \(read) leaves")
-                break
-            }
-            let leafMatches: [[String: Any]] = try autoreleasepool {
-                try loadMatchingChunk(pair: pair, leaf: leaf, bytesRead: &bytes) { rec in
-                    let t = (rec["t"] as? String) ?? ""
-                    if !includeAddrs && t == "addr" { return false }
-                    if let kinds, !kinds.contains(t) { return false }
-                    return StreetzimSearch.formsContain(rec, q)
+    /// Tests: shrink the geocode read budgets to exercise them on small data.
+    func setSearchByteBudgets(first: Int, fallback: Int) {
+        searchByteBudgets = (first, fallback)
+    }
+
+    /// One ZIM's answer to a query, as the map viewer would rank it.
+    ///
+    /// The viewer reads, per query word and for the whole query, either the
+    /// leaves its characters target or the whole prefix (`groups`). Here:
+    ///
+    /// 1. First pass: every targeted group and every plain (unsplit) chunk,
+    ///    plus the whole query's group; a word that cannot be targeted on a
+    ///    split prefix ("CA" in "Caracas CA": no third character, so all of
+    ///    `ca`, GBs on a US ZIM) or the hash fan-out of a word on a
+    ///    pre-2026-09-16 ZIM is left for step 2. Leaves are read places
+    ///    first (tier `c`, plain chunks, `p`, hash leaves, `s`, `a`) within
+    ///    96 MB; nothing else stops the pass, so the street with the exact
+    ///    name in tier `s` is read even after hundreds of POI matches.
+    /// 2. When that gives fewer than 5 results and targeting or the skipped
+    ///    groups could add more, the viewer's whole-prefix re-read, minus the
+    ///    leaves already read, places first, within 48 MB; its matches are
+    ///    merged, never substituted. An exact-name lookup skips it: an exact
+    ///    name is in the whole query's group.
+    ///
+    /// Results keep the best `keep` by the viewer's score and order ties by
+    /// the viewer's reading order, so the priority reading changes which
+    /// leaves fit a budget, not the ranking. `exactEarlyReturn` (one result,
+    /// a pre-2026-09-16 hash fan-out): read the branch an exact name hashes
+    /// to first and return its first exact match.
+    private func searchPair(
+        pair: (name: String, reader: ZimReader), manifest: StreetzimSearch.Manifest?,
+        attempt: String, query q: StreetzimSearch.Query, kinds: Set<String>?, limit: Int,
+        exactNameOnly: Bool, exactEarlyReturn: Bool, qualifier: LocationQualifier?
+    ) throws -> [Place] {
+        let wantsAddrs = kinds?.contains("addr") ?? false
+        let includeAddrs = q.hasDigit || wantsAddrs
+        func keep(_ rec: [String: Any]) -> Bool {
+            let t = (rec["t"] as? String) ?? ""
+            if !includeAddrs && t == "addr" { return false }
+            if let kinds, !kinds.contains(t) { return false }
+            guard StreetzimSearch.formsContain(rec, q) else { return false }
+            return !exactNameOnly || StreetzimSearch.hasExactName(rec, q)
+        }
+        let keepCount = max(64, limit * 2)
+        // A qualifier that cannot be checked (no keyword of its own) only
+        // narrows when something satisfies it: keep both sets.
+        let best = StreetzimSearch.BestMatches(query: q, keep: keepCount)
+        let unqualified = qualifier.map { $0.strict ? nil : StreetzimSearch.BestMatches(query: q, keep: keepCount) } ?? nil
+        var read = Set<String>()
+        var exact: Place?
+
+        func readLeaves(_ leaves: [String], budget: Int, prioritized: Bool) throws {
+            var bytes = 0
+            for leaf in leaves where !read.contains(leaf) {
+                guard bytes < budget else {
+                    log("geocode: stopped at the \(budget >> 20) MB search budget with \(read.count) leaves read")
+                    return
                 }
-            }
-            read += 1
-            matching += exactNameOnly ? leafMatches.filter { StreetzimSearch.hasExactName($0, q) } : leafMatches
-            // For a single-result named-place lookup on a hash-split prefix
-            // an exact name is as good as it gets for this leaf set: stop
-            // instead of reading the other 240 hot shards.
-            if exactEarlyReturn, hashed,
-               let hit = leafMatches.first(where: { StreetzimSearch.hasExactName($0, q) }) {
-                return ([], Geocoder.place(hit), read)
-            }
-            if !exactNameOnly, matching.count >= enough, leaves.count > 1,
-               !StreetzimSearch.Manifest.isPlaceTier(leaf) {
-                break
+                read.insert(leaf)
+                try autoreleasepool {
+                    try scanChunk(pair: pair, leaf: leaf, bytesRead: &bytes, where: keep) { rec, i in
+                        if let qualifier, !qualifier.matches(rec) {
+                            unqualified?.add(rec, leaf: leaf, index: i)
+                            return
+                        }
+                        best.add(rec, leaf: leaf, index: i)
+                        unqualified?.add(rec, leaf: leaf, index: i)
+                        if prioritized, exact == nil, StreetzimSearch.hasExactName(rec, q) {
+                            exact = Geocoder.place(rec)
+                        }
+                    }
+                }
+                if exact != nil { return }
             }
         }
-        return (matching, nil, read)
+
+        func results() -> [Place] {
+            var top = best.ranked(limit: limit)
+            if top.isEmpty, let unqualified { top = unqualified.ranked(limit: limit) }
+            return top.map { Geocoder.place($0.rec) }
+        }
+
+        guard let manifest else {
+            // Legacy build without a manifest: the whole query's key, directly.
+            try readLeaves([Geocoder.normalizePrefix(attempt)], budget: searchByteBudgets.first, prioritized: false)
+            return results()
+        }
+        let addresses: Bool? = wantsAddrs ? true : nil
+        let groups = manifest.groups(query: attempt, addresses: addresses)
+        let anyTargeted = groups.contains { $0.targeted }
+        let firstGroups = groups.filter { $0.targeted || !$0.wholeSplitPrefix || $0.whole }
+        let skipped = groups.contains { !$0.leaves.isEmpty && !($0.targeted || !$0.wholeSplitPrefix || $0.whole) }
+        var viewerOrder: [String: Int] = [:]
+        for g in groups { for l in g.leaves where viewerOrder[l] == nil { viewerOrder[l] = viewerOrder.count } }
+        best.order = viewerOrder
+        unqualified?.order = viewerOrder
+
+        var first: [String] = []
+        var seen = Set<String>()
+        for g in firstGroups { for l in g.leaves where seen.insert(l).inserted { first.append(l) } }
+        guard !first.isEmpty || skipped else { return [] }
+        let wholeGroup = groups.last { $0.whole }
+        let hashed = !anyTargeted && (wholeGroup?.leaves.count ?? 0) > 1
+            && wholeGroup!.leaves.allSatisfy { $0.contains("-") && !$0.contains("~") }
+        if exactEarlyReturn && hashed, let wholeGroup {
+            // Old hash fan-out, one result wanted: the predicted branch first.
+            let lead = Geocoder.prioritizeHashLeaves(wholeGroup.leaves, query: q.raw)
+            try readLeaves(lead + first.filter { !wholeGroup.leaves.contains($0) },
+                           budget: searchByteBudgets.first, prioritized: true)
+            if let exact {
+                log("geocode exact hit in hot prefix after \(read.count)/\(first.count) leaf/leaves")
+                return [exact]
+            }
+        } else {
+            try readLeaves(Self.byTier(first), budget: searchByteBudgets.first, prioritized: false)
+        }
+
+        let count = best.ranked(limit: 5).count
+        if !exactNameOnly, anyTargeted || skipped, count < 5 {
+            let whole = manifest.plan(query: attempt, noTargeting: true, addresses: addresses).leaves
+            if anyTargeted {
+                // The viewer's results then come from its whole-prefix read.
+                var o: [String: Int] = [:]
+                for l in whole where o[l] == nil { o[l] = o.count }
+                for l in first where o[l] == nil { o[l] = o.count }
+                best.order = o
+                unqualified?.order = o
+            }
+            try readLeaves(Self.byTier(whole), budget: searchByteBudgets.fallback, prioritized: false)
+        }
+        return results()
+    }
+
+    /// Leaves in reading priority (`Manifest.tierRank`), stable.
+    static func byTier(_ leaves: [String]) -> [String] {
+        leaves.enumerated().sorted {
+            let a = StreetzimSearch.Manifest.tierRank($0.element), b = StreetzimSearch.Manifest.tierRank($1.element)
+            return a != b ? a < b : $0.offset < $1.offset
+        }.map(\.element)
     }
 
     /// Keep only records whose location satisfies a stripped qualifier.
@@ -1166,24 +1219,61 @@ public actor DefaultZimService: ZimService {
     /// candidates are kept as they were — the qualifier can't be checked,
     /// so it must not empty the answer.
     static func applyQualifier(_ suffix: String, to records: [[String: Any]]) -> [[String: Any]] {
-        func words(_ s: String) -> [String] {
-            Geocoder.matchKey(s).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-        }
-        let code = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ".", with: "").lowercased()
-        guard !code.isEmpty else { return records }
-        let keywords = ArticleHeuristics.questionKeywords(suffix).map(Geocoder.matchKey)
-        var alternatives: [[String]] = (regionAbbreviations[code] ?? []).map(words)
-        if !keywords.isEmpty { alternatives.append(keywords) }
-        let codeIsWord = code.count <= 3 && code.allSatisfy(\.isLetter)
-        let filtered = records.filter { record in
-            let location = Geocoder.matchKey((record["l"] as? String) ?? "")
-            if codeIsWord, words(location).contains(code) { return true }
-            return alternatives.contains { alt in alt.allSatisfy { location.contains($0) } }
-        }
+        guard let qualifier = LocationQualifier(suffix) else { return records }
+        let filtered = records.filter { qualifier.matches($0) }
         // A real keyword ("…, Salinas") stays a hard constraint.
-        if !keywords.isEmpty { return filtered }
+        if qualifier.strict { return filtered }
         return filtered.isEmpty ? records : filtered
+    }
+
+    /// A stripped "…, <qualifier>" a record's location must satisfy (see
+    /// `applyQualifier`). Compared under the writer's fold and, as before
+    /// the fold changed, under Foundation's diacritic folding, which on
+    /// Apple platforms also takes "ø" to "o" and "ł" to "l": ", Tromso" must
+    /// keep matching "Tromsø" (the writer's fold leaves ø alone).
+    struct LocationQualifier {
+        let code: String
+        let strict: Bool
+        private let codeIsWord: Bool
+        private let keywordSets: [(fold: (String) -> String, alternatives: [[String]])]
+
+        init?(_ suffix: String) {
+            let code = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: ".", with: "").lowercased()
+            guard !code.isEmpty else { return nil }
+            self.code = code
+            let rawKeywords = ArticleHeuristics.questionKeywords(suffix)
+            strict = !rawKeywords.isEmpty
+            codeIsWord = code.count <= 3 && code.allSatisfy(\.isLetter)
+            keywordSets = [Geocoder.matchKey, LocationQualifier.legacyFold].map { fold in
+                var alternatives = (DefaultZimService.regionAbbreviations[code] ?? []).map { LocationQualifier.words($0, fold) }
+                let keywords = rawKeywords.map(fold)
+                if !keywords.isEmpty { alternatives.append(keywords) }
+                return (fold, alternatives)
+            }
+        }
+
+        static func words(_ s: String, _ fold: (String) -> String) -> [String] {
+            fold(s).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        }
+
+        /// Geocoder.matchKey before it became the writer's fold.
+        static func legacyFold(_ text: String) -> String {
+            let lower = text.lowercased()
+            guard lower.unicodeScalars.contains(where: { ($0.value >= 0xC0 && $0.value <= 0x52F) || ($0.value >= 0x1E00 && $0.value <= 0x1FFF) })
+            else { return lower }
+            return lower.folding(options: [.diacriticInsensitive], locale: nil)
+        }
+
+        func matches(_ record: [String: Any]) -> Bool {
+            let raw = (record["l"] as? String) ?? ""
+            for set in keywordSets {
+                let location = set.fold(raw)
+                if codeIsWord, Self.words(location, { $0 }).contains(code) { return true }
+                if set.alternatives.contains(where: { alt in alt.allSatisfy { location.contains($0) } }) { return true }
+            }
+            return false
+        }
     }
 
     /// Region codes models append to place names, mapped to the spellings
@@ -2524,10 +2614,28 @@ public actor DefaultZimService: ZimService {
 
     /// Cache raw JSON, whose byte size is measurable. Decode only small
     /// batches, retaining matching rows rather than every shard dictionary.
+    /// `loadMatchingChunk` without collecting: each kept record (and its
+    /// index in the leaf) goes to `each`.
+    private func scanChunk(
+        pair: (name: String, reader: ZimReader), leaf: String, bytesRead: inout Int,
+        where keep: ([String: Any]) -> Bool, each: ([String: Any], Int) throws -> Void
+    ) throws {
+        guard let data = try leafData(pair: pair, leaf: leaf, bytesRead: &bytesRead) else { return }
+        try FilteredPlaceJSON.scan(data, where: keep, each: each)
+    }
+
     private func loadMatchingChunk(
         pair: (name: String, reader: ZimReader), leaf: String, bytesRead: inout Int,
         where keep: ([String: Any]) -> Bool
     ) throws -> [[String: Any]] {
+        guard let data = try leafData(pair: pair, leaf: leaf, bytesRead: &bytesRead) else { return [] }
+        return try FilteredPlaceJSON.matching(data, where: keep)
+    }
+
+    /// A search leaf's raw bytes, through the byte-budgeted LRU.
+    private func leafData(
+        pair: (name: String, reader: ZimReader), leaf: String, bytesRead: inout Int
+    ) throws -> Data? {
         try Task.checkCancellation()
         let key = LeafKey(zim: pair.name, leaf: leaf)
         let data: Data
@@ -2543,9 +2651,8 @@ public actor DefaultZimService: ZimService {
                 // not a slice that silently pins a much larger allocation.
                 return entry.content.withUnsafeBytes { Data($0) }
             }
-            guard let owned else { return [] }
+            guard let owned else { return nil }
             data = owned
-            bytesRead += owned.count
             while !leafLRU.isEmpty && (cachedLeafBytes + data.count > Self.maxCachedLeafBytes
                 || leafLRU.count >= Self.maxCachedLeaves) {
                 let victim = leafLRU.removeFirst()
@@ -2557,7 +2664,8 @@ public actor DefaultZimService: ZimService {
                 cachedLeafBytes += data.count
             }
         }
-        return try FilteredPlaceJSON.matching(data, where: keep)
+        bytesRead += data.count
+        return data
     }
 
     // MARK: - Chunk-cache LRU
