@@ -411,6 +411,54 @@ class Graph:
                 )
             self._grid = grid
 
+    def has_edge_segment_within(self, meters: float, lat: float, lon: float) -> bool:
+        """True when some edge's straight segment passes within ``meters``.
+
+        Mirrors ``SZRGGraph.hasEdgeSegment`` in the Swift reader:
+        equirectangular projection around the query point, longitude wrapped
+        across the antimeridian, edges whose endpoints both lie far north or
+        south of the point skipped cheaply.
+        """
+        if not (math.isfinite(lat) and math.isfinite(lon)) or self.num_nodes == 0:
+            return False
+        m_lat = 111_195.0
+        m_lon = m_lat * math.cos(math.radians(lat))
+        limit2 = meters * meters
+        window = meters / m_lat * 1.5 + 1
+        lats, lons = self.lat, self.lon
+        offsets, targets = self.adj_offsets, self.edge_targets
+        n = self.num_nodes
+
+        def project(i: int) -> tuple[float, float]:
+            dlon = lons[i] - lon
+            if dlon > 180:
+                dlon -= 360
+            elif dlon < -180:
+                dlon += 360
+            return (lats[i] - lat) * m_lat, dlon * m_lon
+
+        for src in range(n):
+            start, end = offsets[src], offsets[src + 1]
+            if start >= end:
+                continue
+            lat_a = lats[src]
+            for e in range(start, end):
+                dst = targets[e]
+                if dst >= n:
+                    continue
+                lat_b = lats[dst]
+                if min(lat_a, lat_b) > lat + window or max(lat_a, lat_b) < lat - window:
+                    continue
+                ax, ay = project(src)
+                bx, by = project(dst)
+                dx, dy = bx - ax, by - ay
+                len2 = dx * dx + dy * dy
+                t = 0.0 if len2 <= 0 else min(1.0, max(0.0, -(ax * dx + ay * dy) / len2))
+                px, py = ax + t * dx, ay + t * dy
+                if px * px + py * py <= limit2:
+                    return True
+        return False
+
     def nearest_node(self, lat: float, lon: float) -> int:
         """Closest node to (lat, lon), wrapping across the antimeridian.
 
@@ -833,7 +881,13 @@ def snap(
     if node < 0:
         raise OutsideCoverageError(endpoint, lat, lon, math.inf, zim_name)
     snap_m = haversine_m(lat, lon, graph.lat[node], graph.lon[node])
-    if snap_m > max_snap_m:
+    # Nodes are junctions only: on a long rural road the nearest junction can
+    # be far while the road passes right by. Before refusing, accept a point
+    # within the tolerance of some edge's straight segment (tolerant pass
+    # only — it is an O(edges) scan, on this failure path alone).
+    if snap_m > max_snap_m and not (
+        max_snap_m >= MAX_SNAP_M and graph.has_edge_segment_within(max_snap_m, lat, lon)
+    ):
         raise OutsideCoverageError(endpoint, lat, lon, snap_m, zim_name)
     return node
 

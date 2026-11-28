@@ -551,3 +551,17 @@ def test_router_cache_remembers_a_graph_that_failed_to_load(monkeypatch):
         with pytest.raises(ValueError, match="broken.zim"):
             cache.graph_for(_Zim())
     assert len(reads) == 1
+
+
+def test_point_on_a_long_rural_road_is_inside_the_map():
+    # One 80 km edge with no interior junction: its midpoint is 40 km from
+    # both nodes but on the road, so it must not count as outside the map.
+    from mcpzim.routing import OutsideCoverageError, plan_route
+
+    nodes = [(0.0, 0.0), (0.0, 0.7194)]
+    edges = [(0, 1, 80_000.0, 100, 1), (1, 0, 80_000.0, 100, 1)]
+    g = Graph.parse(encode_graph_v2(nodes=nodes, edges=edges, names=["", "Stuart Hwy"]))
+    route = plan_route(None, g, 0.001, 0.3597, 0.0, 0.7194)
+    assert route is not None and [r.name for r in route.roads] == ["Stuart Hwy"]
+    with pytest.raises(OutsideCoverageError):
+        plan_route(None, g, 1.0, 0.3597, 0.0, 0.7194)
