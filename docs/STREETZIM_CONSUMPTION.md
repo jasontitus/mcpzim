@@ -195,16 +195,26 @@ Matches are the viewer's `streamFilterChunks` + `scoreResults`
 `MAX_RESULTS`), deduplicated on name and point (a place at an admin area's
 name and point is dropped without counting as that copy, so the area listed
 after it is kept), ordered by score with ties in the viewer's leaf order —
-not the order leaves were read in. The budgets therefore only matter on a
-ZIM where a pass does not fit (a continent's hot prefix); there leaves are
-read most precise first, so results degrade toward the exact name: the
-whole query's group, then the targeted groups smallest first (by manifest
-record counts), then the untargeted ones (a 2-character word's whole
-prefix; an old hash fan-out with the branch an exact name hashes to first).
-On one ZIM every query variant (`geocodeVariants`, Swift) is answered from
-one scan of each leaf. There is no early stop by match count: none is
-provably exact (a later leaf can always hold a higher-scoring or tie-winning
-record). Other deliberate differences:
+not the order leaves were read in. A match is held as its score, a locator
+(leaf, index) and its dedup key (~40 bytes in Swift: a full set of 25,000
+measured at 2.5–3.1 MB of RSS, against ~90 MB when decoded records were kept; Python
+7 MB against 29 MB); the winning records are re-read from their leaves at
+the end. Reading stops, exactly, once the 20,000 matches are held and every
+unread leaf comes later in the viewer's order than the 20,000th match's
+leaf: the viewer stops fetching there, so nothing it reads after can change
+its answer. No other early stop is provably exact (any later leaf can hold
+a higher-scoring or tie-winning record).
+
+The budgets therefore only matter on a ZIM where a pass does not fit (a
+continent's hot prefix); there leaves are read most precise first, so
+results degrade toward the exact name: the whole query's group, then the
+targeted groups smallest first (by manifest record counts), then the
+untargeted ones (a 2-character word's whole prefix; an old hash fan-out with
+the branch an exact name hashes to first); inside a group, the smallest
+leaves first (a leaf the writer never had to split is where a rare name
+sits: "Main Street"'s 2 streets before 16 hash leaves of "Main Street Deli
+N"). On one ZIM every query variant (`geocodeVariants`, Swift) is answered
+from one scan of each leaf. Other deliberate differences:
 
 * No proximity factor (no map centre).
 * `kinds=["addr"]` reads addresses, and plans the `a` tier of a split

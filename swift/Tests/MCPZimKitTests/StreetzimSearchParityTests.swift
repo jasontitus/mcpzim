@@ -375,7 +375,7 @@ extension StreetzimSearchParityTests {
                 readOrder.swapAt(i, Int(rng.next() % UInt64(i + 1)))
             }
             for l in readOrder { for (i, r) in data[l]!.enumerated() { bm.add(r, leaf: l, index: i) } }
-            XCTAssertEqual(bm.ranked(limit: limit).map { $0.rec["id"] as! Int }, want)
+            XCTAssertEqual(bm.ranked(limit: limit).map { data[$0.leaf]![$0.index]["id"] as! Int }, want)
         }
     }
 
@@ -482,5 +482,81 @@ struct SplitMix {
         z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
         z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
         return z ^ (z >> 31)
+    }
+}
+
+// MARK: - Third review: compact matches, the cap's early stop, read order
+
+extension StreetzimSearchParityTests {
+    /// Resident bytes (Linux /proc), or nil where that cannot be read. The
+    /// records are built before the first reading, so the difference is
+    /// what the match set itself takes.
+    private func heapInUse() -> Int? {
+        guard let statm = try? String(contentsOfFile: "/proc/self/statm", encoding: .utf8),
+              let pages = statm.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) else { return nil }
+        return pages * 4096
+    }
+
+    func testAFullMatchSetIsCompact() throws {
+        // 25,000 matches (the most a set holds before trimming to 20,000)
+        // of realistic records: the set keeps locators and keys, not the
+        // decoded records (it used to hold them all, ~90 MB per set).
+        let q = StreetzimSearch.Query("Main Street")
+        var records: [[String: Any]] = []
+        for i in 0..<25_000 {
+            records.append(["n": "Main Street Pizza \(i)", "t": "poi", "s": "restaurant",
+                            "a": 40 + Double(i) / 1e5, "o": -75.0,
+                            "l": "Springfield, Sangamon County, Illinois, United States",
+                            "w": "en:Main_Street_Pizza_\(i)", "q": "Q\(i)",
+                            "ln": ["de": "Hauptstrasse Pizza \(i)"]])
+        }
+        let before = heapInUse()
+        let bm = StreetzimSearch.BestMatches(query: q)
+        bm.order = ["L": 0]
+        for (i, r) in records.enumerated() { bm.add(r, leaf: "L", index: i) }
+        let after = heapInUse()
+        XCTAssertEqual(bm.count, 25_000)
+        if let before, let after {
+            let mb = Double(after - before) / 1_048_576
+            print("STREETZIM full match set: \(String(format: "%.2f", mb)) MB for 25,000 matches")
+            XCTAssertLessThan(mb, 5, "a full set of matches must stay small")
+        }
+        XCTAssertEqual(bm.ranked(limit: 1).first?.index, 0)
+    }
+
+    func testReadingStopsOnceTheViewersMatchCapIsFull() async throws {
+        // The viewer stops fetching after MAX_RESULTS (20,000) matches; once
+        // that many are held and every unread leaf comes later in its order,
+        // nothing can change the answer. With the cap at 10, "Main Street"
+        // reads a handful of its 50 leaves and still gives the viewer's
+        // answer for that cap.
+        let fixture = "mainstreet", query = "Main Street"
+        let row = viewer(fixture, query)
+        let files = D.fixtures[fixture]!
+        let q = StreetzimSearch.Query(query)
+        var stream: [[String: Any]] = []
+        for leaf in row.leaves {
+            let recs = try JSONSerialization.jsonObject(with: Data((files["search-data/\(leaf).json"] ?? "[]").utf8)) as! [[String: Any]]
+            stream += recs.filter { ($0["t"] as? String) != "addr" && StreetzimSearch.formsContain($0, q) }
+        }
+        let capped = Array(stream.prefix(10))
+        let want = StreetzimSearch.rank(capped, q, limit: 3).map { capped[$0.index]["n"] as! String }
+        let (svc, reader) = probeService(fixture)
+        await svc.setSearchMatchCap(10)
+        let hits = try await svc.geocode(query: query, limit: 3, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map(\.name), want)
+        let read = leafReads(reader)
+        XCTAssertLessThan(read.count, row.leaves.count / 4, "read \(read.count) of \(row.leaves.count)")
+    }
+
+    func testATightBudgetReadsTheWholeQuerysSmallestLeafFirst() async throws {
+        // "Main Street": the whole query's leaves hold 2 streets (tier s,
+        // one small leaf) and 200 delis (tier p, 16 hash leaves). With room
+        // for one leaf, the smallest, the streets', is the one read.
+        let (svc, reader) = probeService("mainstreet")
+        await svc.setSearchByteBudgets(first: 1, fallback: 0)
+        let hits = try await svc.geocode(query: "Main Street", limit: 3, zim: nil, kinds: nil)
+        XCTAssertEqual(hits.map(\.kind), ["street", "street"])
+        XCTAssertEqual(leafReads(reader).count, 1)
     }
 }

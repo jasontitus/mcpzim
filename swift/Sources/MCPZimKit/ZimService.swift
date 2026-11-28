@@ -1057,7 +1057,7 @@ public actor DefaultZimService: ZimService {
                     let manifest = searchManifests[pair.name].flatMap { $0.isEmpty ? nil : $0 }
                     answered[pair.name] = try searchPair(
                         pair: pair, manifest: manifest,
-                        jobs: variants.map { $0.fresh() })
+                        jobs: variants.map { $0.fresh(cap: searchMatchCap) })
                 }
                 let found = answered[pair.name]![vi]
                 if !found.isEmpty {
@@ -1083,6 +1083,10 @@ public actor DefaultZimService: ZimService {
         searchByteBudgets = (first, fallback)
     }
 
+    /// The viewer's match cap (`MAX_RESULTS`); tests shrink it.
+    private var searchMatchCap = StreetzimSearch.BestMatches.viewerCap
+    func setSearchMatchCap(_ cap: Int) { searchMatchCap = cap }
+
     /// One query variant's search state on one ZIM.
     final class SearchJob {
         let attempt: String
@@ -1100,7 +1104,11 @@ public actor DefaultZimService: ZimService {
         /// them count, whichever variant's plan had a leaf read.
         var allowed = Set<String>()
 
-        init(attempt: String, qualifier: LocationQualifier?, kinds: Set<String>?, limit: Int, exactNameOnly: Bool) {
+        let cap: Int
+
+        init(attempt: String, qualifier: LocationQualifier?, kinds: Set<String>?, limit: Int, exactNameOnly: Bool,
+             cap: Int = StreetzimSearch.BestMatches.viewerCap) {
+            self.cap = cap
             self.attempt = attempt
             q = StreetzimSearch.Query(attempt)
             self.qualifier = qualifier
@@ -1109,12 +1117,13 @@ public actor DefaultZimService: ZimService {
             self.exactNameOnly = exactNameOnly
             includeAddrs = q.hasDigit || (kinds?.contains("addr") ?? false)
             let query = q
-            best = StreetzimSearch.BestMatches(query: query)
-            unqualified = (qualifier?.strict ?? true) ? nil : StreetzimSearch.BestMatches(query: query)
+            best = StreetzimSearch.BestMatches(query: query, cap: cap)
+            unqualified = (qualifier?.strict ?? true) ? nil : StreetzimSearch.BestMatches(query: query, cap: cap)
         }
 
-        func fresh() -> SearchJob {
-            SearchJob(attempt: attempt, qualifier: qualifier, kinds: kinds, limit: limit, exactNameOnly: exactNameOnly)
+        func fresh(cap: Int) -> SearchJob {
+            SearchJob(attempt: attempt, qualifier: qualifier, kinds: kinds, limit: limit,
+                      exactNameOnly: exactNameOnly, cap: cap)
         }
 
         var wantsAddrs: Bool { kinds?.contains("addr") ?? false }
@@ -1134,10 +1143,20 @@ public actor DefaultZimService: ZimService {
             best.add(rec, leaf: leaf, index: index)
         }
 
-        func results() -> [Place] {
-            var top = best.ranked(limit: limit)
-            if top.isEmpty, let unqualified { top = unqualified.ranked(limit: limit) }
-            return top.map { Geocoder.place($0.rec) }
+        /// The winners' locators (records are re-read from their leaves).
+        func winners() -> [StreetzimSearch.BestMatches.Match] {
+            let top = best.ranked(limit: limit)
+            if top.isEmpty, let unqualified { return unqualified.ranked(limit: limit) }
+            return top
+        }
+
+        /// Viewer positions past which no leaf can change this variant's
+        /// answer: both sets hold the viewer's 20,000 matches before them.
+        var capPosition: Int? {
+            guard let b = best.capLeafPosition() else { return nil }
+            guard let unqualified else { return b }
+            guard let u = unqualified.capLeafPosition() else { return nil }
+            return max(b, u)
         }
     }
 
@@ -1164,25 +1183,62 @@ public actor DefaultZimService: ZimService {
     ) throws -> [[Place]] {
         // Leaf → the variants that have taken its records already.
         var consumed: [String: Set<ObjectIdentifier>] = [:]
+        // Per variant: the viewer position past which nothing can change
+        // its answer (its 20,000-match cap is full before it).
+        var capPositions: [ObjectIdentifier: Int] = [:]
 
         func readLeaves(_ leaves: [String], budget: Int) throws {
             var bytes = 0
             for leaf in leaves {
                 let done = consumed[leaf] ?? []
-                let readers = jobs.filter { $0.allowed.contains(leaf) && !done.contains(ObjectIdentifier($0)) }
+                let readers = jobs.filter { job in
+                    guard job.allowed.contains(leaf), !done.contains(ObjectIdentifier(job)) else { return false }
+                    // The viewer stops fetching at 20,000 matches: a leaf it
+                    // would reach only after that cannot change the answer.
+                    if let cap = capPositions[ObjectIdentifier(job)],
+                       (job.best.order[leaf] ?? Int.max / 2) > cap { return false }
+                    return true
+                }
                 guard !readers.isEmpty else { continue }
                 guard bytes < budget else {
                     log("geocode: stopped at the \(budget >> 20) MB search budget with \(consumed.count) leaves read")
                     return
                 }
                 consumed[leaf, default: []].formUnion(readers.map { ObjectIdentifier($0) })
+                // Which variants accept each kept record, decided once: the
+                // scan calls `where` for a batch, then `each` for its kept
+                // records in the same order.
+                var accepted: [[SearchJob]] = []
+                var next = 0
                 try autoreleasepool {
-                    try scanChunk(pair: pair, leaf: leaf, bytesRead: &bytes,
-                                  where: { rec in readers.contains { $0.accepts(rec) } }) { rec, i in
-                        for job in readers where job.accepts(rec) { job.add(rec, leaf: leaf, index: i) }
+                    try scanChunk(pair: pair, leaf: leaf, bytesRead: &bytes, where: { rec in
+                        let takers = readers.filter { $0.accepts(rec) }
+                        if takers.isEmpty { return false }
+                        accepted.append(takers)
+                        return true
+                    }) { rec, i in
+                        for job in accepted[next] { job.add(rec, leaf: leaf, index: i) }
+                        next += 1
+                        if next == accepted.count { accepted.removeAll(keepingCapacity: true); next = 0 }
                     }
                 }
+                for job in readers { capPositions[ObjectIdentifier(job)] = job.capPosition }
             }
+        }
+
+        /// The winning records, re-read from their leaves (the leaf cache
+        /// usually still holds them), as Places in rank order.
+        func materialize(_ job: SearchJob) throws -> [Place] {
+            let winners = job.winners()
+            var byLeaf: [String: Set<Int>] = [:]
+            for w in winners { byLeaf[w.leaf, default: []].insert(w.index) }
+            var records: [String: [Int: [String: Any]]] = [:]
+            for (leaf, idx) in byLeaf {
+                var ignored = 0
+                guard let data = try leafData(pair: pair, leaf: leaf, bytesRead: &ignored) else { continue }
+                records[leaf] = try FilteredPlaceJSON.records(data, at: idx)
+            }
+            return winners.compactMap { w in records[w.leaf]?[w.index].map(Geocoder.place) }
         }
 
         guard let manifest else {
@@ -1194,7 +1250,7 @@ public actor DefaultZimService: ZimService {
                 if !leaves.contains(key) { leaves.append(key) }
             }
             try readLeaves(leaves, budget: searchByteBudgets.first)
-            return jobs.map { $0.results() }
+            return try jobs.map(materialize)
         }
 
         func order(_ groups: [StreetzimSearch.Manifest.Group]) -> [String: Int] {
@@ -1212,8 +1268,18 @@ public actor DefaultZimService: ZimService {
             var out: [String] = []
             var seen = Set<String>()
             for g in whole + targeted + rest {
+                // An old hash fan-out: the branch an exact name hashes to
+                // first. Character leaves: every one covers what was typed,
+                // so the smallest first (by manifest record count): a leaf
+                // the writer never had to split is where a rare name sits,
+                // the hot hash-split ones hold the many near-misses ("Main
+                // Street": its 2 streets' leaf before 16 leaves of delis).
                 let leaves = !g.targeted && g.leaves.contains(where: { $0.contains("-") && !$0.contains("~") })
-                    ? Geocoder.prioritizeHashLeaves(g.leaves, query: query) : g.leaves
+                    ? Geocoder.prioritizeHashLeaves(g.leaves, query: query)
+                    : g.leaves.enumerated().sorted {
+                        let x = manifest.chunks[$0.element] ?? 0, y = manifest.chunks[$1.element] ?? 0
+                        return x != y ? x < y : $0.offset < $1.offset
+                    }.map(\.element)
                 for l in leaves where seen.insert(l).inserted { out.append(l) }
             }
             return out
@@ -1250,10 +1316,11 @@ public actor DefaultZimService: ZimService {
             job.allowed.formUnion(o.keys)
             job.best.order = o
             job.unqualified?.order = o
+            capPositions[ObjectIdentifier(job)] = job.capPosition
             for l in readingOrder(groups, query: job.attempt) where againSeen.insert(l).inserted { again.append(l) }
         }
         if !again.isEmpty { try readLeaves(again, budget: searchByteBudgets.fallback) }
-        return jobs.map { $0.results() }
+        return try jobs.map(materialize)
     }
 
     /// Keep only records whose location satisfies a stripped qualifier.

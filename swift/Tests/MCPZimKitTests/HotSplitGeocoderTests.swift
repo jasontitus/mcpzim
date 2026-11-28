@@ -76,7 +76,9 @@ final class HotSplitGeocoderTests: XCTestCase {
             kinds: ["place", "poi"])
         XCTAssertEqual(hits.first?.name, "Stanford University")
         let reads = reader.searchChunkReads()
-        XCTAssertEqual(reads.count, 256)
+        // Every leaf once (the winner's leaf may be read again to
+        // materialise it, once the leaf cache has evicted it).
+        XCTAssertEqual(Set(reads).count, 256)
         XCTAssertTrue(reads.prefix(16).allSatisfy {
             $0.hasPrefix("search-data/st-\(String(bucket, radix: 16))-")
         })

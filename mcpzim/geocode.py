@@ -594,8 +594,12 @@ class BestMatches:
     area's name and point is dropped without counting as that copy),
     ordered by score with ties in reading order. Reading order comes from
     ``order`` (leaf -> position in the viewer's list) and the record index,
-    not from the order leaves were read. At most 1.25 x ``cap`` records are
-    held (the latest positions go first: the viewer never sees them)."""
+    not from the order leaves were read.
+
+    Compact: a match is (score, leaf, index, dedup key, admin flag); the
+    records are not kept, ``ranked`` returns locators ``(leaf, index)`` and
+    the caller re-reads the winners. At most 1.25 x ``cap`` matches are held
+    (the latest positions go first: the viewer never sees them)."""
 
     VIEWER_CAP = 20_000
 
@@ -603,19 +607,32 @@ class BestMatches:
         self.q = q
         self.cap = max(cap, 1)
         self.order: dict[str, int] = {}
-        self._entries: list[tuple[int, str, int, tuple, bool, dict]] = []
+        self._entries: list[tuple[int, str, int, tuple, bool]] = []
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
     def add(self, rec: dict, leaf: str, index: int) -> None:
         s = text_score(rec, self.q)
         if s < 0:
             return
-        self._entries.append((s, leaf, index, _dedup_key(rec), rec.get("t") == "admin", rec))
+        self._entries.append((s, leaf, index, _dedup_key(rec), rec.get("t") == "admin"))
         if len(self._entries) > self.cap + self.cap // 4:
             self._entries = self._stream()
 
+    def _pos(self, leaf: str) -> int:
+        return self.order.get(leaf, 1 << 60)
+
     def _stream(self) -> list:
-        unknown = 1 << 60
-        return sorted(self._entries, key=lambda e: (self.order.get(e[1], unknown), e[1], e[2]))[: self.cap]
+        return sorted(self._entries, key=lambda e: (self._pos(e[1]), e[1], e[2]))[: self.cap]
+
+    def cap_leaf_position(self) -> int | None:
+        """Once ``cap`` matches are held, the viewer position of the cap-th
+        one's leaf: a leaf after it cannot change the answer (the viewer
+        stops fetching there)."""
+        if len(self._entries) < self.cap:
+            return None
+        return sorted(self._pos(e[1]) for e in self._entries)[self.cap - 1]
 
     def _ranked(self, limit: int) -> list:
         stream = self._stream()
@@ -635,8 +652,9 @@ class BestMatches:
         kept.sort(key=lambda e: -e[0])  # stable: ties keep reading order
         return kept[:limit]
 
-    def ranked(self, limit: int) -> list[dict]:
-        return [e[5] for e in self._ranked(limit)]
+    def ranked(self, limit: int) -> list[tuple[str, int]]:
+        """The winners' locators ``(leaf, index)``, best first."""
+        return [(e[1], e[2]) for e in self._ranked(limit)]
 
 
 def iter_records(raw: bytes) -> Iterator[object]:
@@ -703,6 +721,7 @@ class Geocoder:
 
     def __init__(self) -> None:
         self.first_pass_bytes = _FIRST_PASS_BYTES
+        self.match_cap = BestMatches.VIEWER_CAP
         self.fallback_bytes = _WHOLE_PREFIX_FALLBACK_BYTES
         self._leaves: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._leaf_bytes = 0
@@ -799,24 +818,48 @@ class Geocoder:
                 return False
             return forms_contain(rec, q)
 
-        best = BestMatches(q)
+        best = BestMatches(q, self.match_cap)
         read: set[str] = set()
+        cap_pos: list[int | None] = [None]
 
         def read_leaves(leaves: list[str], budget: int) -> None:
             spent = 0
             for leaf in leaves:
                 if leaf in read:
                     continue
+                # The viewer stops fetching at its match cap: a leaf it would
+                # reach only after that cannot change the answer.
+                if cap_pos[0] is not None and best.order.get(leaf, 1 << 60) > cap_pos[0]:
+                    continue
                 if spent >= budget:
                     log.info("geocode: stopped at the %d MB search budget", budget >> 20)
                     return
                 read.add(leaf)
                 spent += self._scan(zim, leaf, keep, lambda rec, i, leaf=leaf: best.add(rec, leaf, i))
+                cap_pos[0] = best.cap_leaf_position()
 
         def results() -> list[Place]:
+            # Re-read the winners from their leaves (the leaf cache usually
+            # still holds them).
+            winners = best.ranked(max(limit, 5) + 64)
+            wanted: dict[str, set[int]] = {}
+            for leaf, i in winners:
+                wanted.setdefault(leaf, set()).add(i)
+            recs: dict[tuple[str, int], dict] = {}
+            for leaf, idx in wanted.items():
+                raw = self._leaf(zim, leaf)
+                if raw is None:
+                    continue
+                last = max(idx)
+                for i, rec in enumerate(iter_records(raw)):
+                    if i in idx and isinstance(rec, dict):
+                        recs[(leaf, i)] = rec
+                    if i >= last:
+                        break
             places: list[Place] = []
-            for rec in best.ranked(max(limit, 5) + 64):
-                p = _place(rec)
+            for loc in winners:
+                rec = recs.get(loc)
+                p = _place(rec) if rec is not None else None
                 if p is not None:
                     places.append(p)
                     if len(places) >= limit:
@@ -846,13 +889,20 @@ class Geocoder:
             for g in whole + targeted + rest:
                 leaves = g["leaves"]
                 if not g["targeted"] and any("-" in x and "~" not in x for x in leaves):
+                    # An old hash fan-out: the branch an exact name hashes to first.
                     leaves = prioritize_leaves(leaves, "", query)
+                else:
+                    # Every character leaf covers what was typed: smallest
+                    # first (a leaf the writer never split is where a rare
+                    # name sits): "Main Street"'s 2 streets before its delis.
+                    leaves = sorted(leaves, key=lambda x: _int(manifest.chunks.get(x)) or 0)
                 out.update(dict.fromkeys(leaves))
             return list(out)
 
         addresses = True if wants_addrs else None
         groups = manifest.groups(query, addresses=addresses)
         best.order = order(groups)
+        cap_pos[0] = best.cap_leaf_position()
         if not best.order:
             return []  # the viewer: no leaf for what was typed means no results, no re-read
         read_leaves(reading_order(groups), self.first_pass_bytes)
@@ -863,6 +913,7 @@ class Geocoder:
             for leaf in best.order:
                 o.setdefault(leaf, len(o))
             best.order = o
+            cap_pos[0] = best.cap_leaf_position()
             read_leaves(reading_order(whole_groups), self.fallback_bytes)
         return results()
 

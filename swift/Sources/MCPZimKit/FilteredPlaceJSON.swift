@@ -39,6 +39,48 @@ enum FilteredPlaceJSON {
     /// memory. A malformed array throws (possibly after some records).
     static func scan(_ data: Data, where keep: ([String: Any]) -> Bool,
                      each: ([String: Any], Int) throws -> Void) throws {
+        var batch = Data([91])
+        var count = 0
+        var base = 0
+        func flush() throws {
+            guard count > 0 else { return }
+            try Task.checkCancellation()
+            batch.append(93)
+            let matches: [([String: Any], Int)] = try autoreleasepool {
+                guard let rows = try JSONSerialization.jsonObject(with: batch) as? [[String: Any]]
+                else { throw Failure.malformed }
+                return rows.enumerated().compactMap { keep($0.element) ? ($0.element, base + $0.offset) : nil }
+            }
+            for (rec, i) in matches { try each(rec, i) }
+            base += count
+            batch = Data([91]); count = 0
+        }
+        try spans(data) { bytes, _ in
+            if count > 0 { batch.append(44) }
+            batch.append(contentsOf: bytes); count += 1
+            if count == 128 || batch.count >= 262_144 { try flush() }
+        }
+        try flush()
+    }
+
+    /// The records at `indexes` of the array, each decoded on its own (the
+    /// winners of a search, re-read from their leaf).
+    static func records(_ data: Data, at indexes: Set<Int>) throws -> [Int: [String: Any]] {
+        var out: [Int: [String: Any]] = [:]
+        guard let last = indexes.max() else { return out }
+        try spans(data, upTo: last) { bytes, i in
+            guard indexes.contains(i) else { return }
+            guard let rec = try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any]
+            else { throw Failure.malformed }
+            out[i] = rec
+        }
+        return out
+    }
+
+    /// The byte span of each object of a JSON array, with its index; checks
+    /// the array's structure as it goes. `upTo`: stop after that index.
+    private static func spans(_ data: Data, upTo stop: Int = .max,
+                              _ body: (UnsafeBufferPointer<UInt8>.SubSequence, Int) throws -> Void) throws {
         try data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var cursor = 0
@@ -47,28 +89,13 @@ enum FilteredPlaceJSON {
             skipSpace()
             guard cursor < bytes.count, bytes[cursor] == 91 else { throw Failure.malformed }
             cursor += 1
-            var batch = Data([91])
-            var count = 0
-            var base = 0
-            func flush() throws {
-                guard count > 0 else { return }
-                try Task.checkCancellation()
-                batch.append(93)
-                let matches: [([String: Any], Int)] = try autoreleasepool {
-                    guard let rows = try JSONSerialization.jsonObject(with: batch) as? [[String: Any]]
-                    else { throw Failure.malformed }
-                    return rows.enumerated().compactMap { keep($0.element) ? ($0.element, base + $0.offset) : nil }
-                }
-                for (rec, i) in matches { try each(rec, i) }
-                base += count
-                batch = Data([91]); count = 0
-            }
             skipSpace()
             if cursor < bytes.count, bytes[cursor] == 93 {
                 cursor += 1; skipSpace()
                 guard cursor == bytes.count else { throw Failure.malformed }
                 return
             }
+            var index = 0
             while cursor < bytes.count {
                 guard bytes[cursor] == 123 else { throw Failure.malformed }
                 let start = cursor
@@ -88,15 +115,14 @@ enum FilteredPlaceJSON {
                     guard cursor - start <= 1_048_576 else { throw Failure.oversizedRecord }
                 } while cursor < bytes.count && (depth > 0 || inString)
                 guard depth == 0, !inString else { throw Failure.malformed }
-                if count > 0 { batch.append(44) }
-                batch.append(contentsOf: bytes[start..<cursor]); count += 1
-                if count == 128 || batch.count >= 262_144 { try flush() }
+                try body(bytes[start..<cursor], index)
+                if index >= stop { return }
+                index += 1
                 skipSpace()
                 guard cursor < bytes.count else { throw Failure.malformed }
                 if bytes[cursor] == 93 {
                     cursor += 1; skipSpace()
                     guard cursor == bytes.count else { throw Failure.malformed }
-                    try flush()
                     return
                 }
                 guard bytes[cursor] == 44 else { throw Failure.malformed }

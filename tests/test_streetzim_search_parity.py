@@ -249,7 +249,7 @@ def test_best_matches_is_the_viewers_score_results_in_any_read_order(seed):
         for leaf in rnd.sample(leaves, len(leaves)):
             for i, r in enumerate(data[leaf]):
                 bm.add(r, leaf, i)
-        assert [id(r) for r in bm.ranked(limit)] == [id(r) for r in want]
+        assert [id(data[leaf][i]) for leaf, i in bm.ranked(limit)] == [id(r) for r in want]
 
 
 def test_a_leaf_split_two_levels_deep_is_found():
@@ -290,3 +290,63 @@ def test_kinds_addr_reads_the_address_tier_without_a_digit():
     hits = Geocoder().search(_zim("current"), "Carrera", limit=50, kinds=["addr"])
     assert hits and all(p.type == "addr" for p in hits)
     assert "Carrera 7 # 10-13" in {p.name for p in hits}
+
+
+# ---------------------------------------------------------------------------
+# Third review: compact matches, the cap's early stop, read order
+# ---------------------------------------------------------------------------
+
+
+def test_reading_stops_once_the_viewers_match_cap_is_full():
+    # The viewer stops fetching after MAX_RESULTS (20,000) matches; once that
+    # many are held and every unread leaf comes later in its order, nothing
+    # can change the answer. With the cap at 10, "Main Street" reads a
+    # handful of its 50 leaves and still gives the viewer's answer for it.
+    row = _viewer("mainstreet", "Main Street")
+    q = SearchQuery("Main Street")
+    stream = [r for leaf in row[2] for r in json.loads(FIXTURES["mainstreet"].get(f"search-data/{leaf}.json", "[]"))
+              if r.get("t") != "addr" and forms_contain(r, q)][:10]
+    from mcpzim.geocode import rank
+
+    want = [stream[i]["n"] for i, _ in rank(stream, q, 3)]
+    zim = _zim("mainstreet")
+    g = Geocoder()
+    g.match_cap = 10
+    assert [p.name for p in g.search(zim, "Main Street", limit=3)] == want
+    read = {p for p in zim.archive.reads if p != "search-data/manifest.json"}
+    assert len(read) < len(row[2]) // 4
+
+
+def test_a_tight_budget_reads_the_whole_querys_smallest_leaf_first():
+    # "Main Street": the whole query's leaves hold 2 streets (one small leaf)
+    # and 200 delis (16 hash leaves). With room for one leaf, the streets'.
+    zim = _zim("mainstreet")
+    g = Geocoder()
+    g.first_pass_bytes, g.fallback_bytes = 1, 0
+    assert [p.type for p in g.search(zim, "Main Street", limit=3)] == ["street", "street"]
+    assert zim.archive.reads[1:] == ["search-data/ma~i~s.json"]
+
+
+def test_a_full_match_set_is_compact():
+    # The set keeps (score, locator, key), not decoded records.
+    import tracemalloc
+
+    from mcpzim.geocode import BestMatches
+
+    q = SearchQuery("Main Street")
+    recs = [{"n": f"Main Street Pizza {i}", "t": "poi", "s": "restaurant", "a": 40 + i / 1e5, "o": -75.0,
+             "l": "Springfield, Sangamon County, Illinois, United States", "w": f"en:Main_Street_Pizza_{i}",
+             "q": f"Q{i}", "ln": {"de": f"Hauptstrasse Pizza {i}"}} for i in range(25_000)]
+    tracemalloc.start()
+    bm = BestMatches(q)
+    bm.order = {"L": 0}
+    base = tracemalloc.get_traced_memory()[0]
+    for i, r in enumerate(recs):
+        bm.add(r, "L", i)
+    held = tracemalloc.get_traced_memory()[0] - base
+    tracemalloc.stop()
+    assert len(bm) == 25_000
+    # Names are shared with the records here; on a real scan only the names
+    # survive the record. Tuples and floats: ~5 MB, not the records' ~30 MB.
+    assert held < 8 * 1024 * 1024
+    assert bm.ranked(1) == [("L", 0)]

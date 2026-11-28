@@ -797,23 +797,40 @@ extension StreetzimSearch {
     /// by score, ties in reading order. Reading order is the viewer's leaf
     /// order (`order`) then the record's index, not the order leaves were
     /// read in, so a reader may fetch leaves by priority and still get the
-    /// viewer's answer. Memory: at most 1.25 × `cap` records (the ones with
-    /// the latest positions are dropped first, as the viewer never sees
-    /// them).
+    /// viewer's answer.
+    ///
+    /// Compact: a match is its score, its locator (leaf, index in the leaf)
+    /// and its dedup key (interned name, point, admin flag), ~40 bytes; the
+    /// records themselves are re-read for the winners only
+    /// (`ranked(limit:)` returns locators). At most 1.25 × `cap` matches are
+    /// held (the latest positions go first: the viewer never sees them).
     final class BestMatches {
+        struct Key: Hashable {
+            let name: Int32
+            let a: UInt64
+            let o: UInt64
+        }
         struct Entry {
-            let rec: [String: Any]
-            let score: Int
+            let score: Int32
+            let leaf: Int32
+            let index: Int32
+            let admin: Bool
+            let key: Key
+        }
+        /// A winning match: where to find the record.
+        struct Match {
             let leaf: String
             let index: Int
-            let key: DedupKey
-            let admin: Bool
+            let score: Int
         }
         /// The viewer's `MAX_RESULTS`.
         static let viewerCap = 20_000
         let query: Query
         let cap: Int
         private var entries: [Entry] = []
+        private var names: [String: Int32] = [:]
+        private var leafIDs: [String: Int32] = [:]
+        private var leafNames: [String] = []
         /// Leaf → its position in the viewer's reading order.
         var order: [String: Int] = [:]
 
@@ -823,30 +840,51 @@ extension StreetzimSearch {
         }
 
         var isEmpty: Bool { entries.isEmpty }
+        var count: Int { entries.count }
+
+        private static let missing = UInt64.max   // a/o absent (not a JSON number)
 
         func add(_ rec: [String: Any], leaf: String, index: Int) {
             let s = textScore(rec, query)
             guard s >= 0 else { return }
-            entries.append(Entry(rec: rec, score: s, leaf: leaf, index: index, key: DedupKey(rec),
-                                 admin: (rec["t"] as? String) == "admin"))
+            let n = (rec["n"] as? String) ?? ""
+            let nid: Int32
+            if let id = names[n] { nid = id } else { nid = Int32(names.count); names[n] = nid }
+            let lid: Int32
+            if let id = leafIDs[leaf] { lid = id } else { lid = Int32(leafNames.count); leafIDs[leaf] = lid; leafNames.append(leaf) }
+            let a = StreetzimSearch.doubleValue(rec["a"]).map { $0 == 0 ? 0 : $0.bitPattern } ?? Self.missing
+            let o = StreetzimSearch.doubleValue(rec["o"]).map { $0 == 0 ? 0 : $0.bitPattern } ?? Self.missing
+            entries.append(Entry(score: Int32(clamping: s), leaf: lid, index: Int32(clamping: index),
+                                 admin: (rec["t"] as? String) == "admin", key: Key(name: nid, a: a, o: o)))
             if entries.count > cap + cap / 4 { entries = Array(inViewerOrder().prefix(cap)) }
         }
 
+        private func position(_ e: Entry) -> Int { order[leafNames[Int(e.leaf)]] ?? Int.max / 2 }
+
         private func inViewerOrder() -> [Entry] {
-            let unknown = Int.max / 2
+            let pos = leafNames.map { order[$0] ?? Int.max / 2 }
             return entries.sorted {
-                let a = order[$0.leaf] ?? unknown, b = order[$1.leaf] ?? unknown
+                let a = pos[Int($0.leaf)], b = pos[Int($1.leaf)]
                 if a != b { return a < b }
-                if $0.leaf != $1.leaf { return $0.leaf < $1.leaf }
+                if $0.leaf != $1.leaf { return leafNames[Int($0.leaf)] < leafNames[Int($1.leaf)] }
                 return $0.index < $1.index
             }
         }
 
-        func ranked(limit: Int) -> [Entry] {
+        /// Once `cap` matches are held, the viewer position of the leaf of
+        /// the cap-th one in reading order: a leaf later than that cannot
+        /// change the answer (the viewer stops fetching there). Nil before.
+        func capLeafPosition() -> Int? {
+            guard entries.count >= cap else { return nil }
+            let positions = entries.map { position($0) }.sorted()
+            return positions[cap - 1]
+        }
+
+        func ranked(limit: Int) -> [Match] {
             let stream = inViewerOrder().prefix(cap)
-            var adminKeys = Set<DedupKey>()
+            var adminKeys = Set<Key>()
             for e in stream where e.admin { adminKeys.insert(e.key) }
-            var seen = Set<DedupKey>()
+            var seen = Set<Key>()
             var kept: [Entry] = []
             for e in stream {
                 // The viewer's order: a duplicate is skipped, then a place at
@@ -861,7 +899,7 @@ extension StreetzimSearch {
             let sorted = kept.enumerated().sorted {
                 $0.element.score != $1.element.score ? $0.element.score > $1.element.score : $0.offset < $1.offset
             }.map(\.element)
-            return Array(sorted.prefix(limit))
+            return sorted.prefix(limit).map { Match(leaf: leafNames[Int($0.leaf)], index: Int($0.index), score: Int($0.score)) }
         }
     }
 }
