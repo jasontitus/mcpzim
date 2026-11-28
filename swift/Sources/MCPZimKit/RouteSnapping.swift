@@ -303,7 +303,10 @@ public func nearestNodeSpatial(graph: SpatialGraph, lat: Double, lon: Double,
             dlonI = min(dlonI, d)
         }
         let dlon = Double(dlonI) * cosLat
-        order.append((Double(dlat * dlat) + dlon * dlon, cid))
+        // Squared in Double: a forged cell index far from the query would
+        // overflow Int64 (and trap) if squared as an integer.
+        let dlatD = Double(dlat)
+        order.append((dlatD * dlatD + dlon * dlon, cid))
     }
     order.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
 

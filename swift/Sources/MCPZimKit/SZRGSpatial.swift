@@ -248,6 +248,10 @@ public struct TurnRestriction: Sendable, Equatable {
     public static let onlyBit: UInt8 = 1   // else NO
     public static let carBit: UInt8 = 2
     public static let bikeBit: UInt8 = 4
+    /// Longest path kept. streetzim writes `[u, v, w]` or the junctions along
+    /// the via ways — a handful of nodes; a longer path is not real data and
+    /// would make the search quadratic in its length.
+    public static let maxPathNodes = 64
     public let flags: UInt8
     public let path: [UInt32]
     public var isOnly: Bool { flags & Self.onlyBit != 0 }
@@ -478,9 +482,14 @@ public actor SpatialGraph {
         }
         if let pending = inFlight[cid] {
             let cell = try await pending.value
-            // Touch on wait-hit so concurrent waiters keep the cell warm.
-            clock &+= 1
-            accessTime[cid] = clock
+            // Touch on wait-hit so concurrent waiters keep the cell warm, but
+            // only while it is still cached: it may have been evicted while
+            // this task waited, and a timestamp for an uncached cell would
+            // be an orphan the eviction scan keeps picking.
+            if cells[cid] != nil {
+                clock &+= 1
+                accessTime[cid] = clock
+            }
             return cell
         }
         // Detached so the fetch I/O + parse CPU run OFF this actor's
@@ -543,8 +552,11 @@ public actor SpatialGraph {
                 oldest = t
                 evict = k
             }
-            guard evict >= 0, let c = cells.removeValue(forKey: evict) else { return }
+            guard evict >= 0 else { return }
             accessTime[evict] = nil
+            // An orphaned timestamp (no cell behind it): drop it and keep
+            // looking rather than give up evicting for good.
+            guard let c = cells.removeValue(forKey: evict) else { continue }
             residentBytes -= c.byteCount
         }
     }
@@ -798,7 +810,8 @@ public extension SZRCCell {
                 geomBlob: geomBlob,
                 turns: turns,
                 turnRoots: roots,
-                byteCount: data.count + 64
+                // Each restriction is its own array (plus its root entry).
+                byteCount: data.count + 64 + turns.count * 96
             )
         }
     }
@@ -809,7 +822,10 @@ public extension SZRCCell {
     /// (or another version, as Python's `unpack`) means no restrictions.
     /// Counts are checked against the bytes present before anything is
     /// allocated; offsets must be monotonic within the pool. Paths shorter
-    /// than three nodes have no turn and are dropped.
+    /// than three nodes have no turn and are dropped, as are paths longer
+    /// than `TurnRestriction.maxPathNodes` or with a node repeated back to
+    /// back (never written by streetzim; they would make the search
+    /// quadratic).
     internal static func parseTurnTrailer(_ raw: UnsafeRawBufferPointer, at start: Int) throws -> [TurnRestriction] {
         guard raw.count - start >= 16,
               compareMagic(UnsafeRawBufferPointer(rebasing: raw[start...]),
@@ -834,9 +850,11 @@ public extension SZRCCell {
         out.reserveCapacity(r)
         for i in 0..<r {
             let a = offsets[i], b = offsets[i + 1]
-            guard b - a >= 3 else { continue }
+            guard b - a >= 3, b - a <= TurnRestriction.maxPathNodes else { continue }
             var path = [UInt32](); path.reserveCapacity(b - a)
             for k in a..<b { path.append(SZRGInt.readUInt32LE(raw, at: off + k * 4)) }
+            // A node repeated back to back is no turn streetzim writes.
+            guard zip(path, path.dropFirst()).allSatisfy({ $0 != $1 }) else { continue }
             out.append(TurnRestriction(flags: raw[flagsAt + i], path: path))
         }
         return out
