@@ -46,6 +46,11 @@ SUPPORTED_SZRG_VERSIONS = (2, 3, 4, 5)
 # in this map" — it is outside the area the ZIM covers. Snapping it anyway
 # produced confident routes that started hundreds of kilometres from the user.
 MAX_SNAP_M = 25_000.0
+# With several maps loaded, a map whose roads pass within this distance of
+# both endpoints is preferred over one that only reaches them within
+# MAX_SNAP_M — otherwise a trip near the edge of a small city map was routed
+# on that map's edge roads instead of on the country map that contains it.
+STRICT_SNAP_M = 2_000.0
 
 GRAPH_PATH = "routing-data/graph.bin"
 GRAPH_CHUNK_MANIFEST = "routing-data/graph-chunk-manifest.json"
@@ -69,10 +74,10 @@ class OutsideCoverageError(ValueError):
         self.snap_m = snap_m
         self.zim_name = zim_name
         where = zim_name or "the loaded map"
-        distance = "" if math.isinf(snap_m) else f": the nearest road is {snap_m / 1000:.0f} km away"
+        distance = "" if math.isinf(snap_m) else f": the nearest road is {snap_m / 1000:.1f} km away"
         super().__init__(
             f"{endpoint} ({lat}, {lon}) is outside the area covered by {where}{distance}. "
-            f"Load a streetzim covering that area, or choose a {endpoint} inside the map."
+            f"Load a streetzim covering that area, or pick a point inside the map."
         )
 
 # Typecodes for the graph's index arrays. 'I'/'i' are C unsigned int/int, which
@@ -407,6 +412,25 @@ class Graph:
             self._grid = grid
 
     def nearest_node(self, lat: float, lon: float) -> int:
+        """Closest node to (lat, lon), wrapping across the antimeridian.
+
+        Near ±180° the closest road can sit on the other side of the date
+        line (179.9995 vs -179.999 is ~100 m), which the grid, keyed on raw
+        longitude, never visits; also search from the wrapped longitude and
+        keep the nearer hit.
+        """
+        best = self._nearest_node_grid(lat, lon)
+        if best < 0 or abs(lon) < 170.0:
+            return best
+        other = self._nearest_node_grid(lat, lon - 360.0 if lon > 0 else lon + 360.0)
+        if other >= 0 and other != best and (
+            haversine_m(lat, lon, self.lat[other], self.lon[other])
+            < haversine_m(lat, lon, self.lat[best], self.lon[best])
+        ):
+            return other
+        return best
+
+    def _nearest_node_grid(self, lat: float, lon: float) -> int:
         """Closest node by equirectangular squared distance via a grid index.
 
         Same argmin as the old full scan (the cos(lat) correction is hoisted
@@ -653,6 +677,11 @@ class RouterCache:
 
     def __init__(self) -> None:
         self._graphs: dict[str, Graph] = {}
+        # Graphs that failed to load. Without this, every route request —
+        # and, with several maps loaded, every request that falls through to
+        # this map — re-read (up to 4 GB, with a sha256), re-parsed and
+        # failed again.
+        self._failures: dict[str, ValueError] = {}
         self._lock = threading.Lock()
 
     def graph_for(self, zim: OpenZim) -> Graph:
@@ -661,6 +690,17 @@ class RouterCache:
             g = self._graphs.get(key)
             if g is not None:
                 return g
+            failure = self._failures.get(key)
+            if failure is not None:
+                raise failure
+        try:
+            return self._load(zim, key)
+        except ValueError as exc:
+            with self._lock:
+                self._failures[key] = exc
+            raise
+
+    def _load(self, zim: OpenZim, key: str) -> Graph:
         blob = _read_graph_bin(zim)
         geoms_blob = None
         if _szrg_version(blob) == 5:
@@ -778,7 +818,10 @@ def _read_graph_bin(zim: OpenZim):
     return blob
 
 
-def snap(graph: Graph, endpoint: str, lat: float, lon: float, zim_name: str = "") -> int:
+def snap(
+    graph: Graph, endpoint: str, lat: float, lon: float, zim_name: str = "",
+    max_snap_m: float = MAX_SNAP_M,
+) -> int:
     """Nearest graph node to (lat, lon).
 
     Raises :class:`OutsideCoverageError` when that node is more than
@@ -790,7 +833,7 @@ def snap(graph: Graph, endpoint: str, lat: float, lon: float, zim_name: str = ""
     if node < 0:
         raise OutsideCoverageError(endpoint, lat, lon, math.inf, zim_name)
     snap_m = haversine_m(lat, lon, graph.lat[node], graph.lon[node])
-    if snap_m > MAX_SNAP_M:
+    if snap_m > max_snap_m:
         raise OutsideCoverageError(endpoint, lat, lon, snap_m, zim_name)
     return node
 
@@ -802,6 +845,7 @@ def plan_route(
     origin_lon: float,
     dest_lat: float,
     dest_lon: float,
+    max_snap_m: float = MAX_SNAP_M,
 ) -> Route | None:
     """Route between two points on ``graph``.
 
@@ -810,8 +854,8 @@ def plan_route(
     covered but no road path joins them.
     """
     zim_name = zim.path.name if zim is not None else ""
-    origin = snap(graph, "origin", origin_lat, origin_lon, zim_name)
-    goal = snap(graph, "destination", dest_lat, dest_lon, zim_name)
+    origin = snap(graph, "origin", origin_lat, origin_lon, zim_name, max_snap_m)
+    goal = snap(graph, "destination", dest_lat, dest_lon, zim_name, max_snap_m)
     route = astar(graph, origin, goal)
     if route is None:
         return None
@@ -824,6 +868,7 @@ def plan_route(
 __all__ = [
     "Graph",
     "MAX_SNAP_M",
+    "STRICT_SNAP_M",
     "OutsideCoverageError",
     "Route",
     "RoadSegment",

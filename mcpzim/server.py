@@ -16,7 +16,7 @@ from mcp.server.fastmcp import FastMCP
 from .content import fetch_article, fetch_main_page, search_zim
 from .geocode import Geocoder
 from .library import Library, OpenZim, ZimKind
-from .routing import OutsideCoverageError, Route, RouterCache, plan_route
+from .routing import MAX_SNAP_M, STRICT_SNAP_M, OutsideCoverageError, Route, RouterCache, plan_route
 
 log = logging.getLogger(__name__)
 
@@ -159,10 +159,13 @@ def _register_core_tools(mcp: FastMCP, state: ServerState) -> None:
             targets = list(library)
         if not targets:
             raise RuntimeError("no ZIM files are loaded")
-        for target in targets:
-            article = fetch_article(target, path)
-            if article is not None:
-                return _paginate(article.to_dict(), max_chars, offset)
+        # Exact path in every archive before any near-miss spelling, so a
+        # fuzzy match in an earlier archive can't beat an exact hit later.
+        for fuzzy in (False, True):
+            for target in targets:
+                article = fetch_article(target, path, fuzzy=fuzzy)
+                if article is not None:
+                    return _paginate(article.to_dict(), max_chars, offset)
         raise RuntimeError(
             f"no entry for path={path!r} in {[t.path.name for t in targets]}; "
             "use the exact path from a search result"
@@ -220,11 +223,20 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         """
         _check_coord("origin", origin_lat, origin_lon)
         _check_coord("destination", dest_lat, dest_lon)
+        targets = _route_targets(state, zim)
+        # With several maps, first look for one whose roads pass close to
+        # both endpoints; only then accept the looser MAX_SNAP_M tolerance.
+        # A single pass in scan order picked a small map that merely
+        # reached the trip within 25 km over the map that contains it.
+        passes = [STRICT_SNAP_M, MAX_SNAP_M] if len(targets) > 1 else [MAX_SNAP_M]
         attempts = _RouteAttempts()
-        for target in _route_targets(state, zim):
-            route = attempts.run(state, target, origin_lat, origin_lon, dest_lat, dest_lon)
-            if route is not None:
-                return {"zim": target.path.name, **route.to_dict(include_polyline=include_polyline)}
+        for max_snap_m in passes:
+            attempts = _RouteAttempts()
+            for target in targets:
+                route = attempts.run(state, target, origin_lat, origin_lon, dest_lat, dest_lon,
+                                     max_snap_m=max_snap_m)
+                if route is not None:
+                    return {"zim": target.path.name, **route.to_dict(include_polyline=include_polyline)}
         raise RuntimeError(attempts.failure("the supplied coordinates"))
 
     @mcp.tool()
@@ -327,11 +339,13 @@ class _RouteAttempts:
         origin_lon: float,
         dest_lat: float,
         dest_lon: float,
+        max_snap_m: float = MAX_SNAP_M,
     ) -> Route | None:
         self.tried += 1
         try:
             graph = state.router.graph_for(target)
-            route = plan_route(target, graph, origin_lat, origin_lon, dest_lat, dest_lon)
+            route = plan_route(target, graph, origin_lat, origin_lon, dest_lat, dest_lon,
+                               max_snap_m=max_snap_m)
         except OutsideCoverageError as exc:
             self.outside.append(exc)
             return None

@@ -194,10 +194,13 @@ def test_get_article_and_redirect(server):
     assert _call(server, "get_article", path="ASA")["path"] == "Aspirin"
 
 
-@pytest.mark.parametrize("spelling", ["A/Aspirin", "/Aspirin", "New York City", "A/New York City"])
-def test_get_article_tolerates_near_miss_paths(server, spelling):
-    out = _call(server, "get_article", path=spelling)
-    assert out["path"] in ("Aspirin", "New_York_City")
+@pytest.mark.parametrize(
+    "spelling, expected",
+    [("A/Aspirin", "Aspirin"), ("/Aspirin", "Aspirin"),
+     ("New York City", "New_York_City"), ("A/New York City", "New_York_City")],
+)
+def test_get_article_tolerates_near_miss_paths(server, spelling, expected):
+    assert _call(server, "get_article", path=spelling)["path"] == expected
 
 
 def test_get_article_zim_selection(server):
@@ -464,3 +467,35 @@ def test_http_transport_answers_a_one_shot_tool_call(zim_dir):
     assert resp.status_code == 200, resp.text
     payload = json.loads(resp.json()["result"]["content"][0]["text"])
     assert [h["path"] for h in payload["hits"]] == ["Aspirin"]
+
+
+def test_border_trip_uses_the_map_that_contains_it(tmp_path):
+    # A small city map is scanned first; its roads come within ~22 km of a
+    # trip that lies entirely inside the second (country) map. Accepting the
+    # first map within the 25 km tolerance routed the trip on the city map's
+    # edge roads: a short, confident, wrong route.
+    _street_zim(tmp_path / "a_city.zim", name="a_city", origin=(0.0, 0.0), graph="bin")
+    _street_zim(tmp_path / "b_country.zim", name="b_country", origin=(0.15, 0.15), graph="bin")
+    server = build_server(scan_paths([tmp_path]))
+    out = _call(server, "plan_driving_route", origin_lat=0.15, origin_lon=0.15, dest_lat=0.16, dest_lon=0.16)
+    assert out["zim"] == "b_country.zim"
+    # A trip only the city map reaches (within tolerance) still routes there.
+    near_city = _call(server, "plan_driving_route", origin_lat=0.0, origin_lon=0.0, dest_lat=0.01, dest_lon=0.01)
+    assert near_city["zim"] == "a_city.zim"
+
+
+def test_scan_survives_entries_it_cannot_stat(zim_dir, monkeypatch):
+    # Python 3.12+ re-raises EACCES/EIO from Path.is_file()/is_dir(); one
+    # unreadable entry used to abort the whole startup scan.
+    import pathlib as _pathlib
+
+    real_is_file = _pathlib.Path.is_file
+
+    def flaky_is_file(self, *args, **kwargs):
+        if self.name == "wikipedia_en_test.zim":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(_pathlib.Path, "is_file", flaky_is_file)
+    library = scan_paths([zim_dir])
+    assert [z.path.name for z in library] == ["streetzim_test.ZIM"]

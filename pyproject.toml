@@ -18,10 +18,12 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    # >=1.8: streamable HTTP and its stateless/JSON-response settings.
-    # <2: mcp 2.x removed mcp.server.fastmcp (renamed MCPServer, changed
-    # APIs); stay on the 1.x line until the server is ported.
-    "mcp[cli]>=1.8,<2",
+    # >=1.23: the first release where a stateless JSON-response server
+    # answers a one-shot POST with `Accept: application/json` (1.20) AND
+    # FastMCP enforces loopback-only Host headers for a 127.0.0.1 bind
+    # (1.23), which the README promises. <2: mcp 2.x removed
+    # mcp.server.fastmcp (renamed MCPServer, changed APIs).
+    "mcp[cli]>=1.23,<2",
     "libzim>=3.4",
     "beautifulsoup4>=4.12",
 ]

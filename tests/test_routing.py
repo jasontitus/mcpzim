@@ -515,3 +515,39 @@ def test_plan_route_rejects_endpoints_outside_the_map():
     # Just inside the limit still routes from the nearest road.
     lat_inside = (MAX_SNAP_M - 500) / 111_195.0
     assert plan_route(zim, g, -lat_inside, 0.0, 0.01, 0.01) is not None
+
+
+def test_nearest_node_wraps_the_antimeridian():
+    # 179.9995 and -179.999 are ~160 m apart; 179.0 is ~106 km away. The
+    # grid is keyed on raw longitude, so the wrap needs its own search —
+    # without it the 25 km snap limit called this point "outside the map".
+    from mcpzim.routing import snap
+
+    blob = encode_graph_v2(nodes=[(-17.0, -179.999), (-17.0, 179.0)], edges=[], names=[""])
+    g = Graph.parse(blob)
+    assert g.nearest_node(-17.0, 179.9995) == 0
+    assert g.nearest_node(-17.0, 179.1) == 1
+    assert snap(g, "origin", -17.0, 179.9995) == 0
+
+
+def test_router_cache_remembers_a_graph_that_failed_to_load(monkeypatch):
+    from pathlib import Path
+
+    from mcpzim import routing
+
+    reads = []
+
+    def broken_read(zim):
+        reads.append(zim)
+        return b"SZRG" + b"\x00" * 4  # too short to parse
+
+    monkeypatch.setattr(routing, "_read_graph_bin", broken_read)
+
+    class _Zim:
+        path = Path("/nonexistent/broken.zim")
+
+    cache = routing.RouterCache()
+    for _ in range(3):
+        with pytest.raises(ValueError, match="broken.zim"):
+            cache.graph_for(_Zim())
+    assert len(reads) == 1

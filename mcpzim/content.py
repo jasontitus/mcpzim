@@ -15,7 +15,7 @@ log = logging.getLogger(__name__)
 # Small LRU of parsed articles: fetch + BS4 parse dominate get_article latency,
 # and agents commonly re-read the same page within a session.
 _ARTICLE_CACHE_MAX = 32
-_article_cache: OrderedDict[tuple[str, str], "Article"] = OrderedDict()
+_article_cache: OrderedDict[tuple[str, str, bool], "Article"] = OrderedDict()
 _article_cache_lock = threading.Lock()
 
 
@@ -202,8 +202,16 @@ def _path_candidates(path: str) -> list[str]:
     return out
 
 
-def _find_entry(archive, path: str):
-    """Entry for ``path`` (tolerating near-miss spellings) or its title; None if absent."""
+def _find_entry(archive, path: str, fuzzy: bool = True):
+    """Entry for ``path`` (tolerating near-miss spellings) or its title; None if absent.
+
+    With ``fuzzy=False`` only the literal path is tried.
+    """
+    if not fuzzy:
+        try:
+            return archive.get_entry_by_path(path)
+        except Exception:  # noqa: BLE001
+            return None
     candidates = _path_candidates(path)
     for cand in candidates:
         try:
@@ -218,9 +226,13 @@ def _find_entry(archive, path: str):
     return None
 
 
-def fetch_article(zim: OpenZim, path: str) -> Article | None:
-    """Fetch an entry by path. HTML entries are converted to plain text."""
-    cache_key = (str(zim.path), path)
+def fetch_article(zim: OpenZim, path: str, *, fuzzy: bool = True) -> Article | None:
+    """Fetch an entry by path. HTML entries are converted to plain text.
+
+    ``fuzzy`` also tries near-miss spellings and the title index; callers
+    searching several archives do an exact pass over all of them first.
+    """
+    cache_key = (str(zim.path), path, fuzzy)
     with _article_cache_lock:
         cached = _article_cache.get(cache_key)
         if cached is not None:
@@ -229,7 +241,7 @@ def fetch_article(zim: OpenZim, path: str) -> Article | None:
 
     archive = zim.archive
     with zim.lock:
-        entry = _find_entry(archive, path)
+        entry = _find_entry(archive, path, fuzzy)
         if entry is None:
             return None
         try:

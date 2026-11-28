@@ -298,8 +298,19 @@ def _iter_zim_files(p: Path) -> Iterable[Path]:
         yield from _zim_children(p)
         # Second pass: one level deeper (e.g. ~/zims/wikipedia/foo.zim).
         for sub in _sorted_children(p):
-            if sub.is_dir():
+            if _is_kind(sub, "dir"):
                 yield from _zim_children(sub)
+
+
+def _is_kind(path: Path, kind: str) -> bool:
+    """``Path.is_dir()`` / ``is_file()`` that treat a permission or I/O error
+    as "no": on Python 3.12+ those re-raise EACCES/EIO, and one unreadable
+    entry would otherwise abort the whole library scan at startup."""
+    try:
+        return path.is_dir() if kind == "dir" else path.is_file()
+    except OSError as exc:
+        log.warning("cannot inspect %s: %s", path, exc)
+        return False
 
 
 def _sorted_children(directory: Path) -> list[Path]:
@@ -315,5 +326,5 @@ def _zim_children(directory: Path) -> Iterable[Path]:
     # is still a ZIM) and skips dotfiles such as macOS ``._foo.zim`` resource
     # forks, which share the suffix but aren't archives.
     for child in _sorted_children(directory):
-        if child.suffix.lower() == ".zim" and not child.name.startswith(".") and child.is_file():
+        if child.suffix.lower() == ".zim" and not child.name.startswith(".") and _is_kind(child, "file"):
             yield child
