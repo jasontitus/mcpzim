@@ -68,6 +68,11 @@ struct StartRouteIntent: AppIntent {
             trace.stage("loading_library")
             let runner = try await ZimfoRunner.load()
             trace.stage("library_loaded", count: runner.readersByName.count)
+            // Check for a map before the location wait, which can take 15 s
+            // when permission was never granted (same guard as NearbyHere).
+            guard runner.readersByName.values.contains(where: { $0.kind == .streetzim }) else {
+                return .result(dialog: "Open Zimfo and download or enable a StreetZim map first.")
+            }
 
             // Current location
             let origin: CLLocationCoordinate2D
@@ -77,10 +82,24 @@ struct StartRouteIntent: AppIntent {
                 return .result(dialog: IntentDialog("I couldn't get your current location. Open Zimfo to continue."))
             }
 
-            let body = try await runner.routeFromCoords(
-                originLat: origin.latitude, originLon: origin.longitude,
-                destination: destination
-            )
+            let body: [String: Any]
+            do {
+                body = try await runner.routeFromCoords(
+                    originLat: origin.latitude, originLon: origin.longitude,
+                    destination: destination
+                )
+            } catch let error as ZimServiceError {
+                // Speak the reason instead of "The operation couldn't be
+                // completed (MCPZimKit.ZimServiceError …)".
+                trace.failed(error)
+                if case .noMatch = error {
+                    return .result(dialog: IntentDialog(stringLiteral: "I couldn't find \(destination) in your downloaded maps. Try a more specific name, or open Zimfo to add a map for that area."))
+                }
+                return .result(dialog: IntentDialog(stringLiteral: error.description))
+            }
+            if let message = body["error"] as? String {
+                return .result(dialog: IntentDialog(stringLiteral: message))
+            }
 
             guard let totalDist = body["distance_m"] as? Double,
                   let totalDur = body["duration_s"] as? Double,

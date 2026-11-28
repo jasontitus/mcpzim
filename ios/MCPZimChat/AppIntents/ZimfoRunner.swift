@@ -194,7 +194,7 @@ final class ZimfoRunner {
         guard let dest = hits.first else { throw ZimServiceError.noMatch(destination) }
         // Re-use the encoded form of route so we can reach into
         // polyline / distance fields uniformly with the in-app path.
-        var body = await adapter.dispatchLocal_plan(req: RouteRequest(
+        var body = try await adapter.dispatchLocal_plan(req: RouteRequest(
             originLat: originLat, originLon: originLon,
             destLat: dest.lat, destLon: dest.lon, zim: nil
         ))
@@ -238,12 +238,14 @@ final class ZimfoRunner {
 // Helper to synthesize the route body WITHOUT model-facing trimming —
 // we need the full polyline to persist into ZimfoContext.
 extension MCPToolAdapter {
-    func dispatchLocal_plan(req: RouteRequest) async -> [String: Any] {
-        (try? await self.dispatch(tool: "plan_driving_route", args: [
+    /// Throws instead of returning `[:]`: a swallowed error became the
+    /// meaningless "Route planning failed." (no map, no road, out of area).
+    func dispatchLocal_plan(req: RouteRequest) async throws -> [String: Any] {
+        try await self.dispatch(tool: "plan_driving_route", args: [
             "origin_lat": req.originLat,
             "origin_lon": req.originLon,
             "dest_lat": req.destLat,
             "dest_lon": req.destLon,
-        ])) ?? [:]
+        ])
     }
 }

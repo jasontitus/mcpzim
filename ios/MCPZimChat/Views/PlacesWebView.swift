@@ -539,6 +539,9 @@ private func makeArticleWebView(
     }
     ZimUserActionBridge.install(on: config)
     let webView = WKWebView(frame: .zero, configuration: config)
+    // Following a link inside the article otherwise had no way back short
+    // of closing the sheet and reopening it from the map.
+    webView.allowsBackForwardNavigationGestures = true
     webView.navigationDelegate = delegate
     // Debug-only: an inspectable webview lets anyone who can attach
     // Safari's Web Inspector to a shipping build read the ZIM content
@@ -674,19 +677,20 @@ private func applyFocusIfChanged(
     coordinator.lastFocusStamp = focus.stamp
     guard focus.idx >= 0, focus.idx < payload.places.count else { return }
     let p = payload.places[focus.idx]
-    // Escape the label / description for safe embedding in the JS
-    // HTML — the streetzim viewer's popup takes raw innerHTML.
-    let safeLabel = p.label
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-        .replacingOccurrences(of: "<", with: "&lt;")
-    let safeDesc = p.description
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-        .replacingOccurrences(of: "<", with: "&lt;")
-    let safeWikiPath = (p.wikiPath ?? "")
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
+    // Embed as JSON string literals (which are valid JS string literals):
+    // hand-escaping only `\` and `"` left raw newlines — common in Wikipedia
+    // lead excerpts — which made the whole script a syntax error, so tapping
+    // that row in the List sheet did nothing. `<` is still entity-escaped
+    // because the streetzim viewer's popup takes raw innerHTML.
+    func jsString(_ text: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let json = String(data: data, encoding: .utf8), json.count >= 2
+        else { return "\"\"" }
+        return String(json.dropFirst().dropLast())   // strip the array brackets
+    }
+    let safeLabel = jsString(p.label.replacingOccurrences(of: "<", with: "&lt;"))
+    let safeDesc = jsString(p.description.replacingOccurrences(of: "<", with: "&lt;"))
+    let safeWikiPath = jsString(p.wikiPath ?? "")
     let js = """
     (function() {
       function waitForMap(cb, tries) {
@@ -699,9 +703,9 @@ private func applyFocusIfChanged(
         try {
           var coords = [\(p.lon), \(p.lat)];
           m.easeTo({ center: coords, zoom: 16, duration: 600 });
-          var label = "\(safeLabel)";
-          var desc = "\(safeDesc)";
-          var wikiPath = "\(safeWikiPath)";
+          var label = \(safeLabel);
+          var desc = \(safeDesc);
+          var wikiPath = \(safeWikiPath);
           // Prefer the shared popup builder defined in injectJS —
           // it emits the same label + description + Directions /
           // Wikipedia / Share buttons as pin-tap popups.

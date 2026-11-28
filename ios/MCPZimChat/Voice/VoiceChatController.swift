@@ -348,6 +348,10 @@ public final class VoiceChatController {
         lastSubmittedTranscript = ""
         lastNonSilentAt = Date()
         weRequestedFinish = false
+        // Retire the previous cycle's recognizer before starting a new one;
+        // otherwise its late final is folded into this utterance.
+        sttTask?.cancel()
+        stt.cancel()
         let stream = try stt.start(locale: .current)
         sttStream = stream
         receivedMicrophoneBuffer = false
@@ -637,6 +641,11 @@ public final class VoiceChatController {
                     return
                 }
             }
+            // Cancelling this consumer task ENDS the stream without throwing.
+            // A consumer cancelled on purpose (microphone recovery, a newer
+            // listening cycle) must not submit or restart anything itself,
+            // or two recognizers and consumers end up running at once.
+            guard !Task.isCancelled else { return }
             if weRequestedFinish {
                 if !liveTranscript.isEmpty {
                     submitFinal(text: liveTranscript)
@@ -725,6 +734,14 @@ public final class VoiceChatController {
     }
 
     private func submitFinal(text: String) {
+        // One submission per listening cycle. A recognizer final that lands
+        // after the 0.8 s force-submit grace differs from the snapshot
+        // (punctuation, casing), so the text dedupe below can't catch it and
+        // the utterance was sent — and answered or re-spoken — twice.
+        guard state == .listening || state == .starting else {
+            log("submitFinal ignored — utterance already submitted (state \(state))")
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != lastSubmittedTranscript else {
             log("submitFinal skipped (empty or duplicate): \"\(trimmed)\"")
@@ -765,7 +782,18 @@ public final class VoiceChatController {
         // or dropping the user's first words.
         // The assistant placeholder is appended by `ChatSession.send`,
         // so the index of the reply is the count *after* dispatch − 1.
+        let messagesBeforeSend = session.messages.count
         session.send(trimmed)
+        // send() appends the user + assistant pair synchronously when it
+        // accepts a turn. If nothing was appended it refused (setup not
+        // ready, a turn already running, a model switch), and the index
+        // below would point at the PREVIOUS reply and read it aloud again.
+        guard session.messages.count > messagesBeforeSend else {
+            log("session.send ignored the utterance — re-arming microphone")
+            lastSubmittedTranscript = ""
+            resumeListeningAfterCycle()
+            return
+        }
         beginTTSPreparationIfSafe()
         pendingAssistantIndex = max(0, session.messages.count - 1)
         watchForReply()
@@ -978,6 +1006,21 @@ public final class VoiceChatController {
                             } catch {
                                 log("TTS chunk failed: \(error.localizedDescription)")
                                 guard !Task.isCancelled else { return }
+                                // Before any audio was heard, a failing neural
+                                // voice (offline first use: Supertonic's assets
+                                // download on demand) falls back to the system
+                                // voice, which always works offline. Nothing
+                                // was spoken yet, so retrying cannot repeat
+                                // audio; spokenUpTo is unchanged, so the same
+                                // text is retried once.
+                                if !queuedFirstChunk, tts.playbackFailure == nil,
+                                   !(tts is SystemTTSService) {
+                                    tts.stop()
+                                    ttsStorage = SystemTTSService()
+                                    activeVoiceName = tts.displayName
+                                    voiceFallbackReason = "Using the system voice — \(error.localizedDescription)"
+                                    continue
+                                }
                                 // Repeating an audio failure every 75 ms can
                                 // hang forever or repeat partially heard audio.
                                 let failure = tts.playbackFailure ?? error.localizedDescription

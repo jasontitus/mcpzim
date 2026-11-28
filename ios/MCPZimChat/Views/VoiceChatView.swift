@@ -15,7 +15,19 @@ struct VoiceChatView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            stateIcon
+            // Error texts say "tap the microphone again", but nothing was
+            // tappable: every error needed End + reopen. The icon restarts
+            // the session from idle or error (stop() first for a clean
+            // teardown that drops a TTS instance holding a stale error).
+            Button {
+                controller?.stop()
+                controller?.toggle()
+            } label: {
+                stateIcon
+            }
+            .buttonStyle(.plain)
+            .allowsHitTesting(canRestart)
+            .accessibilityLabel(canRestart ? "Restart voice chat" : "Voice chat status")
             VStack(alignment: .leading, spacing: 2) {
               Text(previewText)
                 .font(.footnote)
@@ -103,6 +115,12 @@ struct VoiceChatView: View {
     }
     private var isThinking: Bool {
         if case .thinking = state { return true } else { return false }
+    }
+    private var canRestart: Bool {
+        switch state {
+        case .idle, .error: return true
+        default: return false
+        }
     }
     private var canInterrupt: Bool {
         switch state {

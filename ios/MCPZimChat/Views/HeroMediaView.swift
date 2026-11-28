@@ -133,7 +133,11 @@ struct HeroMediaView: View {
         }).value
         else { return nil }
 
-        let base = "zim://\(zim)/"
+        // Percent-encode the archive name: collision-renamed imports
+        // ("… 2.zim") have a space, and `URL(string:)` then fails, leaving a
+        // blank media box (same fix as the route and places views).
+        let encodedZim = zim.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? zim
+        let base = "zim://\(encodedZim)/"
         let absolute: String
         if src.hasPrefix("zim://") {
             absolute = src

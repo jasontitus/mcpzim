@@ -156,7 +156,13 @@ public final class Supertonic3TTSService: NSObject, TTSService, @unchecked Senda
         let trimmedSeconds =
             Double(result.samples.count - samples.count) / format.sampleRate
         let now = Date()
+        // Schedule under the lock that stop() takes: a stop() landing after
+        // the early check above (while the engine started, ~100 ms on the
+        // first chunk) used to be followed by playing this stale chunk into
+        // the freshly re-armed microphone.
         stateLock.withLock {
+            // Undo the engine.start() above, as stop() would have.
+            guard !stopRequested else { engine.stop(); return }
             // Gap/queue-ahead relative to the previous chunks of this stream.
             // A drained (or brand-new) queue starts playing immediately.
             let drainAt = hasQueuedAudio ? queueDrainsAt : nil
@@ -171,9 +177,9 @@ public final class Supertonic3TTSService: NSObject, TTSService, @unchecked Senda
                 trimmedSeconds: trimmedSeconds)
             speaking = true
             hasQueuedAudio = true
+            player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            if !player.isPlaying { player.play() }
         }
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-        if !player.isPlaying { player.play() }
     }
 
     public func takeStreamingChunkMetrics() -> TTSChunkPlaybackMetrics? {

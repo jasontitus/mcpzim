@@ -225,6 +225,14 @@ private struct NearbyShareContent: View {
                     }
                 }
                 .padding(.vertical, 4)
+                // A denied Local Network permission only reached the engine's
+                // diagnostics, so this spinner ran forever with no hint.
+                if manager.diagnostics.contains(where: { $0.contains("PolicyDenied") || $0.contains("-65570") }) {
+                    Label("Zimfo isn't allowed to use the local network, so nearby devices can't be found. Turn on Settings › Privacy & Security › Local Network › Zimfo, then come back.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             } else {
                 ForEach(manager.discoveredSwarms) { swarm in
                     Button {
@@ -339,7 +347,13 @@ private struct SwarmFileSelectionSheet: View {
         self.manifest = manifest
         self.swarm = swarm
         self.pin = pin
-        _selected = State(initialValue: Set(manifest.files.map(\.id)))
+        // ZIMs already in the library start unticked: copying them again
+        // doubled storage and loaded a second "name 2.zim" copy whose search
+        // hits duplicated the first. The user can still tick them.
+        _selected = State(initialValue: Set(manifest.files.filter {
+            !($0.path.lowercased().hasSuffix(".zim") && !$0.path.contains("/")
+              && ZimDownloadManager.alreadyInLibrary(filename: $0.path))
+        }.map(\.id)))
     }
 
     private var selectedFiles: [SwarmFile] {
@@ -370,7 +384,10 @@ private struct SwarmFileSelectionSheet: View {
                                         .truncationMode(.middle)
                                     HStack(spacing: 6) {
                                         Text(SwarmFormat.bytes(file.sizeBytes))
-                                        if file.path.lowercased().hasSuffix(".gguf") {
+                                        if file.path.lowercased().hasSuffix(".zim"), !file.path.contains("/"),
+                                           ZimDownloadManager.alreadyInLibrary(filename: file.path) {
+                                            Text("· already in your library")
+                                        } else if file.path.lowercased().hasSuffix(".gguf") {
                                             Text("· chat model — installs automatically")
                                         } else if file.path.hasPrefix("kokoro_mlx/")
                                                     || file.path.hasPrefix("supertonic_3/") {
@@ -459,10 +476,17 @@ private struct SwarmTransferRow: View {
                 case .complete:
                     Text("Importing…")
                 default:
-                    if status.bytesPerSecond > 0 {
-                        Label(SwarmFormat.rate(status.bytesPerSecond), systemImage: "arrow.down")
+                    // The engine never re-dials a dropped source (lock screen,
+                    // backgrounding, walking out of range), so a stalled row
+                    // must say so and point at the recovery action.
+                    if status.connectedPeers == 0 {
+                        Text(status.completedBytes > 0 ? "No source connected — ⋯ › Reconnect" : "Connecting…")
+                    } else {
+                        if status.bytesPerSecond > 0 {
+                            Label(SwarmFormat.rate(status.bytesPerSecond), systemImage: "arrow.down")
+                        }
+                        Label("\(status.connectedPeers)", systemImage: "person.2.fill")
                     }
-                    Label("\(status.connectedPeers)", systemImage: "person.2.fill")
                 }
             }
             .font(.caption)
@@ -475,6 +499,14 @@ private struct SwarmTransferRow: View {
     private var actions: some View {
         switch status.role {
         case .downloading:
+            // Pause + resume rebuilds the session against whichever sources
+            // are nearby now, continuing from the saved bitfield.
+            Button {
+                manager.pauseDownload(swarmID: status.swarmID)
+                manager.resumeDownload(swarmID: status.swarmID)
+            } label: {
+                Label("Reconnect", systemImage: "arrow.clockwise")
+            }
             Button {
                 manager.pauseDownload(swarmID: status.swarmID)
             } label: {

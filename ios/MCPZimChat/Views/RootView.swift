@@ -100,11 +100,21 @@ struct RootView: View {
                         // stack, and ChatSession.runLaunchSequence() guards
                         // against double-opening the library / double-warming
                         // the streetzim routing graph.
-                        await session.runLaunchSequence()
-                        if session.library.isEmpty, !didOfferOfflineContent {
-                            didOfferOfflineContent = true
-                            showOfflineSetup = true
+                        // Offer content as soon as the library scan says it's
+                        // empty. runLaunchSequence() also waits for the model
+                        // to be ready, which means a multi-GB download — or,
+                        // offline, forever — so offering after it hid the
+                        // sheet exactly when Nearby Sharing was the only way in.
+                        Task { @MainActor in
+                            while !session.libraryBootstrapComplete, !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds: 100_000_000)
+                            }
+                            if session.library.isEmpty, !didOfferOfflineContent {
+                                didOfferOfflineContent = true
+                                showOfflineSetup = true
+                            }
                         }
+                        await session.runLaunchSequence()
                         #if DEBUG
                         if ProcessInfo.processInfo.environment["MCPZIM_SIRI_EINSTEIN_SMOKE"] == "1" {
                             await SiriEinsteinSmoke.run()
