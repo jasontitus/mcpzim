@@ -1,16 +1,32 @@
-"""StreetZim routing: parse SZRG v2 binary graphs and run A* shortest paths.
+"""StreetZim routing: parse SZRG binary graphs and run A* shortest paths.
 
 The binary layout mirrors streetzim's ``routing-data/graph.bin`` as produced by
-``create_osm_zim.py``; the A* cost and heuristic match the JavaScript viewer so
-results are identical to what the map UI would return.
+``create_osm_zim.py`` (and the Swift reader in ``swift/MCPZimKit/SZRGGraph.swift``):
+
+* v2 — edge = (target, dist_dm, speed<<24 | geom24, name), geometry inline.
+* v3 — edge = (target, speed<<24 | dist_dm24, geom_u32, name), geometry inline.
+* v4 — v3 plus a trailing class/access u32 per edge (read and ignored).
+* v5 — v4 edges, but the geometry tables move to a companion
+  ``routing-data/graph-geoms.bin`` (SZGM v1). Without it, route polylines fall
+  back to node coordinates.
+
+Very large builds split ``graph.bin`` (and the SZGM companion) into byte-range
+chunks listed by ``routing-data/graph-chunk-manifest.json``; see
+:func:`reassemble_chunked`.
+
+The A* cost and heuristic match the JavaScript viewer so results are identical
+to what the map UI would return.
 """
 
 from __future__ import annotations
 
+import hashlib
 import heapq
+import json
 import logging
 import math
 import struct
+import sys
 import threading
 from array import array
 from dataclasses import dataclass, field
@@ -23,7 +39,41 @@ log = logging.getLogger(__name__)
 
 EARTH_R_M = 6_371_000.0
 _SPEED_CEILING_KMH = 100.0  # heuristic fallback for graphs with no usable speeds.
-_NO_GEOM = 0xFFFFFF
+_NO_GEOM = 0xFFFFFF  # v2's 24-bit "no geometry" sentinel (v3+ use 0xFFFFFFFF).
+SUPPORTED_SZRG_VERSIONS = (2, 3, 4, 5)
+
+# A request point further than this from every graph node is not "near a road
+# in this map" — it is outside the area the ZIM covers. Snapping it anyway
+# produced confident routes that started hundreds of kilometres from the user.
+MAX_SNAP_M = 25_000.0
+
+GRAPH_PATH = "routing-data/graph.bin"
+GRAPH_CHUNK_MANIFEST = "routing-data/graph-chunk-manifest.json"
+GEOMS_PATH = "routing-data/graph-geoms.bin"
+GEOMS_CHUNK_MANIFEST = "routing-data/graph-geoms-chunk-manifest.json"
+
+# Same hard caps as SZRGChunked.swift: a hostile manifest must not be able to
+# drive an allocation before any payload has been read.
+MAX_CHUNKS = 256
+MAX_CHUNK_BYTES = 2 * 1024 * 1024 * 1024
+MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+
+
+class OutsideCoverageError(ValueError):
+    """A route endpoint is too far from any road in the chosen graph."""
+
+    def __init__(self, endpoint: str, lat: float, lon: float, snap_m: float, zim_name: str = ""):
+        self.endpoint = endpoint
+        self.lat = lat
+        self.lon = lon
+        self.snap_m = snap_m
+        self.zim_name = zim_name
+        where = zim_name or "the loaded map"
+        distance = "" if math.isinf(snap_m) else f": the nearest road is {snap_m / 1000:.0f} km away"
+        super().__init__(
+            f"{endpoint} ({lat}, {lon}) is outside the area covered by {where}{distance}. "
+            f"Load a streetzim covering that area, or choose a {endpoint} inside the map."
+        )
 
 # Typecodes for the graph's index arrays. 'I'/'i' are C unsigned int/int, which
 # CPython gives as 4 bytes on every platform we ship on — exactly the width of
@@ -65,6 +115,32 @@ def _zigzag_decode(n: int) -> int:
     return (n >> 1) ^ -(n & 1)
 
 
+def _le_array(typecode: str, blob, pos: int, count: int, label: str) -> array:
+    """``count`` little-endian 4-byte ints at ``pos`` as a typed array.
+
+    Reads straight from the buffer (no boxed per-value tuple) and checks the
+    table fits first, so a forged count fails as "truncated" instead of
+    allocating.
+    """
+    nbytes = 4 * count
+    if count < 0 or pos + nbytes > len(blob):
+        raise ValueError(f"truncated {label}: need {nbytes} bytes at offset {pos}, have {len(blob) - pos}")
+    out = array(typecode)
+    out.frombytes(memoryview(blob)[pos : pos + nbytes])
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out
+
+
+def _check_offsets(offsets: array, limit: int, label: str) -> None:
+    """An offset table must be non-decreasing and stay within ``limit``."""
+    prev = 0
+    for i, off in enumerate(offsets):
+        if off < prev or off > limit:
+            raise ValueError(f"{label} offset out of range at {i}: {off} (limit {limit})")
+        prev = off
+
+
 @dataclass
 class Graph:
     """Parsed SZRG v2 routing graph, kept entirely in memory."""
@@ -103,7 +179,14 @@ class Graph:
     _grid_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @classmethod
-    def parse(cls, blob: bytes) -> "Graph":
+    def parse(cls, blob, geoms_blob=None) -> "Graph":
+        """Parse an SZRG v2–v5 graph from ``blob`` (bytes-like).
+
+        ``geoms_blob`` is the SZGM companion of a v5 graph and is ignored for
+        other versions. A v5 graph without a usable companion still routes;
+        its polylines fall back to node coordinates. Raises ``ValueError`` for
+        anything truncated or self-inconsistent.
+        """
         if len(blob) < 32:
             raise ValueError("graph.bin too small")
         magic, version, num_nodes, num_edges, num_geoms, geom_bytes, num_names, names_bytes = (
@@ -111,63 +194,92 @@ class Graph:
         )
         if magic != b"SZRG":
             raise ValueError(f"bad magic {magic!r}")
-        if version != 2:
-            raise ValueError(f"unsupported SZRG version {version}")
+        if version not in SUPPORTED_SZRG_VERSIONS:
+            raise ValueError(
+                f"unsupported SZRG version {version} (supported: "
+                f"{', '.join(map(str, SUPPORTED_SZRG_VERSIONS))})"
+            )
+        # A geometry can be shared by several directed edges, but a valid
+        # writer never emits more geometries than edges.
+        if num_geoms > num_edges:
+            raise ValueError(f"geometry count {num_geoms} exceeds edge count {num_edges}")
 
         pos = 32
 
-        nodes = struct.unpack_from(f"<{2 * num_nodes}i", blob, pos)
+        # Node array is [lat_e7, lon_e7] pairs, read straight into a typed
+        # array and converted by generator so a million-node graph never
+        # materialises a boxed intermediate.
+        nodes = _le_array(_IDX_I32, blob, pos, 2 * num_nodes, "node table")
         pos += 8 * num_nodes
-        # Node array is [lat_e7, lon_e7] pairs. Fed from generators, not list
-        # comprehensions, so a million-node graph never materialises the boxed
-        # intermediate the typed arrays exist to avoid.
-        lat = array("d", (nodes[2 * i] / 1e7 for i in range(num_nodes)))
-        lon = array("d", (nodes[2 * i + 1] / 1e7 for i in range(num_nodes)))
+        lat = array("d", (v / 1e7 for v in nodes[0::2]))
+        lon = array("d", (v / 1e7 for v in nodes[1::2]))
+        del nodes
 
-        adj_offsets = array(_IDX_U32, struct.unpack_from(f"<{num_nodes + 1}I", blob, pos))
+        adj_offsets = _le_array(_IDX_U32, blob, pos, num_nodes + 1, "adjacency offsets")
         pos += 4 * (num_nodes + 1)
+        # A* walks adj[n]..adj[n+1] for every node it expands; validate the
+        # table once here so a corrupt one can't index past the edge arrays.
+        _check_offsets(adj_offsets, num_edges, "adjacency")
 
-        edges = struct.unpack_from(f"<{4 * num_edges}I", blob, pos)
-        pos += 16 * num_edges
-        edge_targets = array(_IDX_U32, (edges[4 * i] for i in range(num_edges)))
-        edge_dist_m = array("d", (edges[4 * i + 1] / 10.0 for i in range(num_edges)))
-        edge_speed_kmh = array("B", ((edges[4 * i + 2] >> 24) & 0xFF for i in range(num_edges)))
-        edge_geom_idx = array(
-            _IDX_I32,
-            (
-                (edges[4 * i + 2] & 0x00FFFFFF)
-                if (edges[4 * i + 2] & 0x00FFFFFF) != _NO_GEOM
-                else -1
-                for i in range(num_edges)
-            ),
-        )
-        edge_name_idx = array(_IDX_U32, (edges[4 * i + 3] for i in range(num_edges)))
+        stride = 5 if version >= 4 else 4  # u32 words per edge record
+        edges = _le_array(_IDX_U32, blob, pos, stride * num_edges, "edge table")
+        pos += 4 * stride * num_edges
+        edge_targets = edges[0::stride]
+        word1 = edges[1::stride]
+        word2 = edges[2::stride]
+        edge_name_idx = edges[3::stride]
+        del edges
+        if version == 2:
+            # (target, dist_dm, speed<<24 | geom24, name)
+            edge_dist_m = array("d", (v / 10.0 for v in word1))
+            edge_speed_kmh = array("B", ((v >> 24) & 0xFF for v in word2))
+            edge_geom_idx = array(
+                _IDX_I32,
+                ((v & 0x00FFFFFF) if (v & 0x00FFFFFF) != _NO_GEOM else -1 for v in word2),
+            )
+        else:
+            # (target, speed<<24 | dist_dm24, geom_u32, name[, class_access])
+            edge_dist_m = array("d", ((v & 0x00FFFFFF) / 10.0 for v in word1))
+            edge_speed_kmh = array("B", ((v >> 24) & 0xFF for v in word1))
+            # 0xFFFFFFFF is "no geometry"; anything else past the geometry
+            # table can't be drawn either, so both map to -1.
+            edge_geom_idx = array(_IDX_I32, (v if v < num_geoms else -1 for v in word2))
+        del word1, word2
+        for i, t in enumerate(edge_targets):
+            if t >= num_nodes:
+                raise ValueError(f"edge {i} targets node {t}, but the graph has {num_nodes} nodes")
 
-        geom_offsets = list(struct.unpack_from(f"<{num_geoms + 1}I", blob, pos))
-        pos += 4 * (num_geoms + 1)
-        geom_blob = blob[pos : pos + geom_bytes]
-        pos += geom_bytes
+        if version != 5:
+            geom_offsets = _le_array(_IDX_U32, blob, pos, num_geoms + 1, "geometry offsets")
+            pos += 4 * (num_geoms + 1)
+            if pos + geom_bytes > len(blob):
+                raise ValueError("truncated geometry blob")
+            geoms = cls._decode_geoms(memoryview(blob)[pos : pos + geom_bytes], geom_offsets)
+            pos += geom_bytes
+        else:
+            if geom_bytes != 0:
+                raise ValueError("SZRG v5 header must declare geomBytes=0 (geometry lives in graph-geoms.bin)")
+            geoms = []
+            if geoms_blob is not None:
+                try:
+                    geoms = cls._parse_szgm(geoms_blob, num_geoms)
+                except (ValueError, struct.error) as exc:
+                    # Routing only needs nodes and edges; a bad companion costs
+                    # polyline fidelity, not the route.
+                    log.warning("ignoring unusable graph-geoms.bin: %s", exc)
+                    geoms = []
 
-        name_offsets = list(struct.unpack_from(f"<{num_names + 1}I", blob, pos))
+        name_offsets = _le_array(_IDX_U32, blob, pos, num_names + 1, "name offsets")
         pos += 4 * (num_names + 1)
-        names_blob = blob[pos : pos + names_bytes]
+        if pos + names_bytes > len(blob):
+            raise ValueError("truncated names blob")
+        _check_offsets(name_offsets, names_bytes, "name")
+        names_view = memoryview(blob)[pos : pos + names_bytes]
         pos += names_bytes
-
-        # Flattened to a typed array per polyline for the same reason as the node
-        # arrays: a list of (lat, lon) tuples boxes three objects per vertex.
-        # ``_decode_geom`` keeps returning pairs — it is the tested entry point.
-        geoms = [
-            array("d", (v for pt in cls._decode_geom(geom_blob, geom_offsets[i], geom_offsets[i + 1]) for v in pt))
-            for i in range(num_geoms)
+        names = [
+            bytes(names_view[name_offsets[i] : name_offsets[i + 1]]).decode("utf-8", "replace")
+            for i in range(num_names)
         ]
-
-        names: list[str] = []
-        for i in range(num_names):
-            s = names_blob[name_offsets[i] : name_offsets[i + 1]]
-            try:
-                names.append(s.decode("utf-8"))
-            except UnicodeDecodeError:
-                names.append(s.decode("utf-8", "replace"))
 
         return cls(
             num_nodes=num_nodes,
@@ -185,10 +297,50 @@ class Graph:
             max_speed_kmh=float(max(edge_speed_kmh, default=0) or _SPEED_CEILING_KMH),
         )
 
+    @classmethod
+    def _decode_geoms(cls, geom_view, geom_offsets: array) -> list[array]:
+        """Decode every polyline in a geometry blob.
+
+        Each polyline is flattened to a typed ``lat, lon, lat, lon …`` array
+        for the same reason as the node arrays: a list of (lat, lon) tuples
+        boxes three objects per vertex.
+        """
+        _check_offsets(geom_offsets, len(geom_view), "geometry")
+        return [
+            array(
+                "d",
+                (v for pt in cls._decode_geom(geom_view, geom_offsets[i], geom_offsets[i + 1]) for v in pt),
+            )
+            for i in range(len(geom_offsets) - 1)
+        ]
+
+    @classmethod
+    def _parse_szgm(cls, blob, expected_geoms: int) -> list[array]:
+        """SZGM v1 companion: magic, version, numGeoms, geomBytes, offsets, blob."""
+        if len(blob) < 16:
+            raise ValueError(f"graph-geoms.bin too small ({len(blob)} bytes)")
+        magic, version, num_geoms, geom_bytes = struct.unpack_from("<4s3I", blob, 0)
+        if magic != b"SZGM":
+            raise ValueError(f"graph-geoms.bin has bad magic {magic!r}")
+        if version != 1:
+            raise ValueError(f"graph-geoms.bin version {version} is not supported")
+        if num_geoms != expected_geoms:
+            raise ValueError(f"graph-geoms.bin has {num_geoms} geometries; graph.bin expects {expected_geoms}")
+        offsets = _le_array(_IDX_U32, blob, 16, num_geoms + 1, "SZGM geometry offsets")
+        base = 16 + 4 * (num_geoms + 1)
+        if base + geom_bytes > len(blob):
+            raise ValueError("truncated SZGM geometry blob")
+        return cls._decode_geoms(memoryview(blob)[base : base + geom_bytes], offsets)
+
     @staticmethod
-    def _decode_geom(blob: bytes, start: int, end: int) -> list[tuple[float, float]]:
+    def _decode_geom(blob, start: int, end: int) -> list[tuple[float, float]]:
         if end <= start:
             return []
+        if end - start < 8:
+            raise ValueError("truncated geometry header")
+        # Bound the varint reader to this polyline so a malformed one fails
+        # instead of running on into the next polyline's bytes.
+        blob = memoryview(blob)[:end]
         lon0_e7, lat0_e7 = struct.unpack_from("<ii", blob, start)
         pos = start + 8
         pts: list[tuple[float, float]] = [(lat0_e7 / 1e7, lon0_e7 / 1e7)]
@@ -358,7 +510,19 @@ class Route:
 
 
 def astar(graph: Graph, origin: int, goal: int) -> Route | None:
-    """Shortest travel-time path using A* with a haversine / max-edge-speed heuristic."""
+    """Shortest travel-time path using A* with a haversine / max-edge-speed heuristic.
+
+    Raises ``ValueError`` ("corrupt routing graph …") when the graph's
+    adjacency or edge targets point outside its own arrays.
+    """
+    num_nodes = graph.num_nodes
+    num_edges = len(graph.edge_targets)
+    if not (0 <= origin < num_nodes and 0 <= goal < num_nodes):
+        raise ValueError(f"node index out of range (origin={origin}, goal={goal}, nodes={num_nodes})")
+    if len(graph.adj_offsets) != num_nodes + 1:
+        raise ValueError(
+            f"corrupt routing graph: {len(graph.adj_offsets)} adjacency offsets for {num_nodes} nodes"
+        )
     if origin == goal:
         return Route(
             origin=(graph.lat[origin], graph.lon[origin]),
@@ -396,10 +560,17 @@ def astar(graph: Graph, origin: int, goal: int) -> Route | None:
             continue  # stale entry — a better path to ``current`` was pushed later.
         if current == goal:
             return _reconstruct_route(graph, origin, goal, came_from)
-        for e in range(adj[current], adj[current + 1]):
+        start, end = adj[current], adj[current + 1]
+        if start > end or end > num_edges:
+            # Graph.parse validates this table; a Graph assembled any other
+            # way must still fail as a corrupt graph, not an IndexError.
+            raise ValueError(f"corrupt routing graph: adjacency of node {current} is [{start}, {end})")
+        for e in range(start, end):
             speed = speeds[e] or 1  # guard — never divide by zero.
             cost = dists[e] * 3.6 / speed
             neigh = targets[e]
+            if neigh >= num_nodes:
+                raise ValueError(f"corrupt routing graph: edge {e} targets missing node {neigh}")
             tentative = cur_g + cost
             if tentative < g_score.get(neigh, math.inf):
                 g_score[neigh] = tentative
@@ -491,50 +662,156 @@ class RouterCache:
             if g is not None:
                 return g
         blob = _read_graph_bin(zim)
+        geoms_blob = None
+        if _szrg_version(blob) == 5:
+            try:
+                geoms_blob = _read_routing_blob(zim, GEOMS_PATH, GEOMS_CHUNK_MANIFEST)
+            except ValueError as exc:
+                log.warning("%s: ignoring unreadable route geometry companion: %s", zim.path.name, exc)
         try:
-            g = Graph.parse(blob)
+            g = Graph.parse(blob, geoms_blob)
         except (struct.error, IndexError, ValueError) as exc:
             raise ValueError(f"corrupt routing graph in {zim.path.name}: {exc}") from exc
+        del blob, geoms_blob
         with self._lock:
-            self._graphs.setdefault(key, g)
+            g = self._graphs.setdefault(key, g)
         log.info("loaded routing graph from %s: %d nodes, %d edges", zim.path.name, g.num_nodes, g.num_edges)
         return g
 
 
-def _read_graph_bin(zim: OpenZim) -> bytes:
+def _szrg_version(blob) -> int:
+    return struct.unpack_from("<I", blob, 4)[0] if len(blob) >= 8 else 0
+
+
+def _read_entry(zim: OpenZim, path: str) -> bytes | None:
+    """Bytes of entry ``path`` (following a redirect), or None if absent."""
     with zim.lock:
         try:
-            entry = zim.archive.get_entry_by_path("routing-data/graph.bin")
-        except KeyError as exc:
-            # library.open_zim flags has_routing when *either* graph.bin or the
-            # legacy graph.json is present, so a graph.json-only streetzim gets
-            # the routing tools registered and then landed here as a bare
-            # KeyError with no actionable text (bugs review, routing.py:471).
-            # ValueError is what the rest of this module raises for unusable
-            # graph data (see graph_for's "corrupt routing graph").
-            raise ValueError(
-                f"no route data in {zim.path.name}: routing-data/graph.bin is missing"
-                " (a graph.json-only streetzim is not routable — rebuild the ZIM"
-                " with SZRG v2 routing data)"
-            ) from exc
+            entry = zim.archive.get_entry_by_path(path)
+        except KeyError:
+            return None
         if getattr(entry, "is_redirect", False):
             entry = entry.get_redirect_entry()
-        item = entry.get_item()
-        return bytes(item.content)
+        return bytes(entry.get_item().content)
+
+
+def reassemble_chunked(manifest_bytes, loader) -> bytearray:
+    """Concatenate a chunked routing blob, verifying it like the Swift reader
+    (``SZRGChunked.reassembleChunked``) does.
+
+    The manifest is ``{"schema": 1, "total_bytes": N, "sha256": "…" (optional),
+    "chunks": [{"path": "graph-chunk-0000.bin", "bytes": n}, …]}``.
+    ``loader(path)`` returns a chunk's bytes, or None if it is missing. Torn or
+    mismatched uploads raise ``ValueError`` rather than yield a corrupt graph.
+    """
+    try:
+        m = json.loads(bytes(manifest_bytes).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"chunk manifest is not valid JSON: {exc}") from exc
+    if not isinstance(m, dict):
+        raise ValueError("chunk manifest is not a JSON object")
+    if m.get("schema") != 1:
+        raise ValueError(f"unsupported chunk manifest schema {m.get('schema')!r}")
+    total = m.get("total_bytes")
+    chunks = m.get("chunks")
+    if not _is_count(total) or total > MAX_TOTAL_BYTES:
+        raise ValueError(f"chunk manifest total_bytes {total!r} outside [0, {MAX_TOTAL_BYTES}]")
+    if not isinstance(chunks, list) or len(chunks) > MAX_CHUNKS:
+        raise ValueError(f"chunk manifest must list at most {MAX_CHUNKS} chunks")
+    declared = 0
+    for ch in chunks:
+        if not isinstance(ch, dict) or not isinstance(ch.get("path"), str):
+            raise ValueError(f"malformed chunk entry {ch!r}")
+        if not _is_count(ch.get("bytes")) or ch["bytes"] > MAX_CHUNK_BYTES:
+            raise ValueError(f"chunk {ch['path']} bytes {ch.get('bytes')!r} outside [0, {MAX_CHUNK_BYTES}]")
+        declared += ch["bytes"]
+    # Checked before any chunk is read, so a manifest that lies about its
+    # total can't make us buffer gigabytes first.
+    if declared != total:
+        raise ValueError(f"chunk sizes sum to {declared} bytes but total_bytes is {total}")
+    out = bytearray()
+    for ch in chunks:
+        data = loader(ch["path"])
+        if data is None:
+            raise ValueError(f"chunk {ch['path']} is missing from the ZIM")
+        if len(data) != ch["bytes"]:
+            raise ValueError(f"chunk {ch['path']} is {len(data)} bytes; the manifest says {ch['bytes']}")
+        out += data
+    expected_sha = m.get("sha256")
+    if expected_sha is not None:
+        got = hashlib.sha256(out).hexdigest()
+        if not isinstance(expected_sha, str) or got != expected_sha.lower():
+            raise ValueError(f"reassembled graph sha256 mismatch: manifest={expected_sha} got={got}")
+    return out
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_routing_blob(zim: OpenZim, primary: str, manifest_path: str):
+    """The single-entry blob if present, else the reassembled chunked one, else None."""
+    blob = _read_entry(zim, primary)
+    if blob is not None:
+        return blob
+    manifest = _read_entry(zim, manifest_path)
+    if manifest is None:
+        return None
+    # Chunk paths are relative to the manifest's own directory.
+    directory = manifest_path.rsplit("/", 1)[0] + "/" if "/" in manifest_path else ""
+    return reassemble_chunked(manifest, lambda name: _read_entry(zim, directory + name))
+
+
+def _read_graph_bin(zim: OpenZim):
+    try:
+        blob = _read_routing_blob(zim, GRAPH_PATH, GRAPH_CHUNK_MANIFEST)
+    except ValueError as exc:
+        raise ValueError(f"corrupt routing graph in {zim.path.name}: {exc}") from exc
+    if blob is None:
+        # ValueError is what the rest of this module raises for unusable graph
+        # data (see graph_for's "corrupt routing graph").
+        raise ValueError(
+            f"no route data in {zim.path.name}: neither routing-data/graph.bin nor"
+            " routing-data/graph-chunk-manifest.json is present (a graph.json-only or"
+            " spatial-only streetzim is not routable here — rebuild it with SZRG routing data)"
+        )
+    return blob
+
+
+def snap(graph: Graph, endpoint: str, lat: float, lon: float, zim_name: str = "") -> int:
+    """Nearest graph node to (lat, lon).
+
+    Raises :class:`OutsideCoverageError` when that node is more than
+    ``MAX_SNAP_M`` away (or the graph has no nodes): the point is outside the
+    area the graph covers, and routing from the edge of the map would invent
+    a route the user can't drive.
+    """
+    node = graph.nearest_node(lat, lon)
+    if node < 0:
+        raise OutsideCoverageError(endpoint, lat, lon, math.inf, zim_name)
+    snap_m = haversine_m(lat, lon, graph.lat[node], graph.lon[node])
+    if snap_m > MAX_SNAP_M:
+        raise OutsideCoverageError(endpoint, lat, lon, snap_m, zim_name)
+    return node
 
 
 def plan_route(
-    zim: OpenZim,
+    zim: OpenZim | None,
     graph: Graph,
     origin_lat: float,
     origin_lon: float,
     dest_lat: float,
     dest_lon: float,
 ) -> Route | None:
-    origin = graph.nearest_node(origin_lat, origin_lon)
-    goal = graph.nearest_node(dest_lat, dest_lon)
-    if origin < 0 or goal < 0:
-        return None
+    """Route between two points on ``graph``.
+
+    Raises :class:`OutsideCoverageError` when either endpoint is further than
+    ``MAX_SNAP_M`` from every road in the graph. Returns None when both are
+    covered but no road path joins them.
+    """
+    zim_name = zim.path.name if zim is not None else ""
+    origin = snap(graph, "origin", origin_lat, origin_lon, zim_name)
+    goal = snap(graph, "destination", dest_lat, dest_lon, zim_name)
     route = astar(graph, origin, goal)
     if route is None:
         return None
@@ -546,12 +823,16 @@ def plan_route(
 
 __all__ = [
     "Graph",
+    "MAX_SNAP_M",
+    "OutsideCoverageError",
     "Route",
     "RoadSegment",
     "RouterCache",
     "astar",
     "haversine_m",
     "plan_route",
+    "reassemble_chunked",
+    "snap",
 ]
 
 

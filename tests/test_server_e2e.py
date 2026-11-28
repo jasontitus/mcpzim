@@ -292,6 +292,135 @@ def test_route_from_places(server):
         _call(server, "route_from_places", origin="North Cafe", destination="Nowhere")
 
 
+def test_plan_driving_route_refuses_endpoints_outside_the_map(server):
+    # ~500 km from the only map: snapping to its nearest corner used to
+    # return a confident 0-2 km "route".
+    with pytest.raises(Exception, match=r"origin \(4\.5, 0(\.0)?\) is outside the area covered by streetzim_test\.ZIM"):
+        _call(server, "plan_driving_route", origin_lat=4.5, origin_lon=0, dest_lat=0.01, dest_lon=0.01)
+    with pytest.raises(Exception, match=r"destination .* is outside the area"):
+        _call(server, "plan_driving_route", origin_lat=0, origin_lon=0, dest_lat=-4.5, dest_lon=0.01)
+
+
+def _street_zim(path, *, name, origin, graph=None, chunked_graph=None, search=None, extra=()):
+    """Write a small streetzim whose 4-node square sits at ``origin`` (lat, lon)."""
+    lat0, lon0 = origin
+    nodes = [(lat0, lon0), (lat0, lon0 + 0.01), (lat0 + 0.01, lon0 + 0.01), (lat0 + 0.01, lon0)]
+    side = haversine_m(lat0, lon0, lat0, lon0 + 0.01)
+    edges = [(0, 1, side, 50, 1), (1, 2, side, 50, 1), (0, 3, side, 30, 2), (3, 2, side, 30, 2)]
+    blob = encode_graph_v2(nodes=nodes, edges=edges, names=["", "North Rd", "West Rd"])
+    with Creator(str(path)) as c:
+        c.set_mainpath("index.html")
+        c.add_item(_Item("index.html", "Map", "<html><body>map</body></html>"))
+        c.add_item(_Item("map-config.json", "cfg", "{}", mime="application/json", front=False))
+        if graph == "bin":
+            c.add_item(_Item("routing-data/graph.bin", "graph", blob, mime="application/octet-stream", front=False))
+        if chunked_graph:
+            import hashlib
+
+            size = -(-len(blob) // 3)
+            parts = [blob[i * size : (i + 1) * size] for i in range(3)]
+            manifest = {
+                "schema": 1,
+                "total_bytes": len(blob),
+                "sha256": hashlib.sha256(blob).hexdigest(),
+                "chunks": [{"path": f"graph-chunk-{i:04d}.bin", "bytes": len(p)} for i, p in enumerate(parts)],
+            }
+            for i, part in enumerate(parts):
+                c.add_item(
+                    _Item(f"routing-data/graph-chunk-{i:04d}.bin", f"chunk {i}", part,
+                          mime="application/octet-stream", front=False)
+                )
+            c.add_item(
+                _Item("routing-data/graph-chunk-manifest.json", "manifest", json.dumps(manifest),
+                      mime="application/json", front=False)
+            )
+        for entry_path, content in extra:
+            c.add_item(_Item(entry_path, entry_path, content, mime="application/json", front=False))
+        search = search or {}
+        c.add_item(
+            _Item("search-data/manifest.json", "manifest", json.dumps({"chunks": {k: len(v) for k, v in search.items()}}),
+                  mime="application/json", front=False)
+        )
+        for prefix, records in search.items():
+            c.add_item(_Item(f"search-data/{prefix}.json", prefix, json.dumps(records), mime="application/json",
+                             front=False))
+        _metadata(c, Name=name, Title=name, Tags="streetzim")
+
+
+@pytest.fixture(scope="module")
+def two_maps(tmp_path_factory):
+    """Two routable maps far apart (scan order: a_north first, b_south second),
+    plus a graph.json-only streetzim that must not count as routable."""
+    root = tmp_path_factory.mktemp("maps")
+    _street_zim(
+        root / "a_north.zim", name="a_north", origin=(10.0, 10.0), graph="bin",
+        search={"no": [{"n": "North Gate", "t": "poi", "a": 10.0, "o": 10.0}],
+                "pa": [{"n": "Park North", "t": "poi", "a": 10.01, "o": 10.01}]},
+    )
+    # The southern map ships its graph CHUNKED (continent-scale layout).
+    _street_zim(
+        root / "b_south.zim", name="b_south", origin=(-10.0, -10.0), chunked_graph=True,
+        search={"so": [{"n": "South Gate", "t": "poi", "a": -10.0, "o": -10.0}],
+                "pa": [{"n": "Park South", "t": "poi", "a": -9.99, "o": -9.99}]},
+    )
+    _street_zim(
+        root / "c_legacy.zim", name="c_legacy", origin=(30.0, 30.0),
+        extra=[("routing-data/graph.json", "{}")],
+    )
+    return root
+
+
+def test_only_graph_bin_or_chunked_graphs_count_as_routable(two_maps):
+    library = scan_paths([two_maps])
+    by_name = {z.path.name: z for z in library}
+    assert {n: z.kind.value for n, z in by_name.items()} == {
+        "a_north.zim": "streetzim", "b_south.zim": "streetzim", "c_legacy.zim": "streetzim",
+    }
+    assert [z.path.name for z in library.streetzims] == ["a_north.zim", "b_south.zim"]
+    legacy_only = build_server(scan_paths([two_maps / "c_legacy.zim"]))
+    assert "plan_driving_route" not in _tool_names(legacy_only)
+
+
+def test_plan_driving_route_picks_the_map_that_covers_the_endpoints(two_maps):
+    server = build_server(scan_paths([two_maps]))
+    north = _call(server, "plan_driving_route", origin_lat=10, origin_lon=10, dest_lat=10.01, dest_lon=10.01)
+    assert north["zim"] == "a_north.zim"
+    # Not in the first map scanned: must fall through to the second (whose
+    # graph is the chunked layout) instead of snapping onto a_north.
+    south = _call(server, "plan_driving_route", origin_lat=-10, origin_lon=-10, dest_lat=-9.99, dest_lon=-9.99)
+    assert south["zim"] == "b_south.zim"
+    assert [r["name"] for r in south["roads"]] == ["North Rd"]
+    assert south["distance_m"] == pytest.approx(2 * haversine_m(-10, -10, -10, -9.99), rel=1e-3)
+    # An explicit zim is honoured even when another map would have fit.
+    with pytest.raises(Exception, match="outside the area covered by a_north.zim"):
+        _call(server, "plan_driving_route", origin_lat=-10, origin_lon=-10, dest_lat=-9.99, dest_lon=-9.99,
+              zim="a_north.zim")
+    # One endpoint per map: no single map covers both.
+    with pytest.raises(Exception, match="no loaded streetzim covers both endpoints"):
+        _call(server, "plan_driving_route", origin_lat=10, origin_lon=10, dest_lat=-10, dest_lon=-10)
+    with pytest.raises(Exception, match="not a loaded streetzim ZIM with routing data"):
+        _call(server, "plan_driving_route", origin_lat=30, origin_lon=30, dest_lat=30.01, dest_lon=30.01,
+              zim="c_legacy.zim")
+
+
+def test_route_from_places_and_geocode_search_every_map(two_maps):
+    server = build_server(scan_paths([two_maps]))
+    out = _call(server, "route_from_places", origin="South Gate", destination="Park South")
+    assert out["zim"] == "b_south.zim"
+    assert out["origin_resolved"]["name"] == "South Gate"
+    # "Park" resolves in both maps; the first map that resolves BOTH places wins.
+    north = _call(server, "route_from_places", origin="North Gate", destination="Park")
+    assert north["zim"] == "a_north.zim"
+    with pytest.raises(Exception, match="no single loaded map contains both"):
+        _call(server, "route_from_places", origin="North Gate", destination="South Gate")
+    with pytest.raises(Exception, match="could not locate origin 'Atlantis'"):
+        _call(server, "route_from_places", origin="Atlantis", destination="South Gate")
+
+    geo = _call(server, "geocode", query="south gate")
+    assert (geo["zim"], [r["name"] for r in geo["results"]]) == ("b_south.zim", ["South Gate"])
+    assert _call(server, "geocode", query="atlantis")["count"] == 0
+
+
 def test_http_server_built_for_lan_accepts_non_loopback_host_header():
     # FastMCP pins the allowed Host header to loopback names when constructed
     # with its default host; binding 0.0.0.0 must not inherit that allow-list.

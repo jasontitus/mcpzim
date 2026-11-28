@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import math
 import threading
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -20,8 +21,12 @@ from .library import OpenZim
 
 log = logging.getLogger(__name__)
 
-_PREFIX_CLEAN = re.compile(r"[^a-z0-9_]")
 _CHUNK_CACHE_MAX = 64  # parsed prefix chunks kept resident, LRU-evicted.
+_PREFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+# Hot prefixes on continent-scale builds fan out into hundreds of leaves. Like
+# the Swift reader, stop reading leaves once this many candidates are in hand
+# (the leaf most likely to hold an exact match is read first).
+_ENOUGH_MATCHES = 200
 
 
 @dataclass
@@ -48,12 +53,79 @@ class Place:
 
 
 def normalize_prefix(query: str) -> str:
-    q = (query or "").lower()[:2]
-    q = q.replace(" ", "_")
-    q = _PREFIX_CLEAN.sub("_", q)
-    while len(q) < 2:
-        q += "_"
-    return q
+    """Chunk key of ``search-data/{key}.json`` for a query.
+
+    Mirrors the writer's ``_prefix_key`` and the Swift ``Geocoder.normalizePrefix``,
+    working on codepoints: a non-ASCII first codepoint buckets into
+    ``"u" + lowercase hex`` of it (``"東京"`` → ``"u6771"``); otherwise the key
+    is two characters, each kept if it is ASCII ``[a-z0-9_]`` after
+    lowercasing (spaces become ``_``) and replaced by ``_`` if not, padded
+    with ``_``.
+    """
+    q = (query or "").lower().replace(" ", "_")
+    if not q:
+        return "__"
+    if ord(q[0]) > 0x7F:
+        return f"u{ord(q[0]):x}"
+    key = "".join(c if c in _PREFIX_CHARS else "_" for c in q[:2])
+    return key.ljust(2, "_")
+
+
+def fold(text: str) -> str:
+    """Case- and diacritic-insensitive form used for name matching.
+
+    "Montreal" must find "Montréal" and "Zurich" "Zürich". ASCII text (the bulk
+    of every index) only pays for ``lower()``.
+    """
+    lower = (text or "").lower()
+    if lower.isascii():
+        return lower
+    decomposed = unicodedata.normalize("NFKD", lower)
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def prefix_candidates(query: str) -> list[str]:
+    """Chunk keys worth trying, most literal first.
+
+    The writer strips diacritics before keying, so "École" is filed under "ec"
+    and "Zürich" under "zu"; older builds and scripts NFKD leaves alone key on
+    the raw codepoint. Trying both makes lookups independent of the writer.
+    """
+    literal = normalize_prefix(query)
+    folded = normalize_prefix(fold(query))
+    return [literal] if literal == folded else [literal, folded]
+
+
+def sub_bucket_for(name: str, n_buckets: int = 16) -> int:
+    """FNV-1a 32-bit over UTF-8 bytes, mod ``n_buckets`` — the writer's
+    ``_sub_bucket_for_name`` (and Swift ``Geocoder.subBucketFor``)."""
+    h = 0x811C9DC5
+    for b in name.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h % n_buckets
+
+
+def prioritize_leaves(leaves: list[str], prefix: str, query: str, n_buckets: int = 16) -> list[str]:
+    """Put the hot-split branch an exact-name match would hash into first.
+
+    The splitter hashes the full record name at level one, so an exact query
+    narrows a 256-leaf prefix to one 16-leaf branch. Every leaf stays in the
+    list, in original order within each group, so substring matches are
+    still found. Case variants are tried because the hash is case-sensitive.
+    """
+    if len(leaves) <= 1:
+        return list(leaves)
+    first: list[str] = []
+    seen: set[str] = set()
+    variants = dict.fromkeys(v for v in (query, query.title(), query.lower(), query.upper()) if v)
+    for variant in variants:
+        branch = f"{prefix}-{sub_bucket_for(variant, n_buckets):x}"
+        for leaf in leaves:
+            if (leaf == branch or leaf.startswith(branch + "-")) and leaf not in seen:
+                seen.add(leaf)
+                first.append(leaf)
+    return first + [leaf for leaf in leaves if leaf not in seen]
 
 
 def _read_json(zim: OpenZim, path: str) -> object | None:
@@ -117,51 +189,101 @@ class Geocoder:
         kinds: list[str] | None = None,
     ) -> list[Place]:
         query = (query or "").strip()
-        if not query:
+        if not query or limit <= 0:
             return []
         manifest = self._manifest(zim)
-        prefix = normalize_prefix(query)
-        if manifest is not None and prefix not in (manifest.get("chunks") or {}):
-            return []
-        records = self._chunk(zim, prefix)
-        q_lower = query.lower()
-        wanted = set(kinds) if kinds else None
+        for prefix in prefix_candidates(query):
+            leaves = self._leaves(manifest, prefix)
+            if not leaves:
+                continue
+            places = self._search_leaves(zim, leaves, prefix, query, limit, kinds)
+            if places:
+                return places
+        return []
 
-        scored: list[tuple[int, int, Place]] = []
-        for rec in records:
-            name = str(rec.get("n", ""))
-            if not name:
-                continue
-            t = str(rec.get("t", ""))
-            if wanted and t not in wanted:
-                continue
-            name_lower = name.lower()
-            if q_lower not in name_lower:
-                continue
-            # Skip records whose coordinates aren't parseable rather than
-            # failing the whole geocode over one malformed index entry.
+    @staticmethod
+    def _leaves(manifest: dict | None, prefix: str) -> list[str]:
+        """Chunk files that can hold names starting with ``prefix``.
+
+        A prefix is a plain chunk, a hot prefix split into the sub-chunk
+        leaves listed under ``sub_chunks`` (continent-scale builds), or absent.
+        A ZIM with no manifest (legacy build) is read directly.
+        """
+        if manifest is None:
+            return [prefix]
+        chunks = manifest.get("chunks")
+        chunks = chunks if isinstance(chunks, dict) else {}
+        if prefix in chunks:
+            return [prefix]
+        subs = manifest.get("sub_chunks")
+        split = subs.get(prefix) if isinstance(subs, dict) else None
+        if isinstance(split, list):
+            return [leaf for leaf in split if isinstance(leaf, str) and leaf]
+        if not chunks and not subs:
+            return [prefix]
+        return []
+
+    def _search_leaves(
+        self,
+        zim: OpenZim,
+        leaves: list[str],
+        prefix: str,
+        query: str,
+        limit: int,
+        kinds: list[str] | None,
+    ) -> list[Place]:
+        q = fold(query)
+        wanted = set(kinds) if kinds else None
+        enough = max(_ENOUGH_MATCHES, limit * 8)
+
+        # (match offset, name length, file order, record): earliest match wins,
+        # then the shorter name, then index order — a stable, deterministic
+        # ranking. Places are only built for the winners.
+        scored: list[tuple[int, int, int, dict]] = []
+        order = 0
+        for leaf in prioritize_leaves(leaves, prefix, query):
+            for rec in self._chunk(zim, leaf):
+                order += 1
+                if not isinstance(rec, dict):
+                    continue  # one malformed entry must not fail the geocode
+                name = rec.get("n")
+                if not isinstance(name, str) or not name:
+                    continue
+                t = str(rec.get("t", "") or "")
+                if wanted and t not in wanted:
+                    continue
+                at = fold(name).find(q)
+                if at < 0:
+                    continue
+                scored.append((at, len(name), order, rec))
+            if len(leaves) > 1 and len(scored) >= enough:
+                break
+
+        scored.sort(key=lambda s: s[:3])
+        places: list[Place] = []
+        for _, _, _, rec in scored:
+            # Skip records whose coordinates aren't usable rather than failing
+            # the whole geocode over one malformed index entry.
             try:
                 lat = float(rec.get("a", 0.0))
                 lon = float(rec.get("o", 0.0))
             except (TypeError, ValueError):
                 continue
-            # Score = earliest match position, then shorter name wins.
-            scored.append(
-                (
-                    name_lower.find(q_lower),
-                    len(name_lower),
-                    Place(
-                        name=name,
-                        type=t,
-                        lat=lat,
-                        lon=lon,
-                        subtype=str(rec.get("s", "") or ""),
-                        location=str(rec.get("l", "") or ""),
-                    ),
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                continue
+            places.append(
+                Place(
+                    name=rec["n"],
+                    type=str(rec.get("t", "") or ""),
+                    lat=lat,
+                    lon=lon,
+                    subtype=str(rec.get("s", "") or ""),
+                    location=str(rec.get("l", "") or ""),
                 )
             )
-        scored.sort(key=lambda s: (s[0], s[1]))
-        return [p for _, _, p in scored[:limit]]
+            if len(places) >= limit:
+                break
+        return places
 
 
-__all__ = ["Geocoder", "Place", "normalize_prefix"]
+__all__ = ["Geocoder", "Place", "fold", "normalize_prefix", "prefix_candidates", "sub_bucket_for"]

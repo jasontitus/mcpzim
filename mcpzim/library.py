@@ -157,8 +157,18 @@ def open_zim(path: Path) -> OpenZim:
     date = _metadata(archive, "Date")
     tags = _split_tags(_metadata(archive, "Tags"))
 
-    has_routing_entry = _has_entry(archive, "routing-data/graph.bin") or _has_entry(
-        archive, "routing-data/graph.json"
+    # has_routing means "the route tools can work on this ZIM": a monolithic
+    # SZRG graph.bin, or the same graph split into chunks (continent-scale
+    # builds). The legacy graph.json and the spatial cell layout still mark the
+    # archive as a streetzim but aren't routable by this server, so they must
+    # not make plan_driving_route appear in the tool list.
+    has_routing = _has_entry(archive, "routing-data/graph.bin") or _has_entry(
+        archive, "routing-data/graph-chunk-manifest.json"
+    )
+    has_routing_entry = (
+        has_routing
+        or _has_entry(archive, "routing-data/graph.json")
+        or _has_entry(archive, "routing-data/graph-cells-index.bin")
     )
     has_streetzim_config = _has_entry(archive, "map-config.json")
 
@@ -187,7 +197,7 @@ def open_zim(path: Path) -> OpenZim:
         article_count=int(getattr(archive, "article_count", 0) or 0),
         has_fulltext_index=bool(getattr(archive, "has_fulltext_index", False)),
         has_title_index=bool(getattr(archive, "has_title_index", False)),
-        has_routing=has_routing_entry,
+        has_routing=has_routing,
     )
     return OpenZim(info=info, archive=archive)
 

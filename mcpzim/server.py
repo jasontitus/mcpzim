@@ -16,7 +16,7 @@ from mcp.server.fastmcp import FastMCP
 from .content import fetch_article, fetch_main_page, search_zim
 from .geocode import Geocoder
 from .library import Library, OpenZim, ZimKind
-from .routing import RouterCache, plan_route
+from .routing import OutsideCoverageError, Route, RouterCache, plan_route
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ class ServerState:
         if zim_name is None:
             return candidates[0]
         match = self.library.find_by_path(zim_name)
-        if match and match.kind == ZimKind.STREETZIM:
+        if match is not None and match in candidates:
             return match
         for z in candidates:
             if z.path.name == zim_name:
@@ -200,22 +200,27 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         edges sharing a street name are coalesced so the result reads as
         turn-by-turn directions).
 
+        Fails with an explanatory error when an endpoint lies outside the area
+        the map covers (more than 25 km from any road in it).
+
         Args:
             origin_lat, origin_lon: starting coordinates (WGS84, decimal degrees).
             dest_lat, dest_lon: destination coordinates.
-            zim: optional streetzim filename if you loaded more than one.
+            zim: optional streetzim filename. If omitted, every loaded
+                streetzim is tried and the first one covering both endpoints
+                is used.
             include_polyline: also return the full route polyline (can be
                 thousands of points; off by default — ``turn_by_turn`` and
                 ``roads`` already carry the useful signal).
         """
         _check_coord("origin", origin_lat, origin_lon)
         _check_coord("destination", dest_lat, dest_lon)
-        target = _require_streetzim(state, zim)
-        graph = state.router.graph_for(target)
-        route = plan_route(target, graph, origin_lat, origin_lon, dest_lat, dest_lon)
-        if route is None:
-            raise RuntimeError("no route found between the supplied coordinates")
-        return {"zim": target.path.name, **route.to_dict(include_polyline=include_polyline)}
+        attempts = _RouteAttempts()
+        for target in _route_targets(state, zim):
+            route = attempts.run(state, target, origin_lat, origin_lon, dest_lat, dest_lon)
+            if route is not None:
+                return {"zim": target.path.name, **route.to_dict(include_polyline=include_polyline)}
+        raise RuntimeError(attempts.failure("the supplied coordinates"))
 
     @mcp.tool()
     def geocode(query: str, limit: int = 5, zim: str | None = None, kinds: list[str] | None = None) -> dict:
@@ -224,15 +229,22 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
 
         Args:
             query: free text (e.g. "45 Main St, Riga" or "Logan Airport").
+                Matching ignores case and accents ("Zurich" finds "Zürich").
             limit: max results.
-            zim: optional streetzim filename.
+            zim: optional streetzim filename. If omitted, every loaded
+                streetzim is searched and the first one with matches answers.
             kinds: optional list of streetzim types to restrict to
                 (e.g. ``["addr"]`` for addresses, ``["place", "poi"]``).
         """
-        target = _require_streetzim(state, zim)
-        places = state.geocoder.search(
-            target, query, limit=_clamp(limit, 1, _MAX_GEOCODE_LIMIT), kinds=kinds
-        )
+        targets = _route_targets(state, zim)
+        limit = _clamp(limit, 1, _MAX_GEOCODE_LIMIT)
+        places: list = []
+        target = targets[0]
+        for candidate in targets:
+            places = state.geocoder.search(candidate, query, limit=limit, kinds=kinds)
+            if places:
+                target = candidate
+                break
         return {
             "zim": target.path.name,
             "query": query,
@@ -255,24 +267,102 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         call ``geocode`` yourself and pick the correct result, then use
         ``plan_driving_route``. Pass ``include_polyline=True`` to also get the
         full route polyline (off by default; it can be thousands of points).
+        Without ``zim``, every loaded streetzim is tried and the first one in
+        which both places resolve and connect is used.
         """
-        target = _require_streetzim(state, zim)
         geocoder = state.geocoder
-        ohits = geocoder.search(target, origin, limit=1)
-        dhits = geocoder.search(target, destination, limit=1)
-        if not ohits:
+        attempts = _RouteAttempts()
+        found_origin: list[str] = []
+        found_destination: list[str] = []
+        for target in _route_targets(state, zim):
+            ohits = geocoder.search(target, origin, limit=1)
+            dhits = geocoder.search(target, destination, limit=1)
+            if ohits:
+                found_origin.append(target.path.name)
+            if dhits:
+                found_destination.append(target.path.name)
+            if not (ohits and dhits):
+                continue
+            route = attempts.run(state, target, ohits[0].lat, ohits[0].lon, dhits[0].lat, dhits[0].lon)
+            if route is None:
+                continue
+            resp = route.to_dict(include_polyline=include_polyline)
+            resp["origin_resolved"] = ohits[0].to_dict()
+            resp["destination_resolved"] = dhits[0].to_dict()
+            resp["zim"] = target.path.name
+            return resp
+        if not found_origin:
             raise RuntimeError(f"could not locate origin {origin!r}")
-        if not dhits:
+        if not found_destination:
             raise RuntimeError(f"could not locate destination {destination!r}")
-        graph = state.router.graph_for(target)
-        route = plan_route(target, graph, ohits[0].lat, ohits[0].lon, dhits[0].lat, dhits[0].lon)
+        if attempts.tried:
+            raise RuntimeError(attempts.failure("the resolved places"))
+        raise RuntimeError(
+            f"origin {origin!r} was found only in {found_origin} and destination "
+            f"{destination!r} only in {found_destination}; no single loaded map contains "
+            "both, so no route can be planned between them"
+        )
+
+
+class _RouteAttempts:
+    """Runs a route on one streetzim at a time and remembers why each failed,
+    so the final error tells the caller what to do next."""
+
+    def __init__(self) -> None:
+        self.tried = 0
+        self.outside: list[OutsideCoverageError] = []
+        self.no_path: list[str] = []
+        self.broken: list[str] = []
+
+    def run(
+        self,
+        state: ServerState,
+        target: OpenZim,
+        origin_lat: float,
+        origin_lon: float,
+        dest_lat: float,
+        dest_lon: float,
+    ) -> Route | None:
+        self.tried += 1
+        try:
+            graph = state.router.graph_for(target)
+            route = plan_route(target, graph, origin_lat, origin_lon, dest_lat, dest_lon)
+        except OutsideCoverageError as exc:
+            self.outside.append(exc)
+            return None
+        except ValueError as exc:  # missing / corrupt routing graph
+            log.warning("routing on %s failed: %s", target.path.name, exc)
+            self.broken.append(str(exc))
+            return None
         if route is None:
-            raise RuntimeError("no route found between the resolved places")
-        resp = route.to_dict(include_polyline=include_polyline)
-        resp["origin_resolved"] = ohits[0].to_dict()
-        resp["destination_resolved"] = dhits[0].to_dict()
-        resp["zim"] = target.path.name
-        return resp
+            self.no_path.append(target.path.name)
+        return route
+
+    def failure(self, what: str) -> str:
+        if self.no_path:
+            return (
+                f"no drivable route found between {what} in {', '.join(self.no_path)}: both "
+                "ends are on the map but no road connection joins them"
+            )
+        if self.outside:
+            if len(self.outside) == 1 and not self.broken:
+                return str(self.outside[0])
+            return "no loaded streetzim covers both endpoints — " + "; ".join(
+                str(e) for e in self.outside
+            )
+        if self.broken:
+            return "; ".join(self.broken)
+        return f"no route found between {what}"
+
+
+def _route_targets(state: ServerState, zim: str | None) -> list[OpenZim]:
+    """The streetzims to try: the named one, or every routable one in scan order."""
+    if zim:
+        return [_require_streetzim(state, zim)]
+    targets = state.library.streetzims
+    if not targets:
+        raise RuntimeError("no streetzim ZIM with routing data is loaded")
+    return targets
 
 
 def _clamp(value: int, low: int, high: int) -> int:

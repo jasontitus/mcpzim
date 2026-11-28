@@ -146,14 +146,17 @@ Only present when a streetzim ZIM with routing data is loaded:
 
 | Tool | What it does |
 | --- | --- |
-| `plan_driving_route` | A* over the streetzim routing graph. Input: two `lat/lon` pairs. Output: total distance, duration, polyline, and a road-segment list coalesced by street name. |
-| `geocode` | Resolve a place/address string to coordinates using streetzim's prefix-chunked search index. |
+| `plan_driving_route` | A* over the streetzim routing graph. Input: two `lat/lon` pairs. Output: total distance, duration, polyline, and a road-segment list coalesced by street name. An endpoint more than 25 km from every road in the map is reported as outside its coverage instead of being snapped to the map's edge. |
+| `geocode` | Resolve a place/address string to coordinates using streetzim's prefix-chunked search index (including hot-split `sub_chunks` and per-codepoint buckets for non-Latin names). Matching ignores case and accents. |
 | `route_from_places` | Convenience: geocode both endpoints then plan a route. |
 
-Cost/heuristic in the router match streetzim's JS viewer exactly:
-`edge_cost = distance_m / (speed_kmh / 3.6)` and `heuristic =
-haversine / (100/3.6)`, so results are identical to what the in-browser
-viewer would produce.
+With several streetzims loaded and no `zim` argument, these tools try each
+map in scan order and use the first one that covers the request.
+
+Edge cost matches streetzim's JS viewer: `edge_cost = distance_m /
+(speed_kmh / 3.6)`. The A* heuristic is `haversine / (max_edge_speed / 3.6)`,
+which stays admissible on graphs with motorway edges above 100 km/h, so routes
+are optimal for that cost.
 
 ## Supported ZIMs
 
@@ -165,8 +168,14 @@ inside the archive. Out of the box:
   `wikipedia`).
 - **mdwiki** — `mdwiki_*.zim` from the WikiProjectMed Foundation
   (tagged `mdwiki` / `medical`).
-- **streetzim** — detected by the presence of `routing-data/graph.bin` or
-  `map-config.json` inside the archive.
+- **streetzim** — detected by the presence of `routing-data/graph.bin`,
+  `routing-data/graph-chunk-manifest.json` or `map-config.json` inside the
+  archive. The routing tools need an SZRG v2–v5 graph, either as
+  `graph.bin` or split into chunks listed by `graph-chunk-manifest.json`
+  (v5's `graph-geoms.bin` companion is optional; without it route polylines
+  follow node coordinates). A streetzim carrying only the legacy
+  `graph.json` or the spatial cell layout is still classified as a
+  streetzim, but this server offers no routing or geocode tools for it.
 - **generic** — anything else (a `*.zim` still gets served; only the
   `ZimKind.GENERIC` default toolset applies).
 
