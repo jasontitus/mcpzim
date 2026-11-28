@@ -2641,9 +2641,16 @@ public enum IntentRouter {
         }
         let target = (fullResult["target"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? "It"
-        let distance = meters < 1000
-            ? "\(Int(meters.rounded())) m"
-            : String(format: "%.1f km", meters / 1000)
+        // Round metres to 10 m below 950 m so 999.6 m doesn't read
+        // "1000 m"; whole kilometres past 100 km.
+        let distance: String
+        if meters < 950 {
+            distance = "\(Int((meters / 10).rounded()) * 10) m"
+        } else if meters < 100_000 {
+            distance = String(format: "%.1f km", meters / 1000)
+        } else {
+            distance = String(format: "%.0f km", meters / 1000)
+        }
         var line = "\(target) is about \(distance)"
         if let direction = fullResult["direction"] as? String, !direction.isEmpty {
             line += " \(direction) of you"
@@ -2651,7 +2658,8 @@ public enum IntentRouter {
             line += " from you"
         }
         line += " in a straight line"
-        if let walk = replyNumber(fullResult["walk_minutes_estimate"]), walk > 0 {
+        // A walking time only helps for walkable distances (under a day).
+        if let walk = replyNumber(fullResult["walk_minutes_estimate"]), walk > 0, walk < 24 * 60 {
             let minutes = Int(walk.rounded())
             line += minutes < 90
                 ? " — roughly \(minutes) min on foot"
@@ -2671,7 +2679,8 @@ public enum IntentRouter {
         let destination = (fullResult["destination_name"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "your destination"
         func minutesText(_ minutes: Double) -> String {
-            let total = max(0, Int(minutes.rounded()))
+            // Clamp before Int(): a corrupt persisted route must not trap.
+            let total = Int(min(max(0, minutes), 1_000_000).rounded())
             return total < 60 ? "\(total) min" : "\(total / 60) h \(total % 60) min"
         }
         if let km = replyNumber(fullResult["remaining_km"]) {

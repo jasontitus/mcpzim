@@ -278,6 +278,23 @@ final class NearPlacesChipIndexTests: XCTestCase {
         XCTAssertEqual(r.results.count, 0)
     }
 
+    func testSpecificKindOnHugeMapIsNotReportedAsSkipped() async throws {
+        // A specific kind was actually searched (chips, then the name
+        // fallback); an empty result is "none found", and must not tell the
+        // user to "ask for a specific kind". A generic query still is.
+        var json = newZimWithChips()
+        json["search-data/manifest.json"] = #"{"chunks":{"00":600000,"01":500000}}"#
+        let specific = try await service(json).nearPlaces(
+            lat: lat, lon: lon, radiusKm: 5, limit: 20,
+            kinds: ["atm"], zim: nil, hasWiki: false)
+        XCTAssertFalse(specific.scanSkipped)
+        XCTAssertNil(MCPToolAdapter.scanSkippedError(specific))
+        let generic = try await service(json).nearPlaces(
+            lat: 10, lon: 10, radiusKm: 1, limit: 20,
+            kinds: nil, zim: nil, hasWiki: false)
+        XCTAssertTrue(generic.scanSkipped)
+    }
+
     func testNewZimPlaceUsesLightCategory() async throws {
         // kinds=["place"] → the manifest's light `place` category (cities),
         // not any chip. Confirms direct-category hits still work alongside

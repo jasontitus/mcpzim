@@ -592,8 +592,27 @@ public actor MCPToolAdapter {
                 }
                 var forwarded = args
                 forwarded.removeValue(forKey: "path")
-                if Self.stringArg(args["section"]) == nil { forwarded["section"] = "lead" }
-                return try await dispatch(tool: "get_article_by_title", args: forwarded)
+                forwarded["title"] = Self.stringArg(args["title"])
+                let requested = Self.stringArg(args["section"])
+                forwarded["section"] = requested ?? "lead"
+                let out = try await dispatch(tool: "get_article_by_title", args: forwarded)
+                // The title lookup falls back to the lead when the section
+                // doesn't exist, which silently answered "Economy" with the
+                // introduction. Report the miss like the path route does.
+                if let requested,
+                   !["lead", "summary", "intro"].contains(requested.lowercased()),
+                   out["section"] as? String == "lead",
+                   let path = out["path"] as? String {
+                    let parsed = try? await service.articleSections(path: path, zim: out["zim"] as? String)
+                    let titles = (parsed?.sections ?? []).map { $0.title.isEmpty ? "lead" : $0.title }
+                    return [
+                        "error": "No section matching \"\(requested)\" in \(parsed?.title ?? (out["title"] as? String) ?? path). "
+                            + "Pick one of `available_sections`, or pass section \"lead\" "
+                            + "for the introduction.",
+                        "available_sections": titles,
+                    ]
+                }
+                return out
             }
             let section = (args["section"] as? String) ?? ""
             let zim = args["zim"] as? String
@@ -859,8 +878,11 @@ public actor MCPToolAdapter {
                 excerpts: excerpts
             )
         case "route_from_places":
-            guard let routeOrigin = Self.stringArg(args["origin"]) ?? Self.stringArg(args["from"]),
-                  let routeDestination = Self.stringArg(args["destination"]) ?? Self.stringArg(args["to"])
+            // An explicit `from`/`to` wins over `origin`/`destination`: hosts
+            // inject `origin` (the GPS fix) when it is absent, and a model
+            // that wrote `from: "Palo Alto"` meant Palo Alto.
+            guard let routeOrigin = Self.stringArg(args["from"]) ?? Self.stringArg(args["origin"]),
+                  let routeDestination = Self.stringArg(args["to"]) ?? Self.stringArg(args["destination"])
             else {
                 return ["error": "route_from_places needs non-empty `origin` and `destination` place names."]
             }
@@ -2078,7 +2100,7 @@ public actor MCPToolAdapter {
         let kinds = Self.stringList(args["kinds"])
         let zim = args["zim"] as? String
         let excludeNames = Set(
-            (Self.stringList(args["exclude_names"]) ?? []).map {
+            (Self.nameList(args["exclude_names"]) ?? []).map {
                 $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             })
         return try await buildNearbyStories(
@@ -2099,7 +2121,7 @@ public actor MCPToolAdapter {
         let kinds = Self.stringList(args["kinds"])
         let zim = args["zim"] as? String
         let excludeNames = Set(
-            (Self.stringList(args["exclude_names"]) ?? []).map {
+            (Self.nameList(args["exclude_names"]) ?? []).map {
                 $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             })
         // Reuse the streetzim geocode path used by near_named_place — fans
@@ -3040,9 +3062,11 @@ public actor MCPToolAdapter {
     // default — a 1 km search instead of 5, every POI instead of pharmacies.
 
     /// A finite number from Double / Int / NSNumber / numeric String.
-    /// A native Swift `Bool` is not a number.
+    /// Booleans are not numbers, whether native Swift `Bool` (the Gemma 4
+    /// parser) or a JSON boolean NSNumber (JSONSerialization), which
+    /// `as? Double` would otherwise read as 1 or 0.
     static func doubleArg(_ value: Any?) -> Double? {
-        guard let value, type(of: value) != Bool.self else { return nil }
+        guard let value, !isBoolean(value) else { return nil }
         if let d = value as? Double { return d.isFinite ? d : nil }
         if let i = value as? Int { return Double(i) }
         if let n = value as? NSNumber {
@@ -3059,10 +3083,30 @@ public actor MCPToolAdapter {
 
     /// An integer from any `doubleArg` shape, rounded; nil when out of range.
     static func intArg(_ value: Any?) -> Int? {
-        guard let value, type(of: value) != Bool.self else { return nil }
+        guard let value, !isBoolean(value) else { return nil }
         if let i = value as? Int { return i }
         if let d = doubleArg(value), abs(d) < 9e15 { return Int(d.rounded()) }
         return nil
+    }
+
+    /// True for Swift `Bool` and for boolean NSNumbers. Booleans decoded by
+    /// JSONSerialization (and `NSNumber(value: true)`) are the
+    /// `__NSCFBoolean` class on both Darwin and swift-corelibs-foundation;
+    /// numbers never are, including Int8 (whose objCType is also "c").
+    static func isBoolean(_ value: Any) -> Bool {
+        if type(of: value) == Bool.self { return true }
+        guard let n = value as? NSNumber else { return false }
+        return String(describing: type(of: n)).contains("Boolean")
+    }
+
+    /// One string, never split. For name lists whose entries may contain
+    /// commas ("Washington, D.C."): an array is kept as-is, a single string
+    /// becomes a one-element list.
+    static func nameList(_ value: Any?) -> [String]? {
+        if let s = stringArg(value) { return [s] }
+        guard let array = value as? [Any] else { return nil }
+        let cleaned = array.compactMap { stringArg($0) }
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     /// A list of non-empty strings from an array (non-strings dropped) or a

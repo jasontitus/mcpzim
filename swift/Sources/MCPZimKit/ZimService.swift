@@ -1265,7 +1265,11 @@ public actor DefaultZimService: ZimService {
                     requireWiki: hasWiki, hits: &hits)
             }
             let summary = summarize(hits: hits, limit: limit)
-            guard hits.isEmpty else { return summary }
+            // "Skipped" only describes a generic query: a specific kind was
+            // searched (chips, categories, then the name fallback) and an
+            // empty result for it is a real "none found", not a reason to
+            // tell the user to "ask for a specific kind".
+            guard hits.isEmpty, isGeneric else { return summary }
             return NearPlacesResult(totalInRadius: summary.totalInRadius,
                                     breakdown: summary.breakdown,
                                     results: summary.results,

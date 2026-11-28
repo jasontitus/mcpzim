@@ -1581,8 +1581,11 @@ public final class ChatSession {
         // `origin` string at all and no origin_lat/lon, inject the
         // user's coords as the origin string.
         let routingTools: Set<String> = ["route_from_places", "plan_driving_route"]
+        // `from` is an accepted alias for `origin`: a model that named its
+        // start that way must not have it silently replaced by GPS.
         if routingTools.contains(toolName),
-           out["origin"] == nil, out["origin_lat"] == nil, out["origin_lon"] == nil {
+           out["origin"] == nil, out["from"] == nil,
+           out["origin_lat"] == nil, out["origin_lon"] == nil {
             out["origin"] = coord
         }
         return out

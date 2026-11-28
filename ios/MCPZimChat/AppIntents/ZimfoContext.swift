@@ -80,6 +80,22 @@ public actor ZimfoContext {
     public var activeRoute: ActiveRoute? { _activeRoute }
     public var lastLocation: ActiveRoute.Coordinate? { _lastLocation }
 
+    /// When `_lastLocation` was last set by a live fix in THIS process. The
+    /// value loaded from disk carries no time and may be from another city.
+    private var lastLocationUpdatedAt: Date?
+    /// Oldest live fix the tool adapter may treat as "where the user is".
+    public static let toolLocationMaxAge: TimeInterval = 15 * 60
+
+    /// The last fix if it came from this process within
+    /// `toolLocationMaxAge`; nil otherwise (cold start, permission revoked,
+    /// no fix for a while). Tools that search "near the user" must not fall
+    /// back to a persisted fix from wherever the user was days ago.
+    public var recentLocation: ActiveRoute.Coordinate? {
+        guard let at = lastLocationUpdatedAt,
+              Date().timeIntervalSince(at) <= Self.toolLocationMaxAge else { return nil }
+        return _lastLocation
+    }
+
     /// Monotonic change counter for `activeRoute`. Lets extensions (which
     /// cannot add stored properties) memoize shapes derived from the
     /// route — e.g. the MCP `RouteSnapshot` with its polyline copy —
@@ -100,6 +116,7 @@ public actor ZimfoContext {
 
     public func updateLastLocation(_ coord: ActiveRoute.Coordinate) {
         _lastLocation = coord
+        lastLocationUpdatedAt = Date()
         // The sidecar exists so an intent fired from a cold process knows
         // roughly where the user is; a fix-by-fix rewrite buys nothing.
         // ChatSession subscribes to every CoreLocation fix (25 m filter),

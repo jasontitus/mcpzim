@@ -457,6 +457,83 @@ final class AdapterArgumentHandlingTests: XCTestCase {
         XCTAssertEqual(passages.count, 1)
         XCTAssertEqual(passages.first?.article, "North Korea–South Korea relations")
     }
+
+    // MARK: - Adversarial-review follow-ups
+
+    func testJSONBooleansAreNotNumbers() throws {
+        // JSONSerialization booleans are NSNumbers that `as? Double` reads
+        // as 1 — `limit: true` became 1 and `lat: true, lon: true` (1, 1).
+        let decoded = try JSONSerialization.jsonObject(
+            with: Data(#"{"t":true,"f":false,"one":1,"zero":0}"#.utf8)) as! [String: Any]
+        XCTAssertNil(MCPToolAdapter.doubleArg(decoded["t"]))
+        XCTAssertNil(MCPToolAdapter.doubleArg(decoded["f"]))
+        XCTAssertNil(MCPToolAdapter.intArg(decoded["t"]))
+        XCTAssertNil(MCPToolAdapter.doubleArg(NSNumber(value: true)))
+        XCTAssertEqual(MCPToolAdapter.doubleArg(decoded["one"]), 1)
+        XCTAssertEqual(MCPToolAdapter.doubleArg(decoded["zero"]), 0)
+        XCTAssertEqual(MCPToolAdapter.intArg(NSNumber(value: Int8(1))), 1)
+    }
+
+    func testExcludedNamesAreNeverCommaSplit() {
+        XCTAssertEqual(MCPToolAdapter.nameList("Washington, D.C."), ["Washington, D.C."])
+        XCTAssertEqual(MCPToolAdapter.nameList(["Washington, D.C.", " ", 3]), ["Washington, D.C."])
+        XCTAssertNil(MCPToolAdapter.nameList("  "))
+    }
+
+    func testRouteFromPlacesPrefersExplicitFromOverInjectedOrigin() async throws {
+        // Hosts inject `origin` (the GPS fix) when it is absent; a model that
+        // wrote `from: "Palo Alto"` must still route from Palo Alto.
+        let svc = RecordingZimService()
+        let a = await adapter(svc)
+        do {
+            _ = try await a.dispatch(tool: "route_from_places", args: [
+                "from": "Palo Alto", "to": "San Francisco", "origin": "37.77000,-122.41000",
+            ])
+            XCTFail("the recording service always throws")
+        } catch ZimServiceError.noMatch(let origin) {
+            XCTAssertEqual(origin, "Palo Alto")
+        }
+    }
+
+    func testGetArticleSectionTitleRouteReportsAMissingSection() async throws {
+        // The title lookup falls back to the lead, which silently answered a
+        // named section with the introduction.
+        let svc = RecordingZimService()
+        await svc.setSections([
+            ArticleSection(title: "", level: 0, text: "Lead."),
+            ArticleSection(title: "History", level: 2, text: "Old."),
+        ])
+        let a = await adapter(svc)
+        let miss = try await a.dispatch(tool: "get_article_section", args: [
+            "title": " Lithuania ", "section": "Cuisine",
+        ])
+        XCTAssertNotNil(miss["error"] as? String)
+        XCTAssertEqual(miss["available_sections"] as? [String], ["lead", "History"])
+        let lookups = await svc.titleLookups
+        XCTAssertEqual(lookups.last?.title, "Lithuania")
+        let lead = try await a.dispatch(tool: "get_article_section", args: [
+            "title": "Lithuania", "section": "intro",
+        ])
+        XCTAssertEqual(lead["text"] as? String, "Lead.")
+    }
+
+    func testDistanceReplyRoundsSensiblyAndSkipsAbsurdWalks() {
+        XCTAssertEqual(
+            IntentRouter.synthesizeDistanceToReply(fullResult: ["target": "Gate", "distance_m": 999.6]),
+            "Gate is about 1.0 km from you in a straight line.")
+        XCTAssertEqual(
+            IntentRouter.synthesizeDistanceToReply(fullResult: ["target": "Shop", "distance_m": 437.0]),
+            "Shop is about 440 m from you in a straight line.")
+        XCTAssertEqual(
+            IntentRouter.synthesizeDistanceToReply(fullResult: [
+                "target": "Tokyo", "distance_m": 8_950_000.0, "walk_minutes_estimate": 139_632.0,
+            ]),
+            "Tokyo is about 8950 km from you in a straight line.")
+        // Absurd minutes must not trap.
+        _ = IntentRouter.synthesizeRouteStatusReply(fullResult: [
+            "remaining_km": 1.0, "remaining_minutes": 1e300,
+        ])
+    }
 }
 
 extension RecordingZimService {
