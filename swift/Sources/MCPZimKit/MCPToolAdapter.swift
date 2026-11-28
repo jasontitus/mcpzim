@@ -797,7 +797,8 @@ public actor MCPToolAdapter {
                 kinds: Self.stringList(args["kinds"]),
                 zim: args["zim"] as? String
             )
-            if let skipped = Self.scanSkippedError(combined.result) { return skipped }
+            if let skipped = Self.scanSkippedError(
+                combined.result, kinds: Self.stringList(args["kinds"])) { return skipped }
             let excerpts = await fetchWikiExcerpts(for: combined.result)
             return Self.encodeNearPlaces(
                 query: place,
@@ -869,7 +870,7 @@ public actor MCPToolAdapter {
                 zim: args["zim"] as? String,
                 hasWiki: (args["has_wiki"] as? Bool) ?? false
             )
-            if let skipped = Self.scanSkippedError(result) { return skipped }
+            if let skipped = Self.scanSkippedError(result, kinds: kinds) { return skipped }
             let excerpts = await fetchWikiExcerpts(for: result)
             return Self.encodeNearPlaces(
                 origin: ["lat": lat, "lon": lon],
@@ -3042,8 +3043,19 @@ public actor MCPToolAdapter {
     /// An unperformed search must not read as "nothing nearby": on a map too
     /// large to scan every record, a query with no specific kind returns no
     /// rows without having looked. Ask for a kind instead.
-    static func scanSkippedError(_ result: NearPlacesResult) -> [String: Any]? {
+    static func scanSkippedError(_ result: NearPlacesResult, kinds: [String]? = nil) -> [String: Any]? {
         guard result.scanSkipped, result.results.isEmpty else { return nil }
+        if let kinds, !kinds.isEmpty {
+            // A specific kind was looked for — chips, categories and a
+            // bounded name search — but this map can't be scanned for it.
+            // Say so; don't call it "none found", and don't steer the model
+            // to a different category.
+            return [
+                "error": "I couldn't search this offline map for "
+                    + kinds.joined(separator: ", ")
+                    + ": the map is too large to scan in full and has no index for that kind of place.",
+            ]
+        }
         return [
             "error": "This offline map is too large to list every kind of place at "
                 + "once. Ask for a specific kind of place — for example restaurants, "

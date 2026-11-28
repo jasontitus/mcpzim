@@ -51,6 +51,10 @@ MAX_SNAP_M = 25_000.0
 # MAX_SNAP_M — otherwise a trip near the edge of a small city map was routed
 # on that map's edge roads instead of on the country map that contains it.
 STRICT_SNAP_M = 2_000.0
+# Fastest speed a route assumes on any edge (same as the Swift router):
+# anything above real motorway limits is a tagging error, and one such edge
+# must not weaken the A* heuristic for every route.
+MAX_ROUTE_SPEED_KMH = 140
 
 GRAPH_PATH = "routing-data/graph.bin"
 GRAPH_CHUNK_MANIFEST = "routing-data/graph-chunk-manifest.json"
@@ -182,6 +186,7 @@ class Graph:
     _grid_cell_deg: float = field(default=0.0, repr=False, compare=False)
     _grid_bbox: tuple[int, int, int, int] = field(default=(0, 0, 0, 0), repr=False, compare=False)
     _grid_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _lon_extent: tuple[float, float] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def parse(cls, blob, geoms_blob=None) -> "Graph":
@@ -411,54 +416,6 @@ class Graph:
                 )
             self._grid = grid
 
-    def has_edge_segment_within(self, meters: float, lat: float, lon: float) -> bool:
-        """True when some edge's straight segment passes within ``meters``.
-
-        Mirrors ``SZRGGraph.hasEdgeSegment`` in the Swift reader:
-        equirectangular projection around the query point, longitude wrapped
-        across the antimeridian, edges whose endpoints both lie far north or
-        south of the point skipped cheaply.
-        """
-        if not (math.isfinite(lat) and math.isfinite(lon)) or self.num_nodes == 0:
-            return False
-        m_lat = 111_195.0
-        m_lon = m_lat * math.cos(math.radians(lat))
-        limit2 = meters * meters
-        window = meters / m_lat * 1.5 + 1
-        lats, lons = self.lat, self.lon
-        offsets, targets = self.adj_offsets, self.edge_targets
-        n = self.num_nodes
-
-        def project(i: int) -> tuple[float, float]:
-            dlon = lons[i] - lon
-            if dlon > 180:
-                dlon -= 360
-            elif dlon < -180:
-                dlon += 360
-            return (lats[i] - lat) * m_lat, dlon * m_lon
-
-        for src in range(n):
-            start, end = offsets[src], offsets[src + 1]
-            if start >= end:
-                continue
-            lat_a = lats[src]
-            for e in range(start, end):
-                dst = targets[e]
-                if dst >= n:
-                    continue
-                lat_b = lats[dst]
-                if min(lat_a, lat_b) > lat + window or max(lat_a, lat_b) < lat - window:
-                    continue
-                ax, ay = project(src)
-                bx, by = project(dst)
-                dx, dy = bx - ax, by - ay
-                len2 = dx * dx + dy * dy
-                t = 0.0 if len2 <= 0 else min(1.0, max(0.0, -(ax * dx + ay * dy) / len2))
-                px, py = ax + t * dx, ay + t * dy
-                if px * px + py * py <= limit2:
-                    return True
-        return False
-
     def nearest_node(self, lat: float, lon: float) -> int:
         """Closest node to (lat, lon), wrapping across the antimeridian.
 
@@ -468,7 +425,7 @@ class Graph:
         keep the nearer hit.
         """
         best = self._nearest_node_grid(lat, lon)
-        if best < 0 or abs(lon) < 170.0:
+        if best < 0 or abs(lon) < 170.0 or not self._reaches_opposite_meridian(lon):
             return best
         other = self._nearest_node_grid(lat, lon - 360.0 if lon > 0 else lon + 360.0)
         if other >= 0 and other != best and (
@@ -477,6 +434,19 @@ class Graph:
         ):
             return other
         return best
+
+    def _reaches_opposite_meridian(self, lon: float) -> bool:
+        """Whether the graph has nodes within 1° of the other side of ±180°.
+
+        Maps that only approach the date line (New Zealand, Kamchatka) don't,
+        and the wrapped search would walk thousands of empty grid rings.
+        """
+        if self._lon_extent is None:
+            self._lon_extent = (min(self.lon), max(self.lon)) if len(self.lon) else (0.0, 0.0)
+        lo, hi = self._lon_extent
+        if not len(self.lon):
+            return False
+        return (lo < -179.0) if lon > 0 else (hi > 179.0)
 
     def _nearest_node_grid(self, lat: float, lon: float) -> int:
         """Closest node by equirectangular squared distance via a grid index.
@@ -610,7 +580,7 @@ def astar(graph: Graph, origin: int, goal: int) -> Route | None:
     goal_lat = graph.lat[goal]
     goal_lon = graph.lon[goal]
     # Admissible ceiling: no edge in this graph is faster than max_speed_kmh.
-    speed_ceiling_mps = graph.max_speed_kmh / 3.6
+    speed_ceiling_mps = min(MAX_ROUTE_SPEED_KMH, graph.max_speed_kmh) / 3.6
 
     def h(node: int) -> float:
         return haversine_m(graph.lat[node], graph.lon[node], goal_lat, goal_lon) / speed_ceiling_mps
@@ -638,7 +608,8 @@ def astar(graph: Graph, origin: int, goal: int) -> Route | None:
             # way must still fail as a corrupt graph, not an IndexError.
             raise ValueError(f"corrupt routing graph: adjacency of node {current} is [{start}, {end})")
         for e in range(start, end):
-            speed = speeds[e] or 1  # guard — never divide by zero.
+            # Never divide by zero; clamp tagging errors like the Swift router.
+            speed = min(MAX_ROUTE_SPEED_KMH, speeds[e] or 1)
             cost = dists[e] * 3.6 / speed
             neigh = targets[e]
             if neigh >= num_nodes:
@@ -674,7 +645,7 @@ def _reconstruct_route(
 
     for prev, edge, this in rev:
         dist_m = graph.edge_dist_m[edge]
-        speed = graph.edge_speed_kmh[edge] or 1
+        speed = min(MAX_ROUTE_SPEED_KMH, graph.edge_speed_kmh[edge] or 1)
         dur_s = dist_m * 3.6 / speed
         total_m += dist_m
         total_s += dur_s
@@ -740,7 +711,9 @@ class RouterCache:
                 return g
             failure = self._failures.get(key)
             if failure is not None:
-                raise failure
+                # A fresh exception each time: re-raising the stored one grew
+                # its traceback on every call.
+                raise ValueError(str(failure))
         try:
             return self._load(zim, key)
         except ValueError as exc:
@@ -881,13 +854,9 @@ def snap(
     if node < 0:
         raise OutsideCoverageError(endpoint, lat, lon, math.inf, zim_name)
     snap_m = haversine_m(lat, lon, graph.lat[node], graph.lon[node])
-    # Nodes are junctions only: on a long rural road the nearest junction can
-    # be far while the road passes right by. Before refusing, accept a point
-    # within the tolerance of some edge's straight segment (tolerant pass
-    # only — it is an O(edges) scan, on this failure path alone).
-    if snap_m > max_snap_m and not (
-        max_snap_m >= MAX_SNAP_M and graph.has_edge_segment_within(max_snap_m, lat, lon)
-    ):
+    # Measured to the nearest junction: routing a point on a long rural road
+    # from a far junction would report a wrong trip, so it is refused instead.
+    if snap_m > max_snap_m:
         raise OutsideCoverageError(endpoint, lat, lon, snap_m, zim_name)
     return node
 

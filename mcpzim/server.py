@@ -230,13 +230,22 @@ def _register_routing_tools(mcp: FastMCP, state: ServerState) -> None:
         # reached the trip within 25 km over the map that contains it.
         passes = [STRICT_SNAP_M, MAX_SNAP_M] if len(targets) > 1 else [MAX_SNAP_M]
         attempts = _RouteAttempts()
+        settled: set[str] = set()  # maps already answered "no path" / broken
         for max_snap_m in passes:
-            attempts = _RouteAttempts()
+            previous, attempts = attempts, _RouteAttempts()
+            # Keep why settled maps failed, so the final error still says so.
+            attempts.no_path = list(previous.no_path)
+            attempts.broken = list(previous.broken)
             for target in targets:
+                if target.path.name in settled:
+                    continue
+                no_path, broken = len(attempts.no_path), len(attempts.broken)
                 route = attempts.run(state, target, origin_lat, origin_lon, dest_lat, dest_lon,
                                      max_snap_m=max_snap_m)
                 if route is not None:
                     return {"zim": target.path.name, **route.to_dict(include_polyline=include_polyline)}
+                if len(attempts.no_path) > no_path or len(attempts.broken) > broken:
+                    settled.add(target.path.name)
         raise RuntimeError(attempts.failure("the supplied coordinates"))
 
     @mcp.tool()

@@ -95,7 +95,19 @@ public struct FocusEntity: Equatable, Sendable, Hashable {
             return t
         }
         let ca = core(a), cb = core(b)
-        return !ca.isEmpty && ca == cb
+        guard !ca.isEmpty, ca == cb else { return false }
+        // A disambiguator on only one side ("King's Chapel" vs "King's
+        // Chapel (Boston)") is the same entity; two DIFFERENT disambiguators
+        // ("Mercury (planet)" / "Mercury (element)", "Springfield, Illinois"
+        // / "Springfield, Massachusetts") are not.
+        func suffix(_ s: String) -> String {
+            let full = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let bare = full.hasPrefix("the ") ? String(full.dropFirst(4)) : full
+            return String(bare.dropFirst(min(bare.count, ca.count)))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ,()"))
+        }
+        let sa = suffix(a), sb = suffix(b)
+        return sa.isEmpty || sb.isEmpty || sa == sb
     }
 }
 

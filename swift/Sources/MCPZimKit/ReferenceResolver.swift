@@ -266,7 +266,15 @@ public enum ReferenceResolver {
                               "distance", "how long", "walk", "drive",
                               "directions", "route", "get to", "get there",
                               "take me there", "navigate there"]
+            // "Take me there" / "how do I get there" mean the subject in
+            // hand. When that subject is a topic read after an older place
+            // (the Eiffel Tower article after a Starbucks search), routing to
+            // the older place is the wrong trip — leave the turn to the model.
+            let travelCue = ["get there", "take me there", "navigate there"]
+                .contains(where: { lower.contains($0) })
+            let topicInHand = focus.primaryEntity.map { $0.kind != .place } ?? false
             if locational.contains(where: { lower.contains($0) }),
+               !(travelCue && topicInHand),
                let place = focus.mostRecent(kind: .place) {
                 return ResolvedReference(
                     binding: .entity(place),
@@ -824,8 +832,23 @@ public enum ReferenceResolver {
     /// "the story behind that building" and "did the romans build that wall".
     private static func isRelativeThat(_ words: [String], at i: Int) -> Bool {
         guard words[i] == "that", i >= 2, i + 1 < words.count else { return false }
-        return ["the", "a", "an"].contains(words[i - 2])
+        // Right after a preposition or a verb, "that" is a demonstrative:
+        // "the story behind that building", "did the romans build that wall".
+        if Self.demonstrativeLeads.contains(words[i - 1]) { return false }
+        // Otherwise a determiner shortly before ("the scottish scientist
+        // that discovered…", "a big war that started…") marks a relative
+        // clause about the user's own subject.
+        return words[max(0, i - 4)..<(i - 1)].contains { ["the", "a", "an"].contains($0) }
     }
+
+    private static let demonstrativeLeads: Set<String> = [
+        "of", "about", "in", "on", "at", "to", "for", "with", "from", "by", "behind",
+        "inside", "near", "under", "over", "into", "through", "across", "around", "beside",
+        "is", "was", "did", "does", "do", "build", "built", "take", "took", "see", "saw",
+        "visit", "visited", "destroy", "destroyed", "paint", "painted", "find", "found",
+        "design", "designed", "own", "owned", "conquer", "conquered", "capture", "captured",
+        "abandon", "abandoned", "name", "named", "make", "made", "write", "wrote", "like",
+    ]
 
     /// Small talk addressed to the assistant rather than about the subject.
     private static func addressesAssistant(_ lower: String) -> Bool {

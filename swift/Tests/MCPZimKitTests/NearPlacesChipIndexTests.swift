@@ -278,7 +278,7 @@ final class NearPlacesChipIndexTests: XCTestCase {
         XCTAssertEqual(r.results.count, 0)
     }
 
-    func testSpecificKindOnHugeMapIsNotReportedAsSkipped() async throws {
+    func testSpecificKindOnHugeMapIsReportedAsUnsearchedNotNoneFound() async throws {
         // A specific kind was actually searched (chips, then the name
         // fallback); an empty result is "none found", and must not tell the
         // user to "ask for a specific kind". A generic query still is.
@@ -287,8 +287,12 @@ final class NearPlacesChipIndexTests: XCTestCase {
         let specific = try await service(json).nearPlaces(
             lat: lat, lon: lon, radiusKm: 5, limit: 20,
             kinds: ["atm"], zim: nil, hasWiki: false)
-        XCTAssertFalse(specific.scanSkipped)
-        XCTAssertNil(MCPToolAdapter.scanSkippedError(specific))
+        // Never read, so not "none found" — but not "ask for a specific
+        // kind" either: the user asked for one.
+        XCTAssertTrue(specific.scanSkipped)
+        let message = MCPToolAdapter.scanSkippedError(specific, kinds: ["atm"])?["error"] as? String
+        XCTAssertEqual(message?.contains("couldn't search this offline map for atm"), true, message ?? "nil")
+        XCTAssertEqual(message?.contains("Ask for a specific kind"), false)
         let generic = try await service(json).nearPlaces(
             lat: 10, lon: 10, radiusKm: 1, limit: 20,
             kinds: nil, zim: nil, hasWiki: false)

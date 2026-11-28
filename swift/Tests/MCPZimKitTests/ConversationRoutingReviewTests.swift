@@ -523,4 +523,63 @@ final class ConversationRoutingReviewTests: XCTestCase {
         XCTAssertTrue(prose.contains("Malmø"), prose)
         XCTAssertTrue(prose.contains("Oʻahu"), prose)
     }
+
+    // MARK: - Final review follow-ups
+
+    func testRelativeThatAfterAdjectiveAndNounIsTheUsersSubject() {
+        let f = topicFocus("Golden Gate Bridge")
+        for q in ["tell me about the scottish scientist that discovered penicillin",
+                  "what was the name of the steel bridge that collapsed in Minneapolis",
+                  "tell me about a big war that started in 1914"] {
+            XCTAssertNotEqual(ReferenceResolver.resolve(q, focus: f).boundEntity?.name,
+                              "Golden Gate Bridge", q)
+        }
+        for q in ["when did the british take that city", "why did the french abandon that fort"] {
+            XCTAssertEqual(ReferenceResolver.resolve(q, focus: f).boundEntity?.name,
+                           "Golden Gate Bridge", q)
+        }
+    }
+
+    func testOrdinaryNearbySearchesAreNavigational() {
+        for q in ["pizza nearby", "atm nearby", "starbucks nearby", "parking nearby",
+                  "things to do nearby", "places to eat nearby", "find a pharmacy close to me",
+                  "show me pizza places nearby", "ev chargers nearby"] {
+            XCTAssertEqual(QueryComplexity.classify(q), .navigational, q)
+        }
+        for q in ["which galaxies are nearby", "is the andromeda galaxy nearby", "who is close to me"] {
+            XCTAssertNotEqual(QueryComplexity.classify(q), .navigational, q)
+        }
+    }
+
+    func testTakeMeThereWithANewerTopicDoesNotRouteToAnOlderPlace() {
+        var f = ConversationFocus()
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Starbucks", kind: .place, lat: 37.4, lon: -122.1))
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Eiffel Tower", kind: .topic))
+        f.beginUserTurn()
+        for q in ["take me there", "how do i get there", "navigate there"] {
+            XCTAssertNotEqual(IntentRouter.classify(q, currentLocation: here, focus: f)?.args["destination"],
+                              .string("Starbucks"), q)
+        }
+    }
+
+    func testOfflineExistentialSearchIgnoresAnOlderPlaceUnderANewTopic() {
+        var f = ConversationFocus()
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Starbucks", kind: .place, lat: 37.4, lon: -122.1))
+        f.beginUserTurn(); f.remember(FocusEntity(name: "Eiffel Tower", kind: .topic))
+        f.beginUserTurn()
+        XCTAssertNil(IntentRouter.classify("is there a cafe nearby?", currentLocation: nil, focus: f))
+    }
+
+    func testQuestionWrappersAroundNonCategoriesAreNotPlaceKinds() {
+        for q in ["what about the weather near me", "how about the news near me", "where is my car near me",
+                  "are there any bears around", "is there anyone around"] {
+            XCTAssertNotEqual(IntentRouter.classify(q, currentLocation: here)?.toolName, "near_places", q)
+        }
+    }
+
+    func testDifferentDisambiguatorsAreDifferentEntities() {
+        XCTAssertTrue(FocusEntity.sameEntityName("King's Chapel", "King's Chapel (Boston)"))
+        XCTAssertFalse(FocusEntity.sameEntityName("Mercury (planet)", "Mercury (element)"))
+        XCTAssertFalse(FocusEntity.sameEntityName("Springfield, Illinois", "Springfield, Massachusetts"))
+    }
 }

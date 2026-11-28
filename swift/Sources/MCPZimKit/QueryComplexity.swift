@@ -35,6 +35,14 @@ extension QueryComplexity {
     /// existential/"any" search ("is there a…", "are there any…", "any…"),
     /// a known place category ("pharmacy", "where is a bakery"), or
     /// "anything / something (interesting)".
+    /// "which galaxies are", "is the andromeda galaxy", "who is": a question
+    /// about a thing, where a trailing "nearby" is not a map search.
+    static func isNonPlaceQuestionSubject(_ subject: String) -> Bool {
+        let s = subject.trimmingCharacters(in: .whitespaces)
+        return s.range(of: #"^(?:which|who|what)\b.*\b(?:is|are|was|were)$|^(?:is|are|was|were)\s+(?:the|it|this|that|he|she|they|we|you)\b|^who\b"#,
+                       options: .regularExpression) != nil
+    }
+
     static func isPlaceSearchSubject(_ subject: String) -> Bool {
         let s = subject.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return false }
@@ -92,7 +100,12 @@ public extension QueryComplexity {
         if bare == "nearby" { return .navigational }
         for suffix in [" nearby", " near by", " close by", " close to me"]
             where bare.hasSuffix(suffix) {
-            if isPlaceSearchSubject(String(bare.dropLast(suffix.count))) {
+            let subject = String(bare.dropLast(suffix.count))
+            // Anything else ending in "nearby" ("pizza nearby", "find a
+            // pharmacy close to me", "things to do nearby") is a map query;
+            // only a question ABOUT something ("which galaxies are …", "is
+            // the andromeda galaxy …", "who is …") is not.
+            if isPlaceSearchSubject(subject) || !isNonPlaceQuestionSubject(subject) {
                 return .navigational
             }
         }

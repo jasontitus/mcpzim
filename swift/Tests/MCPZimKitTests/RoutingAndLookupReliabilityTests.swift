@@ -325,10 +325,23 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
             let hit = try await first(q)
             XCTAssertEqual(hit?.lat, 40.736, q)
         }
-        // An uncheckable qualifier over several same-named places is
-        // ambiguous: nothing, not the first one in file order.
-        let ambiguous = try await first("Springfield, QX")
-        XCTAssertNil(ambiguous)
+        // A qualifier that can't be checked must not empty the answer.
+        let unknownCode = try await first("Springfield, QX")
+        XCTAssertNotNil(unknownCode)
+    }
+
+    func testCountryCodesAndCityOnlyLocationsDoNotLoseTheAnswer() async throws {
+        let reader = FixtureReader(kind: .streetzim, entries: [
+            "search-data/manifest.json": Self.json(#"{"chunks":{"mu":1,"jo":1,"sp":1}}"#),
+            "search-data/mu.json": Self.json(#"[{"n":"Munich","t":"place","a":48.14,"o":11.58,"l":"Bavaria, Germany"}]"#),
+            "search-data/jo.json": Self.json(#"[{"n":"Joe's Diner","t":"poi","a":37.44,"o":-122.15,"l":"Palo Alto"}]"#),
+            "search-data/sp.json": Self.json(#"[{"n":"Springfield","t":"place","a":39.8,"o":-89.6,"l":"Springfield, IL"}]"#),
+        ])
+        let svc = DefaultZimService(readers: [(name: "w.zim", reader: reader)])
+        for q in ["Munich, DE", "Munich, BY", "Joe's Diner, CA", "Springfield, IL"] {
+            let hits = try await svc.geocode(query: q, limit: 1, zim: nil, kinds: nil)
+            XCTAssertEqual(hits.count, 1, q)
+        }
     }
 
     func testTitleHitsOutrankAnotherArchivesBodyHits() async throws {
@@ -379,9 +392,10 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
         XCTAssertEqual(r.roads.map(\.name).last, "North Rd")
     }
 
-    func testPointBesideALongRuralRoadIsCoveredByTheRoadNotTheJunctions() async throws {
+    func testPointFarFromAnyJunctionIsRefusedNotRoutedFromAFarJunction() async throws {
         // One 80 km edge with no interior node: its midpoint is 40 km from
-        // both junctions but on the road.
+        // both junctions. Routing it from a junction reported a wrong trip
+        // (0 m here), so it is refused.
         let nodes: [(Double, Double)] = [(0, 0), (0, 0.7194)]
         let blob = encodeGraphV2(nodes: nodes, edges: [(0, 1, 80_000, 100, 1), (1, 0, 80_000, 100, 1)],
                                  names: ["", "Stuart Hwy"])
@@ -389,12 +403,9 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
             "routing-data/graph.bin": (title: "", mime: "application/octet-stream", content: blob),
         ])
         let svc = DefaultZimService(readers: [(name: "outback.zim", reader: reader)])
-        let r = try await route(svc, from: (0.001, 0.3597), to: (0, 0.7194))
-        XCTAssertEqual(r.roads.map(\.name), ["Stuart Hwy"])
-        // Far from the road too: still outside.
         do {
-            _ = try await route(svc, from: (1.0, 0.3597), to: (0, 0.7194))
-            XCTFail("a point 110 km from the road was accepted")
+            _ = try await route(svc, from: (0.001, 0.3597), to: (0, 0.7194))
+            XCTFail("a point 40 km from any junction was routed")
         } catch ZimServiceError.routeOutsideCoverage { }
     }
 
@@ -430,7 +441,12 @@ final class RoutingAndLookupReliabilityTests: XCTestCase {
         }
         for archival in ["What is an open cluster?", "Who is the winner of the US Open?",
                          "What is the Open Door policy?", "Is an open cluster a galaxy?",
-                         "When was the Louvre opened?"] {
+                         "When was the Louvre opened?", "Is the universe open or closed?",
+                         "When does the cervix open during labor?", "Is an open fracture serious?",
+                         "Is the heart open during bypass surgery?", "Is the US Open played on clay?",
+                         "Is the French Open a Grand Slam?", "When do tulips open?",
+                         "When are kittens' eyes open?", "Is the North Pole open water?",
+                         "When is the Olympics opening ceremony?", "When did the Panama Canal open?"] {
             XCTAssertFalse(OfflineKnowledge.needsLiveData(archival), archival)
         }
     }

@@ -553,15 +553,28 @@ def test_router_cache_remembers_a_graph_that_failed_to_load(monkeypatch):
     assert len(reads) == 1
 
 
-def test_point_on_a_long_rural_road_is_inside_the_map():
-    # One 80 km edge with no interior junction: its midpoint is 40 km from
-    # both nodes but on the road, so it must not count as outside the map.
+def test_point_beside_a_long_road_far_from_any_junction_is_refused():
+    # Distance is measured to junctions. Routing this point from the far
+    # junction would report a wrong (here 0 m) trip, so it is refused.
     from mcpzim.routing import OutsideCoverageError, plan_route
 
     nodes = [(0.0, 0.0), (0.0, 0.7194)]
     edges = [(0, 1, 80_000.0, 100, 1), (1, 0, 80_000.0, 100, 1)]
     g = Graph.parse(encode_graph_v2(nodes=nodes, edges=edges, names=["", "Stuart Hwy"]))
-    route = plan_route(None, g, 0.001, 0.3597, 0.0, 0.7194)
-    assert route is not None and [r.name for r in route.roads] == ["Stuart Hwy"]
     with pytest.raises(OutsideCoverageError):
-        plan_route(None, g, 1.0, 0.3597, 0.0, 0.7194)
+        plan_route(None, g, 0.001, 0.3597, 0.0, 0.7194)
+
+
+def test_route_speeds_are_clamped_like_the_swift_router():
+    from mcpzim.routing import MAX_ROUTE_SPEED_KMH
+
+    g = Graph.parse(encode_graph_v2(nodes=[(0.0, 0.0), (0.0, 0.1)], edges=[(0, 1, 14_000.0, 255, 0)], names=[""]))
+    route = astar(g, 0, 1)
+    assert route.duration_s == pytest.approx(14_000 * 3.6 / MAX_ROUTE_SPEED_KMH, abs=0.5)
+
+
+def test_antimeridian_search_is_skipped_for_maps_that_do_not_cross_it():
+    # New Zealand reaches 178°E but never -179°: no wrapped search.
+    g = Graph.parse(encode_graph_v2(nodes=[(-41.0, 174.0), (-37.0, 178.5)], edges=[], names=[""]))
+    assert g.nearest_node(-37.0, 178.4) == 1
+    assert not g._reaches_opposite_meridian(178.4)

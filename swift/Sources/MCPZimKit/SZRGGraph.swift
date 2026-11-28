@@ -424,43 +424,6 @@ public struct SZRGGraph: Sendable {
         Int64(bitPattern: n >> 1) ^ -(Int64(bitPattern: n & 1))
     }
 
-    /// True when some edge's straight segment (source node → target node)
-    /// passes within `meters` of (lat, lon). Used only after the nearest
-    /// JUNCTION was too far: graphs are contracted, so a long rural road is
-    /// one edge whose interior has no node. O(edges), on that failure path
-    /// only; equirectangular projection around the query point.
-    public func hasEdgeSegment(within meters: Double, ofLat lat: Double, lon: Double) -> Bool {
-        guard lat.isFinite, lon.isFinite, numNodes > 0 else { return false }
-        let mPerDegLat = 111_195.0
-        let mPerDegLon = mPerDegLat * cos(lat * .pi / 180)
-        let limit2 = meters * meters
-        @inline(__always) func project(_ i: Int) -> (Double, Double) {
-            var dLon = lon - self.lon[i]
-            if dLon > 180 { dLon -= 360 } else if dLon < -180 { dLon += 360 }
-            return ((self.lat[i] - lat) * mPerDegLat, -dLon * mPerDegLon)
-        }
-        let window = meters / mPerDegLat * 1.5 + 1   // degrees; cheap reject
-        for src in 0..<numNodes {
-            let start = Int(adjOffsets[src]), end = Int(adjOffsets[src + 1])
-            guard start >= 0, start <= end, end <= numEdges else { continue }
-            for e in start..<end {
-                let dst = Int(edgeTargets[e])
-                guard dst < numNodes else { continue }
-                // Skip edges whose endpoints are both far on the same side.
-                let latA = self.lat[src], latB = self.lat[dst]
-                if min(latA, latB) > lat + window || max(latA, latB) < lat - window { continue }
-                let (ax, ay) = project(src), (bx, by) = project(dst)
-                let dx = bx - ax, dy = by - ay
-                let len2 = dx * dx + dy * dy
-                var t = len2 > 0 ? -(ax * dx + ay * dy) / len2 : 0
-                t = min(1, max(0, t))
-                let px = ax + t * dx, py = ay + t * dy
-                if px * px + py * py <= limit2 { return true }
-            }
-        }
-        return false
-    }
-
     /// Linear-scan nearest node by equirectangular squared distance — the
     /// same argmin as haversine at street-graph scales (the cos(lat)
     /// correction is hoisted out once), with no trig or sqrt per node.

@@ -838,19 +838,24 @@ public actor DefaultZimService: ZimService {
             throw ZimServiceError.routeOutsideCoverage(streetzimReaders[0].name)
         }
         var lastError: Error = ZimServiceError.noRoute
+        var sawBothEndsOnAMap = false
         for pair in candidates {
+            // aStar returns nil when cancelled; don't load the next map's
+            // graph (cached for the session) for a turn the user stopped.
+            try Task.checkCancellation()
             do {
                 return try await planDrivingRoute(req, on: pair)
             } catch ZimServiceError.routeOutsideCoverage(let name) {
                 log("plan_driving_route: endpoints outside \(name); trying next map")
-                lastError = ZimServiceError.routeOutsideCoverage(name)
+                // "No road between them" from a map that had both ends is
+                // the truer answer than a later map's "outside coverage".
+                if !sawBothEndsOnAMap { lastError = ZimServiceError.routeOutsideCoverage(name) }
             } catch ZimServiceError.noRoute where candidates.count > 1 {
                 // Both ends on this map but not connected (an island, a
                 // fragment): another covering map may still join them.
                 log("plan_driving_route: no route on \(pair.name); trying next map")
-                if case ZimServiceError.routeOutsideCoverage = lastError {} else {
-                    lastError = ZimServiceError.noRoute
-                }
+                sawBothEndsOnAMap = true
+                lastError = ZimServiceError.noRoute
             }
         }
         throw lastError
@@ -893,20 +898,15 @@ public actor DefaultZimService: ZimService {
     private func planDrivingRoute(
         _ req: RouteRequest, on pair: (name: String, reader: ZimReader)
     ) async throws -> Route {
+        // Measured to the nearest junction (graph node). A point on a long
+        // junction-free rural road can therefore be refused; routing it from
+        // that far junction instead would report a wrong trip, which is
+        // worse than an honest refusal.
         func checkSnap(origin o: (lat: Double, lon: Double),
-                       destination d: (lat: Double, lon: Double),
-                       nearRoad: ((Double, Double) -> Bool)? = nil) throws {
-            // Nodes sit only at junctions; on a remote highway the nearest
-            // junction can be far while the road itself passes right by.
-            // When the junction is too far, accept a point within the
-            // tolerance of an edge's straight segment (where available).
-            func covered(_ lat: Double, _ lon: Double, gap: Double) -> Bool {
-                gap <= Self.maxRouteSnapMeters || (nearRoad?(lat, lon) ?? false)
-            }
+                       destination d: (lat: Double, lon: Double)) throws {
             let originGap = haversineMeters(req.originLat, req.originLon, o.lat, o.lon)
             let destGap = haversineMeters(req.destLat, req.destLon, d.lat, d.lon)
-            guard covered(req.originLat, req.originLon, gap: originGap),
-                  covered(req.destLat, req.destLon, gap: destGap) else {
+            guard originGap <= Self.maxRouteSnapMeters, destGap <= Self.maxRouteSnapMeters else {
                 log("plan_driving_route: nearest roads in \(pair.name) are \(Int(originGap)) m / \(Int(destGap)) m from the endpoints")
                 throw ZimServiceError.routeOutsideCoverage(pair.name)
             }
@@ -937,10 +937,7 @@ public actor DefaultZimService: ZimService {
         let goal = graph.nearestNode(lat: req.destLat, lon: req.destLon)
         guard origin >= 0, goal >= 0 else { throw ZimServiceError.noRoute }
         try checkSnap(origin: (graph.lat[origin], graph.lon[origin]),
-                      destination: (graph.lat[goal], graph.lon[goal]),
-                      nearRoad: { lat, lon in
-                          graph.hasEdgeSegment(within: Self.maxRouteSnapMeters, ofLat: lat, lon: lon)
-                      })
+                      destination: (graph.lat[goal], graph.lon[goal]))
         guard let route = aStar(graph: graph, origin: origin, goal: goal) else {
             throw ZimServiceError.noRoute
         }
@@ -1117,31 +1114,31 @@ public actor DefaultZimService: ZimService {
     ///
     /// Region codes ("CA", "IL", "NY", "UK", "NYC") are expanded to the names
     /// record locations use ("California, United States"), since
-    /// `questionKeywords` drops anything shorter than three letters. A
-    /// qualifier that still yields nothing checkable is accepted only when
-    /// the candidates are unambiguous (a single location); otherwise
-    /// nothing is returned rather than the first same-named place in file
-    /// order.
+    /// `questionKeywords` drops anything shorter than three letters; the
+    /// raw code also counts when a location spells it ("Springfield, IL").
+    /// When nothing satisfies a qualifier that has no checkable keyword of
+    /// its own (a code this table doesn't know, a city-only location), the
+    /// candidates are kept as they were — the qualifier can't be checked,
+    /// so it must not empty the answer.
     static func applyQualifier(_ suffix: String, to records: [[String: Any]]) -> [[String: Any]] {
         func words(_ s: String) -> [String] {
             Geocoder.matchKey(s).split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         }
-        var alternatives: [[String]] = []
         let code = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ".", with: "").lowercased()
-        if let names = regionAbbreviations[code] {
-            alternatives += names.map(words)
-        }
+        guard !code.isEmpty else { return records }
         let keywords = ArticleHeuristics.questionKeywords(suffix).map(Geocoder.matchKey)
+        var alternatives: [[String]] = (regionAbbreviations[code] ?? []).map(words)
         if !keywords.isEmpty { alternatives.append(keywords) }
-        if alternatives.isEmpty {
-            let locations = Set(records.map { Geocoder.matchKey(($0["l"] as? String) ?? "") })
-            return locations.count <= 1 ? records : []
-        }
-        return records.filter { record in
+        let codeIsWord = code.count <= 3 && code.allSatisfy(\.isLetter)
+        let filtered = records.filter { record in
             let location = Geocoder.matchKey((record["l"] as? String) ?? "")
+            if codeIsWord, words(location).contains(code) { return true }
             return alternatives.contains { alt in alt.allSatisfy { location.contains($0) } }
         }
+        // A real keyword ("…, Salinas") stays a hard constraint.
+        if !keywords.isEmpty { return filtered }
+        return filtered.isEmpty ? records : filtered
     }
 
     /// Region codes models append to place names, mapped to the spellings
@@ -1162,6 +1159,23 @@ public actor DefaultZimService: ZimService {
             "wy": "wyoming", "dc": "district of columbia", "pr": "puerto rico",
         ]
         var map = us.mapValues { [$0] }
+        // Codes that are also common country codes get both readings.
+        map["de"] = ["delaware", "germany", "deutschland"]
+        map["in"] = ["indiana", "india"]
+        map["ga"] = ["georgia", "gabon"]
+        map["al"] = ["alabama", "albania"]
+        map["ar"] = ["arkansas", "argentina"]
+        map["co"] = ["colorado", "colombia"]
+        map["pa"] = ["pennsylvania", "panama"]
+        map["me"] = ["maine", "montenegro"]
+        for (code, name) in ["fr": "france", "it": "italy", "es": "spain", "mx": "mexico",
+                             "br": "brazil", "jp": "japan", "cn": "china", "au": "australia",
+                             "nz": "new zealand", "ie": "ireland", "ch": "switzerland",
+                             "at": "austria", "nl": "netherlands", "be": "belgium",
+                             "pt": "portugal", "se": "sweden", "no": "norway", "dk": "denmark",
+                             "fi": "finland", "pl": "poland", "cr": "costa rica", "by": "bavaria"] {
+            map[code] = map[code].map { $0 + [name] } ?? [name]
+        }
         map["ca"] = ["california", "canada"]
         map["la"] = ["louisiana", "los angeles"]
         map["dc"] = ["district of columbia", "washington"]
@@ -1362,11 +1376,11 @@ public actor DefaultZimService: ZimService {
                     requireWiki: hasWiki, hits: &hits)
             }
             let summary = summarize(hits: hits, limit: limit)
-            // "Skipped" only describes a generic query: a specific kind was
-            // searched (chips, categories, then the name fallback) and an
-            // empty result for it is a real "none found", not a reason to
-            // tell the user to "ask for a specific kind".
-            guard hits.isEmpty, isGeneric else { return summary }
+            // Empty after skipping the full scan: an unperformed search, not
+            // "none found" — for a generic query AND for a specific kind with
+            // no chip (ATM, bank, school), whose records were never read. The
+            // adapter words the two cases differently.
+            guard hits.isEmpty else { return summary }
             return NearPlacesResult(totalInRadius: summary.totalInRadius,
                                     breakdown: summary.breakdown,
                                     results: summary.results,

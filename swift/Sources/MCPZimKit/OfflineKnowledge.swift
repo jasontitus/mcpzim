@@ -156,14 +156,16 @@ public struct OfflineKnowledge: Sendable {
     }
 
     public static func needsLiveData(_ question: String) -> Bool {
-        // Opening hours: a yes/no question whose verb is "open" ("Is the
-        // Louvre open?", "Are banks open on Sundays?", "Is Walmart open 24
-        // hours?") or a when/what-time/how-late question about it ("When is
-        // Safeway open?"). Matching "is … open" anywhere refused "What is an
-        // open cluster?" and "Who is the winner of the US Open?"; requiring
-        // "open" to come after the subject and not be followed by a noun
-        // ("open cluster", "Open Door policy") keeps those answerable.
-        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s.+\sopen\b(?!\s+(?:cluster|source|door|ocean|sea|university|championship|letter|question|secret|book|access|market|world|air|road)s?\b)|\b(?:what time|when|how late|how early|until when)\b.*\b(?:is|are|does|do)\b.+\bopen(?:s|ing)?\b"#,
+        // Opening hours, narrowly: a yes/no "is/are X open" that ends there
+        // or continues with a time ("on Sundays", "at 9", "24 hours",
+        // "today", "to the public"), or a what-time / how-late / until-when
+        // question about opening ("When is Safeway open?" only when the
+        // question ends there). Bare "is … open" or "when … open" also
+        // matched "Is the universe open or closed?", "When do tulips open?"
+        // and "Is the US Open played on clay?".
+        let days = "monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekends?|weekdays?|holidays?|christmas|easter|thanksgiving|new year"
+        let timeTail = #"(?:\s+(?:on|at|until|till|after|before|late|early|now|today|tonight|tomorrow|this\s+\w+|24\s*(?:hours|\/\s*7)|all\s+night|to\s+the\s+public|"# + days + #")\b.*)?"#
+        return question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s+(?:the\s+)?[\w'’&.\- ]+?\s+open"# + timeTail + #"\s*[?.!]*\s*$|^\s*when\s+(?:is|are)\s+(?:the\s+)?[\w&.\- ]+?\s+open\s*[?.!]*\s*$|\b(?:what time|how late|how early|until when|till when)\b.*\bopen(?:s|ing)?\b"#,
                        options: .regularExpression) != nil
     }
 

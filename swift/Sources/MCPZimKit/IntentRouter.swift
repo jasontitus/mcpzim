@@ -389,6 +389,11 @@ public enum IntentRouter {
             if category == nil {
                 let lead = rawKind.split(separator: " ").first.map(String.init) ?? ""
                 if rawKind.isEmpty || Self.nearbyQuestionLeads.contains(lead) { return nil }
+                // A question wrapper ("what about the weather", "where is my
+                // car") is only stripped for a recognised category; otherwise
+                // the remainder is not a place kind.
+                if m[0].range(of: #"^(?:where\s+(?:is|are)|(?:what|how)\s+about)\s"#,
+                              options: .regularExpression) != nil { return nil }
             }
             guard let here = currentLocation else { return nil }
             let kind = category ?? singularize(rawKind)
@@ -419,8 +424,11 @@ public enum IntentRouter {
             { return m[0] }
             // A bare trailing "around" only with an existential lead ("are
             // there any pharmacies around?"); "turn around" is no search.
+            // …and only for a recognised category: "are there any bears
+            // around", "is there anyone around" are not map searches.
             if let m = match(lower, pattern:
-                #"^(?:is\s+there\s+(?:(?:a|an|any|some)\s+)?|are\s+there\s+(?:(?:any|some)\s+)?)(.+?)\s+around$"#)
+                #"^(?:is\s+there\s+(?:(?:a|an|any|some)\s+)?|are\s+there\s+(?:(?:any|some)\s+)?)(.+?)\s+around$"#),
+               placeCategoryFollowup(m[0]) != nil || isAnythingNearbyShape(m[0])
             { return m[0] }
             return nil
         }()
@@ -430,7 +438,9 @@ public enum IntentRouter {
             // "there" bound to that place.
             if currentLocation == nil,
                lower.range(of: #"\b(?:is|are)\s+there\b"#, options: .regularExpression) != nil,
-               let place = focus?.mostRecent(kind: .place),
+               // Only the place the conversation is about right now — not
+               // an older place left in focus under a newer topic.
+               let place = focus?.primaryEntity, place.kind == .place,
                let lat = place.lat, let lon = place.lon {
                 return Self.nearbyStoriesIntent((lat: lat, lon: lon))
             }
@@ -492,7 +502,7 @@ public enum IntentRouter {
                 }
                 guard lower.range(of: #"\b(?:is|are)\s+there\b"#, options: .regularExpression) != nil,
                       placeCategoryFollowup(gpsKind) != nil,
-                      let place = focus?.mostRecent(kind: .place),
+                      let place = focus?.primaryEntity, place.kind == .place,
                       let lat = place.lat, let lon = place.lon
                 else { return nil }
                 return DirectIntent(toolName: "near_places", args: [
@@ -2741,10 +2751,12 @@ public enum IntentRouter {
         }
         let target = (fullResult["target"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? "It"
-        // Round metres to 10 m below 950 m so 999.6 m doesn't read
-        // "1000 m"; whole kilometres past 100 km.
+        // Round metres to 10 m below 995 m (999.6 m reads "1.0 km", not
+        // "1000 m"); whole kilometres past 100 km.
         let distance: String
-        if meters < 950 {
+        if meters < 10 {
+            distance = "less than 10 m"
+        } else if meters < 995 {
             distance = "\(Int((meters / 10).rounded()) * 10) m"
         } else if meters < 100_000 {
             distance = String(format: "%.1f km", meters / 1000)
