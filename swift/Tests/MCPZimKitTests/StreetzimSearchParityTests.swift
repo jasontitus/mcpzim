@@ -148,7 +148,14 @@ final class StreetzimSearchParityTests: XCTestCase {
             for (path, text) in D.fixtures[fixture]! where path != "search-data/manifest.json"
                 && path.hasPrefix("search-data/") {
                 for rec in try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]]) {
-                    records["\(rec["n"] as? String ?? "")|\(rec["t"] as? String ?? "")|\(rec["a"] ?? "")|\(rec["o"] ?? "")"] = rec
+                    // Format coordinates as Double, like the expected
+                    // results: JSON 1.0 arrives as an NSNumber that prints
+                    // "1", which never matched "1.0" (whole-degree records
+                    // such as the "Zeta" admin rows were never found).
+                    func coord(_ value: Any?) -> String {
+                        (value as? NSNumber).map { "\($0.doubleValue)" } ?? ""
+                    }
+                    records["\(rec["n"] as? String ?? "")|\(rec["t"] as? String ?? "")|\(coord(rec["a"]))|\(coord(rec["o"]))"] = rec
                 }
             }
             for q in queries {
