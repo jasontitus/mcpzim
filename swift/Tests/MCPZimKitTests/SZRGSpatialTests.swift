@@ -163,6 +163,45 @@ final class SZRGSpatialTests: XCTestCase {
         XCTAssertEqual(idx.cellForNode(0), 0, "floor semantics must bucket -0.5° into cell -1")
     }
 
+    func testParseIndexRejectsHostileCellScale() {
+        // cellForNode narrows lat*scale/1e7 to Int32; a huge scale used to
+        // trap there on the first route request instead of failing the parse.
+        for scale: Int32 in [0, -1, 2_000_000_000] {
+            let data = packIndex(
+                nodes: [(374_000_000, -1_221_000_000)],
+                cellEntries: [(lat: 0, lon: 0, nodes: 1, edges: 0, geoms: 0)],
+                names: [""], cellScale: scale)
+            XCTAssertThrowsError(try SZCIIndex.parse(data), "cellScale \(scale) accepted")
+        }
+    }
+
+    func testSpatialNearestNodeScalesLongitudeByLatitude() throws {
+        // At 60°N a degree of longitude is half a degree of latitude on the
+        // ground. Node 0 is 100 m north; node 1 is ~59 m east. Unscaled e7
+        // distance picked node 0.
+        let lat = 60.0, lon = 10.0
+        let northE7 = Int32(((lat + 100.0 / 111_195) * 1e7).rounded())
+        let eastE7 = Int32(((lon + 0.00106) * 1e7).rounded())
+        let data = packIndex(
+            nodes: [(northE7, Int32(lon * 1e7)), (Int32(lat * 1e7), eastE7)],
+            cellEntries: [(lat: 60, lon: 10, nodes: 2, edges: 0, geoms: 0)],
+            names: [""])
+        let idx = try SZCIIndex.parse(data)
+        XCTAssertLessThan(haversineMeters(lat, lon, lat, lon + 0.00106), 100)
+        XCTAssertEqual(nearestNodeSpatial(index: idx, lat: lat, lon: lon), 1)
+    }
+
+    func testSpatialNearestNodeWrapsTheAntimeridian() throws {
+        // 179.9999 and -179.9995 are ~60 m apart; 179.95 is ~5 km away.
+        let data = packIndex(
+            nodes: [(-168_000_000, 1_799_500_000), (-168_000_000, -1_799_995_000)],
+            cellEntries: [(lat: -17, lon: 179, nodes: 1, edges: 0, geoms: 0),
+                          (lat: -17, lon: -180, nodes: 1, edges: 0, geoms: 0)],
+            names: [""])
+        let idx = try SZCIIndex.parse(data)
+        XCTAssertEqual(nearestNodeSpatial(index: idx, lat: -16.8, lon: 179.9999), 1)
+    }
+
     // MARK: - Cell parser
 
     func testParseCellHeaderAndFields() throws {

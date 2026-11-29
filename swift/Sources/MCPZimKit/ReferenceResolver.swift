@@ -168,7 +168,11 @@ public enum ReferenceResolver {
         let wordCount = words.count
 
         let opener = continuationOpeners.first { startsWithWord(lower, $0) }
-        let hasPronoun = words.contains { singularPronouns.contains($0) }
+        // A relative "that" ("the bridge THAT collapsed in Baltimore") opens
+        // a clause about the turn's own subject; it is not an anaphor.
+        let hasPronoun = words.indices.contains {
+            singularPronouns.contains(words[$0]) && !isRelativeThat(words, at: $0)
+        }
         let isShort = wordCount > 0 && wordCount <= 6
         // A turn is a continuation if it's a short opener, carries a pronoun,
         // names a list slot, or is a subjectless elliptical question.
@@ -205,7 +209,14 @@ public enum ReferenceResolver {
         // (real capture 2026-07-02 — it fell through to the pinned
         // discussion and re-answered from the WRONG article). A unique
         // stemmed content-word match against an item's name binds it.
-        if !focus.lastList.isEmpty {
+        //
+        // Name and descriptive picks (1b, 2) only apply while the list is
+        // still the thing in hand. Unlike an ordinal ("the third one"), a
+        // bare noun ("tell me about the chapel") is an ordinary topic
+        // request once the conversation has moved on: two turns after
+        // "churches near me", it must not reopen King's Chapel.
+        let listInHand = focus.listIsInHand
+        if listInHand {
             if let pick = namePick(words: words, focus: focus) {
                 return ResolvedReference(
                     binding: pick,
@@ -218,7 +229,7 @@ public enum ReferenceResolver {
         // ---- 2. Descriptive selector ("the older one", "the church") ------
         // Match "the <noun>" anywhere in the turn, so "tell me about the
         // cathedral" works, not just turns that literally start with "the".
-        if words.contains("the"), !focus.lastList.isEmpty {
+        if words.contains("the"), listInHand {
             let matches = descriptiveMatches(words, focus: focus)
             if matches.count == 1 {
                 return ResolvedReference(
@@ -243,11 +254,27 @@ public enum ReferenceResolver {
         // from/around it. Gated on a locational cue so "are we there yet?"
         // doesn't bind. ("here" is deictic — left to the GPS-based what_is_here
         // / near-me paths.)
-        if words.contains("there") {
+        // Existential "is there a coffee shop nearby?" / "are there any
+        // pharmacies around?" asks about the user's surroundings; it is not
+        // the locative "there". Only a turn with a SECOND "there" ("is there
+        // a cafe near there?") still points at the remembered place.
+        let thereCount = words.filter { $0 == "there" }.count
+        let existentialThere = thereCount == 1 && firstMatch(lower, pattern:
+            #"\b((?:is|are|was|were|will)\s+there|there\s+(?:is|are|was|were))\b"#) != nil
+        if words.contains("there"), !existentialThere {
             let locational = ["near", "around", "nearby", "close", "how far",
                               "distance", "how long", "walk", "drive",
-                              "directions", "route", "get to"]
+                              "directions", "route", "get to", "get there",
+                              "take me there", "navigate there"]
+            // "Take me there" / "how do I get there" mean the subject in
+            // hand. When that subject is a topic read after an older place
+            // (the Eiffel Tower article after a Starbucks search), routing to
+            // the older place is the wrong trip — leave the turn to the model.
+            let travelCue = ["get there", "take me there", "navigate there"]
+                .contains(where: { lower.contains($0) })
+            let topicInHand = focus.primaryEntity.map { $0.kind != .place } ?? false
             if locational.contains(where: { lower.contains($0) }),
+               !(travelCue && topicInHand),
                let place = focus.mostRecent(kind: .place) {
                 return ResolvedReference(
                     binding: .entity(place),
@@ -262,6 +289,10 @@ public enum ReferenceResolver {
         // a content-word hit on a unique thread label binds to that thread.
         // (With a list present, selectors mean list items — handled above; a
         // populated list also makes article-style drift threads unlikely.)
+        // Gated on NO list at all, not merely no list in hand: most walking
+        // sessions start with a places search, and enabling thread matching
+        // two turns after it let "tell me about napoleon" hijack to the
+        // "Napoleon III" thread.
         if focus.lastList.isEmpty, !focus.openThreads.isEmpty,
            let t = matchOpenThread(words: words, focus: focus) {
             return ResolvedReference(
@@ -306,8 +337,11 @@ public enum ReferenceResolver {
 
         // ---- 4. Subjectless elliptical question → primary entity ----------
         // "why?", "how old?", "and?" carry no subject of their own. If we have
-        // an active entity and the turn is short, bind it.
-        if isShort, let primary = focus.primaryEntity {
+        // an active entity and the turn is short, bind it. Small talk
+        // addressed to the assistant ("who are you?", "what can you do?")
+        // is not an elliptical question about the subject.
+        if isShort, let primary = focus.primaryEntity,
+           !addressesAssistant(lower) {
             let isElliptical = ellipticalStems.contains { startsWithWord(lower, $0) }
                 || opener != nil
             // Guard: a short turn that introduces its OWN proper subject
@@ -645,6 +679,7 @@ public enum ReferenceResolver {
         words: [String], focus: ConversationFocus
     ) -> DiscoveryThread? {
         var toks = words
+        let hasSelectorThe = toks.contains("the")
         if let i = toks.firstIndex(of: "the") { toks = Array(toks[(i + 1)...]) }
         if toks.last == "one" || toks.last == "ones" { toks.removeLast() }
         let functional: Set<String> = stopwords
@@ -655,8 +690,26 @@ public enum ReferenceResolver {
                     "yes", "sure", "please", "hear", "want", "let's", "lets"])
         let content = toks.filter { !functional.contains($0) && $0.count >= 3 }
         guard !content.isEmpty else { return nil }
+        func tokens(_ s: String) -> [String] {
+            s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+                .map(String.init)
+        }
+        // Whole tokens, with a plural either way ("war"/"wars"): a substring
+        // test let "paris" match inside unrelated words.
+        func hasToken(_ word: String, in hay: [String]) -> Bool {
+            hay.contains { $0 == word || $0 == word + "s" || word == $0 + "s" }
+        }
         let matches = focus.openThreads.filter { thread in
-            let hay = (thread.label + " " + (thread.note ?? "")).lowercased()
+            let labelTokens = tokens(thread.label)
+            let hay = labelTokens + tokens(thread.note ?? "")
+            // A bare name that is only the start of a longer label is a
+            // fresh topic, not a pick: "tell me about napoleon" means
+            // Napoleon, not the offered "Napoleon III"; "paris" is not
+            // "Paris Commune". A selector ("the war") still picks.
+            if !hasSelectorThe, content.count == 1,
+               labelTokens.first == content[0], labelTokens.count > 1 {
+                return false
+            }
             // EVERY content word must appear in the label/gloss — a
             // single shared token must not hijack an explicit query.
             // Real capture 2026-07-02: "Tell me about Donald Trump"
@@ -664,7 +717,7 @@ public enum ReferenceResolver {
             // the word "trump" alone and answered about the company.
             // "the war" ⊆ "War of 1812" still matches; "donald trump"
             // ⊄ "The Trump Organization" no longer does.
-            return content.allSatisfy { hay.contains($0) }
+            return content.allSatisfy { hasToken($0, in: hay) }
         }
         return matches.count == 1 ? matches[0] : nil
     }
@@ -770,6 +823,39 @@ public enum ReferenceResolver {
         return false
     }
 
+    /// "the bridge THAT collapsed", "the scientist THAT discovered
+    /// penicillin": a determiner-led noun phrase, then "that", then more
+    /// words. Keeps the demonstrative readings — "who built that", "tell me
+    /// about that bridge", "the name of that river".
+    /// Only determiner + head noun + "that" counts ("the bridge that…"): a
+    /// determiner anywhere further back also caught the demonstrative in
+    /// "the story behind that building" and "did the romans build that wall".
+    private static func isRelativeThat(_ words: [String], at i: Int) -> Bool {
+        guard words[i] == "that", i >= 2, i + 1 < words.count else { return false }
+        // Right after a preposition or a verb, "that" is a demonstrative:
+        // "the story behind that building", "did the romans build that wall".
+        if Self.demonstrativeLeads.contains(words[i - 1]) { return false }
+        // Otherwise a determiner shortly before ("the scottish scientist
+        // that discovered…", "a big war that started…") marks a relative
+        // clause about the user's own subject.
+        return words[max(0, i - 4)..<(i - 1)].contains { ["the", "a", "an"].contains($0) }
+    }
+
+    private static let demonstrativeLeads: Set<String> = [
+        "of", "about", "in", "on", "at", "to", "for", "with", "from", "by", "behind",
+        "inside", "near", "under", "over", "into", "through", "across", "around", "beside",
+        "is", "was", "did", "does", "do", "build", "built", "take", "took", "see", "saw",
+        "visit", "visited", "destroy", "destroyed", "paint", "painted", "find", "found",
+        "design", "designed", "own", "owned", "conquer", "conquered", "capture", "captured",
+        "abandon", "abandoned", "name", "named", "make", "made", "write", "wrote", "like",
+    ]
+
+    /// Small talk addressed to the assistant rather than about the subject.
+    private static func addressesAssistant(_ lower: String) -> Bool {
+        firstMatch(lower, pattern:
+            #"^((?:who|what)\s+are\s+you|how\s+are\s+you|what\s+can\s+you\s+do|what(?:'s|\s+is)\s+your\s+name|who\s+(?:made|built|created|trained)\s+you|are\s+you)\b"#) != nil
+    }
+
     private static func startsWithWord(_ text: String, _ phrase: String) -> Bool {
         if text == phrase { return true }
         return text.hasPrefix(phrase + " ")
@@ -785,8 +871,11 @@ public enum ReferenceResolver {
         if selectors.contains(normalized) { return true }
 
         let wrappers = [
-            "tell me about", "what about", "how about", "show me",
-            "pick", "choose", "open", "directions to",
+            "tell me about", "tell me more about", "more about", "what about",
+            "how about", "show me", "pick", "choose", "open", "read",
+            "and", "directions to", "take me to", "navigate to", "route to",
+            "get me to", "how do i get to", "how far is", "how far away is",
+            "where is", "where's",
         ]
         return wrappers.contains { wrapper in
             selectors.contains { normalized == "\(wrapper) \($0)" }

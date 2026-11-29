@@ -16,7 +16,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VENV_PY="${VENV_PY:-$HOME/mcpzim-ft/.venv/bin/python}"
-EVAL_PY="${EVAL_PY:-$HERE/eval.py}"
+# eval.py lives in tools/llama-smoke, not here; a missing file used to turn
+# every cell into "no RESULT line" and still exit 0 with "0/N passed".
+EVAL_PY="${EVAL_PY:-$HERE/../llama-smoke/eval.py}"
+[[ -f "$EVAL_PY" ]] || { echo "eval.py not found: $EVAL_PY (set EVAL_PY)" >&2; exit 2; }
 FT_ROOT="${FT_ROOT:-$HOME/mcpzim-ft}"
 OUT_DIR="${OUT_DIR:-$HERE/eval-results}"
 mkdir -p "$OUT_DIR"

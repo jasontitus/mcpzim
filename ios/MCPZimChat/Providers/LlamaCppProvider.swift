@@ -532,6 +532,9 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
         if let zimError = error as? ZimDownloadError {
             return zimError.localizedDescription
         }
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+            return "Model download cancelled."
+        }
         return "Model download failed: \(error.localizedDescription). Check your connection and retry."
     }
 
@@ -1305,7 +1308,12 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
         // Reused detokenise scratch — allocating a fresh 64-byte buffer
         // (plus a mapped array) per token was pure churn on the hottest
         // loop.
-        var pieceBuf = [UInt8](repeating: 0, count: 64)
+        var pieceBuf = [UInt8](repeating: 0, count: 256)
+        // Bytes of a UTF-8 character split across tokens (byte-fallback
+        // tokens, BPE-split emoji/CJK). Decoding each piece alone turned
+        // them into U+FFFD — including inside tool-call JSON, so a query
+        // for a non-ASCII title or place missed.
+        var pendingPieceBytes: [UInt8] = []
         while newTokens < maxTokens {
             if generationIsCancelled(generationID) { throw CancellationError() }
             let id = llama_sampler_sample(sp, ctx, -1)
@@ -1315,19 +1323,27 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
             }
             sampledTokens += 1
             // Detokenise the piece — llama.cpp returns raw bytes; callers
-            // expect UTF-8 strings. Occasional partial multi-byte chars
-            // are fine; they round-trip on the next chunk.
-            let n = pieceBuf.withUnsafeMutableBufferPointer { buf in
-                buf.baseAddress!.withMemoryRebound(
-                    to: CChar.self, capacity: buf.count
-                ) { p in
-                    llama_token_to_piece(
-                        vocab, id, p, Int32(buf.count),
-                        /*lstrip*/ 0, /*special*/ false)
+            // expect UTF-8 strings. A negative return is the size the piece
+            // needs; grow once and retry instead of dropping the piece.
+            func detokenize() -> Int32 {
+                pieceBuf.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress!.withMemoryRebound(
+                        to: CChar.self, capacity: buf.count
+                    ) { p in
+                        llama_token_to_piece(
+                            vocab, id, p, Int32(buf.count),
+                            /*lstrip*/ 0, /*special*/ false)
+                    }
                 }
             }
-            if n > 0 {
-                let piece = String(decoding: pieceBuf[0..<Int(n)], as: UTF8.self)
+            var n = detokenize()
+            if n < 0 {
+                pieceBuf = [UInt8](repeating: 0, count: Int(-n))
+                n = detokenize()
+            }
+            if n > 0 { pendingPieceBytes.append(contentsOf: pieceBuf[0..<Int(n)]) }
+            let piece = Self.takeCompleteUTF8(&pendingPieceBytes)
+            if !piece.isEmpty {
                 if maxStopLen > 0 {
                     stopTail += piece
                     if stopTail.count > stopTailCap * 2 {
@@ -1685,9 +1701,45 @@ public final class LlamaCppProvider: ModelProvider, @unchecked Sendable {
     }
 }
 
-private enum LlamaCppError: Error {
+extension LlamaCppProvider {
+    /// Decode and remove the longest prefix of `bytes` that ends on a UTF-8
+    /// character boundary, keeping an unfinished trailing sequence (at most
+    /// 3 bytes) for the next token. Invalid bytes still decode as U+FFFD.
+    static func takeCompleteUTF8(_ bytes: inout [UInt8]) -> String {
+        guard !bytes.isEmpty else { return "" }
+        var keep = 0
+        var seen = 0
+        var i = bytes.count - 1
+        while i >= 0, seen < 4 {
+            let b = bytes[i]
+            seen += 1
+            if (b & 0xC0) != 0x80 {                 // lead byte or ASCII
+                let need = b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1))
+                if need > seen { keep = seen }      // sequence not finished yet
+                break
+            }
+            i -= 1
+        }
+        let cut = bytes.count - keep
+        let text = String(decoding: bytes[0..<cut], as: UTF8.self)
+        bytes.removeFirst(cut)
+        return text
+    }
+}
+
+private enum LlamaCppError: Error, CustomStringConvertible, LocalizedError {
     case notLoaded
     case custom(String)
+
+    // Every surface renders these with String(describing:) or
+    // localizedDescription; without this the user read `custom("…")`.
+    var description: String {
+        switch self {
+        case .notLoaded: return "The model is not loaded yet."
+        case .custom(let message): return message
+        }
+    }
+    var errorDescription: String? { description }
 }
 
 #else

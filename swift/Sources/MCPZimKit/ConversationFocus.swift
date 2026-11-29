@@ -77,6 +77,38 @@ public struct FocusEntity: Equatable, Sendable, Hashable {
     public var matchKey: String {
         name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Whether two display names denote the same entity, tolerating the
+    /// variants the host stores: an article title with a disambiguator
+    /// ("King's Chapel (Boston)") or a geocoder name with an address tail
+    /// ("Old South Meeting House, Washington Street"). Exact after that
+    /// normalisation — "World War I" is not "World War II".
+    public static func sameEntityName(_ a: String, _ b: String) -> Bool {
+        func core(_ s: String) -> String {
+            var t = s.lowercased()
+            if let paren = t.range(of: #"\s*\([^)]*\)\s*$"#, options: .regularExpression) {
+                t.removeSubrange(paren)
+            }
+            if let comma = t.firstIndex(of: ",") { t = String(t[..<comma]) }
+            t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("the ") { t = String(t.dropFirst(4)) }
+            return t
+        }
+        let ca = core(a), cb = core(b)
+        guard !ca.isEmpty, ca == cb else { return false }
+        // A disambiguator on only one side ("King's Chapel" vs "King's
+        // Chapel (Boston)") is the same entity; two DIFFERENT disambiguators
+        // ("Mercury (planet)" / "Mercury (element)", "Springfield, Illinois"
+        // / "Springfield, Massachusetts") are not.
+        func suffix(_ s: String) -> String {
+            let full = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let bare = full.hasPrefix("the ") ? String(full.dropFirst(4)) : full
+            return String(bare.dropFirst(min(bare.count, ca.count)))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ,()"))
+        }
+        let sa = suffix(a), sb = suffix(b)
+        return sa.isEmpty || sb.isEmpty || sa == sb
+    }
 }
 
 /// A vetted "where you could go next" candidate. Always grounded in a real
@@ -262,6 +294,21 @@ public struct ConversationFocus: Equatable, Sendable {
     /// The subject a bare "it"/"that"/elliptical follow-up resolves to.
     public var primaryEntity: FocusEntity? { entities.first }
 
+    /// Turn on which `lastList` was last replaced.
+    public private(set) var lastListTurn: Int = 0
+
+    /// Whether the last list is still what the user is looking at: shown on
+    /// this turn or the previous one, or still holding the current primary
+    /// entity (the user picked from it and kept going). Ordinal picks ("the
+    /// third one") use the list regardless; this gates the looser name and
+    /// noun matches, which otherwise hijack fresh topics many turns later.
+    public var listIsInHand: Bool {
+        guard !lastList.isEmpty else { return false }
+        if turn - lastListTurn <= 1 { return true }
+        guard let primary = primaryEntity?.name else { return false }
+        return lastList.contains { FocusEntity.sameEntityName($0.name, primary) }
+    }
+
     /// Most-recent entity of a given kind (e.g. the active place even if a
     /// topic was discussed more recently).
     public func mostRecent(kind: FocusEntity.Kind) -> FocusEntity? {
@@ -282,6 +329,7 @@ public struct ConversationFocus: Equatable, Sendable {
         entities = []
         lastList = []
         lastListKind = .listing
+        lastListTurn = 0
         openThreads = []
         turn = 0
         topicDiscoveryOffsets = [:]
@@ -316,6 +364,7 @@ public struct ConversationFocus: Equatable, Sendable {
     ) {
         lastList = items
         lastListKind = kind
+        lastListTurn = turn
         if let head = items.first { remember(head) }
     }
 

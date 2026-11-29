@@ -41,9 +41,13 @@ class AgentTools(
         val conn = URL(server).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.setRequestProperty("Content-Type", "application/json")
+        // Required: the server answers 406 to Java's default `Accept: */*`.
+        conn.setRequestProperty("Accept", "application/json")
         conn.doOutput = true
         conn.outputStream.use { it.write(payload.toByteArray()) }
         val body = conn.inputStream.bufferedReader().readText()
+        // JSON-RPC envelope; the tool's JSON result is the text of
+        // result.content[0] (errors arrive as result.isError = true).
         return Json.parseToJsonElement(body).jsonObject.toMap()
     }
 }

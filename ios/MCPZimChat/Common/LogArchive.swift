@@ -43,6 +43,13 @@ public final class LogArchive: @unchecked Sendable {
             try? FileManager.default.createDirectory(
                 at: dir, withIntermediateDirectories: true
             )
+            // Session logs hold the user's questions and GPS fixes. Keep them
+            // out of iCloud/Finder backups so they never leave the device
+            // that way (the folder flag covers every file inside it).
+            var backupValues = URLResourceValues()
+            backupValues.isExcludedFromBackup = true
+            var logsDir = dir
+            try? logsDir.setResourceValues(backupValues)
 
             let df = DateFormatter()
             df.locale = Locale(identifier: "en_US_POSIX")

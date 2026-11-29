@@ -133,7 +133,11 @@ struct HeroMediaView: View {
         }).value
         else { return nil }
 
-        let base = "zim://\(zim)/"
+        // Percent-encode the archive name: collision-renamed imports
+        // ("… 2.zim") have a space, and `URL(string:)` then fails, leaving a
+        // blank media box (same fix as the route and places views).
+        let encodedZim = zim.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? zim
+        let base = "zim://\(encodedZim)/"
         let absolute: String
         if src.hasPrefix("zim://") {
             absolute = src
@@ -288,7 +292,10 @@ private func makeMediaWebView(spec: HeroMediaView.Spec, session: ChatSession) ->
     let html = mediaHTML(spec: spec)
     // Base URL matters so relative refs inside the HTML resolve
     // against the ZIM, not about:blank.
-    let base = URL(string: "zim://\(spec.zimName)/")
+    // Encoded like `absolute` above: a name with a space ("… 2.zim")
+    // otherwise makes URL(string:) nil and drops the base.
+    let encodedZim = spec.zimName.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? spec.zimName
+    let base = URL(string: "zim://\(encodedZim)/")
     webView.loadHTMLString(html, baseURL: base)
     return webView
 }

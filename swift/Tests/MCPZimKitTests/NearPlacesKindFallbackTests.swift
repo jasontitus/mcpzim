@@ -70,7 +70,9 @@ final class NearPlacesKindFallbackTests: XCTestCase {
             ("drugstore", ["health"]), ("chemist", ["health"]),
             ("er", ["health"]), ("emergency room", ["health"]),
             ("urgent care", ["health"]),
-            ("coffee house", ["cafes"]), ("coffeehouse", ["cafes"]),
+            // "food": streetzim's merged Food & Drink chip (2026-09-16),
+            // what ZIMs built since ship instead of restaurants/cafes.
+            ("coffee house", ["cafes", "food"]), ("coffeehouse", ["cafes", "food"]),
             ("tavern", ["bars"]), ("boozer", ["bars"]),
             ("inn", ["hotels"]), ("bnb", ["hotels"]),
             ("bed and breakfast", ["hotels"]),
@@ -91,10 +93,13 @@ final class NearPlacesKindFallbackTests: XCTestCase {
     }
 
     func testExistingChipTermsUnchanged() {
-        XCTAssertEqual(DefaultZimService.chipsFor("restaurant"), ["restaurants"])
-        XCTAssertEqual(DefaultZimService.chipsFor("coffee shop"), ["cafes"])
+        // Restaurants and cafés also name streetzim's merged "food" chip
+        // (cloud/chip_rules.py since 2026-09-16); nearPlaces reads
+        // whichever of the two a ZIM declares.
+        XCTAssertEqual(DefaultZimService.chipsFor("restaurant"), ["restaurants", "food"])
+        XCTAssertEqual(DefaultZimService.chipsFor("coffee shop"), ["cafes", "food"])
         XCTAssertEqual(DefaultZimService.chipsFor("gas station"), ["fuel"])
-        XCTAssertEqual(DefaultZimService.chipsFor("ice cream"), ["restaurants", "cafes"])
+        XCTAssertEqual(DefaultZimService.chipsFor("ice cream"), ["restaurants", "cafes", "food"])
         XCTAssertEqual(DefaultZimService.chipsFor("go cart place"), [],
                        "unpredictable phrasings stay unmapped — the name-search "
                            + "fallback owns them, not a guessy synonym")

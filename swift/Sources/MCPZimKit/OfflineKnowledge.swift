@@ -135,7 +135,11 @@ public struct OfflineKnowledge: Sendable {
             return .article(.init(zim: hit.zim, path: hit.path, title: hit.title))
         }
         try Task.checkCancellation()
-        let hits = try await service.search(query: topic, limit: 8, kind: .wikipedia)
+        // Every article archive, not just Wikipedia: a library holding only
+        // mdwiki must still offer fuzzy matches. Map archives are excluded —
+        // their entries are viewer pages, not articles.
+        let hits = try await service.search(query: topic, limit: 8, kind: nil)
+            .filter { $0.kind == .wikipedia || $0.kind == .mdwiki }
         var seen = Set<String>()
         let candidates = hits.filter {
             !$0.title.lowercased().contains("(disambiguation)") && seen.insert($0.zim + "\n" + $0.path).inserted
@@ -152,7 +156,16 @@ public struct OfflineKnowledge: Sendable {
     }
 
     public static func needsLiveData(_ question: String) -> Bool {
-        question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population)|is .+ open)\b"#,
+        // Opening hours, narrowly: a yes/no "is/are X open" that ends there
+        // or continues with a time ("on Sundays", "at 9", "24 hours",
+        // "today", "to the public"), or a what-time / how-late / until-when
+        // question about opening ("When is Safeway open?" only when the
+        // question ends there). Bare "is … open" or "when … open" also
+        // matched "Is the universe open or closed?", "When do tulips open?"
+        // and "Is the US Open played on clay?".
+        let days = "monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekends?|weekdays?|holidays?|christmas|easter|thanksgiving|new year"
+        let timeTail = #"(?:\s+(?:on|at|until|till|after|before|late|early|now|today|tonight|tomorrow|this\s+\w+|24\s*(?:hours|\/\s*7)|all\s+night|to\s+the\s+public|"# + days + #")\b.*)?"#
+        return question.range(of: #"(?i)\b(?:right now|currently|latest|today|tonight|live traffic|open now|current (?:hours|price|weather|population))\b|^\s*(?:is|are)\s+(?:the\s+)?[\w'’&.\- ]+?\s+open"# + timeTail + #"\s*[?.!]*\s*$|^\s*when\s+(?:is|are)\s+(?:the\s+)?[\w&.\- ]+?\s+open\s*[?.!]*\s*$|\b(?:what time|how late|how early|until when|till when)\b.*\bopen(?:s|ing)?\b"#,
                        options: .regularExpression) != nil
     }
 

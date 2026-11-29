@@ -147,6 +147,21 @@ struct OfflineContentSetupView: View {
                 guard case .success(let urls) = result else { return }
                 Task { await session.addReaders(urls: urls) }
             }
+            // Import/open failures were only ever shown by LibraryView's
+            // alert, so picking a truncated .zim here did nothing visible
+            // (and the alert popped up later, out of context, in Settings).
+            .alert(
+                "Could not add offline content",
+                isPresented: Binding(
+                    get: { session.libraryError != nil },
+                    set: { if !$0 { session.libraryError = nil } }
+                ),
+                presenting: session.libraryError
+            ) { _ in
+                Button("OK", role: .cancel) { session.libraryError = nil }
+            } message: { message in
+                Text(message)
+            }
         }
     }
 

@@ -1,0 +1,94 @@
+{
+ "case": "antimeridian",
+ "generator": "tests/fixtures/streetzim/generate.py",
+ "num_cells": 3,
+ "num_edges": 12,
+ "num_nodes": 7,
+ "queries": {
+  "across_east": {
+   "mono": {
+    "dist_m": 2152.6000000000004,
+    "nodes": [
+     0,
+     1,
+     2,
+     3,
+     6
+    ],
+    "time_s": 162.51600000000002
+   },
+   "mono_dest": 6,
+   "mono_origin": 0,
+   "query": [
+    -16.8001,
+    179.9905,
+    -16.7951,
+    -179.9951
+   ],
+   "raw_spatial_dest": 2,
+   "raw_spatial_origin": 3,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 2152.6000000000004,
+    "nodes": [
+     3,
+     4,
+     6,
+     0,
+     2
+    ],
+    "time_s": 162.51600000000002
+   },
+   "spatial_dest": 2,
+   "spatial_origin": 3
+  },
+  "across_west": {
+   "mono": {
+    "dist_m": 2152.6000000000004,
+    "nodes": [
+     6,
+     3,
+     2,
+     1,
+     0
+    ],
+    "time_s": 162.51600000000002
+   },
+   "mono_dest": 0,
+   "mono_origin": 6,
+   "query": [
+    -16.7949,
+    -179.9949,
+    -16.8,
+    179.99
+   ],
+   "raw_spatial_dest": 3,
+   "raw_spatial_origin": 2,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 2152.6000000000004,
+    "nodes": [
+     2,
+     0,
+     6,
+     4,
+     3
+    ],
+    "time_s": 162.51600000000002
+   },
+   "spatial_dest": 3,
+   "spatial_origin": 2
+  }
+ },
+ "restrictions": [],
+ "spatial_to_mono": [
+  3,
+  4,
+  6,
+  0,
+  1,
+  5,
+  2
+ ],
+ "streetzim": "203250a"
+}

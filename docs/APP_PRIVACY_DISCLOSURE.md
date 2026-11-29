@@ -29,7 +29,7 @@ Analytics collection is explicitly forced on in
 
 | App Store Connect data type | Collected? | Linked to the user? | Used for tracking? | Purposes to select | Why Zimfo must disclose it |
 | --- | --- | --- | --- | --- | --- |
-| **Location → Coarse Location** | **Yes** | **Yes** | **No** | **Analytics; App Functionality** | Google Analytics derives general geography from masked IP addresses. Firebase Performance Monitoring also uses the request IP to provide country-level performance segmentation. Because Firebase associates events with app-instance, installation, session, or device identifiers, use Apple's conservative **linked** answer. This is distinct from Zimfo's GPS location, which remains on device. |
+| **Location → Coarse Location** | **Yes** | **Yes** | **No** | **Analytics; App Functionality** | Google Analytics derives general geography from masked IP addresses. Firebase Performance Monitoring also uses the request IP to provide country-level performance segmentation. Because Firebase associates events with app-instance, installation, session, or device identifiers, use Apple's conservative **linked** answer. This is distinct from Zimfo's GPS location, which remains on device unless the user turns on the optional debug-log upload (below). |
 | **Identifiers → Device ID** | **Yes** | **Yes** | **No** | **Analytics; App Functionality** | Analytics creates an app-instance ID and, when IDFA is unavailable, collects Apple's vendor identifier (IDFV). Crashlytics and Performance use Crashlytics/Firebase installation IDs to associate reports and compute installation-level metrics. Zimfo has no named account system, does not set an Analytics user ID, does not request ATT, and does not link an advertising SDK, but Apple treats linkage to a device or other identifying details as linked to the user. |
 | **Usage Data → Product Interaction** | **Yes** | **Yes** | **No** | **Analytics** | Analytics automatically records app lifecycle/session interaction. Zimfo also sends categorical `query_started` and `query_completed` events: query class, route/tool category, model ID, ZIM kind/variant/count, duration, response length, and cancellation status. No prompt or article text is sent. Firebase Sessions also records foreground/background timing to group performance events by session. These records are associated with Firebase/app-instance identifiers. |
 | **Diagnostics → Crash Data** | **Yes** | **Yes** | **No** | **App Functionality** | Crashlytics collects crash stack traces, exception/application state, device model, OS, app version, and related crash information so crashes can be fixed. Reports are associated with Crashlytics/Firebase installation identifiers. |
@@ -51,6 +51,29 @@ ID, but that is not enough to justify answering “not linked.” Do not enable
 Google Signals, Analytics user IDs, Google Ads linking, or other
 identity/data-sharing features without re-auditing both “linked” and
 “tracking.”
+
+## Optional debug-log upload (`DiagnosticsUploader`)
+
+Release builds link `FirebaseStorage` and ship the Settings toggle **Share
+debug logs for analysis** (`LibraryView`, outside `#if DEBUG`). It is off by
+default. When the user turns it on, `DiagnosticsUploader.uploadFinishedLogs`
+uploads each finished session log to `debug-logs/<8-char per-install
+tag>/<session>.log` in the project's Firebase Storage bucket (rules:
+`firebase/storage.rules`: anonymous write, no read or list, under 8 MB,
+`text/plain`). A log contains the
+user's questions and the answers, speech transcripts, retrieved article titles
+and passages, archive names, and GPS coordinates. Turning the switch on also
+uploads the earlier session logs still on the device (`LogArchive` keeps up to
+20), because the upload ledger starts empty. The tag is the first 8 characters
+of IDFV, and uploaded logs feed `tools/logpipe`, whose judging step uses a
+third-party AI model.
+
+The public privacy policy describes this switch (`privacy.html#debug-logs`).
+Whether an opt-in, user-initiated upload like this must be declared in App
+Store Connect (Precise Location, Search History, Other User Content, linked or
+not) is an open decision for the account holder: re-check Apple's "optional
+disclosure" criteria before answering the rows below, and do not answer them
+as "not collected" without having made that call.
 
 ## Data types not collected by the release configuration
 

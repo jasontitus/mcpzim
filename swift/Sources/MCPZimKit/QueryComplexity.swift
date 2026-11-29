@@ -30,6 +30,37 @@ public enum QueryComplexity: String, Sendable, Equatable {
     case explanatory
 }
 
+extension QueryComplexity {
+    /// Whether the words before a trailing "nearby" ask for places: an
+    /// existential/"any" search ("is there a…", "are there any…", "any…"),
+    /// a known place category ("pharmacy", "where is a bakery"), or
+    /// "anything / something (interesting)".
+    /// "which galaxies are", "is the andromeda galaxy", "who is": a question
+    /// about a thing, where a trailing "nearby" is not a map search.
+    static func isNonPlaceQuestionSubject(_ subject: String) -> Bool {
+        let s = subject.trimmingCharacters(in: .whitespaces)
+        return s.range(of: #"^(?:which|who|what)\b.*\b(?:is|are|was|were)$|^(?:is|are|was|were)\s+(?:the|it|this|that|he|she|they|we|you)\b|^who\b"#,
+                       options: .regularExpression) != nil
+    }
+
+    static func isPlaceSearchSubject(_ subject: String) -> Bool {
+        let s = subject.trimmingCharacters(in: .whitespaces)
+        guard !s.isEmpty else { return false }
+        let range = { (pattern: String) in
+            s.range(of: pattern, options: .regularExpression) != nil
+        }
+        // "is there parking", "are there any toilets": an existential "there".
+        if range(#"^(?:is|are)\s+there\s+\S"#) { return true }
+        if range(#"^any\b"#) { return true }
+        // "what's close to me" / "what is nearby".
+        if range(#"^what(?:'s|\s+is)$"#) { return true }
+        if range(#"^(?:(?:is|are)\s+there\s+)?(?:anything|something)(?:\s+(?:interesting|fun|cool|notable|to\s+(?:see|do)))?$"#) {
+            return true
+        }
+        return IntentRouter.placeCategoryFollowup(s) != nil
+    }
+}
+
 public extension QueryComplexity {
     static func classify(_ text: String) -> QueryComplexity {
         let lower = text.lowercased()
@@ -57,6 +88,26 @@ public extension QueryComplexity {
         ]
         if navigationalSignals.contains(where: { lower.contains($0) }) {
             return .navigational
+        }
+        // "Is there a coffee shop nearby?" / "pharmacy close by" — the
+        // router answers these from GPS, so they must trigger the location
+        // request. Only a trailing phrase whose subject is a place search
+        // counts: "which galaxies are nearby", "is the Andromeda galaxy
+        // nearby" and "who is close to me" are not map queries, and making
+        // them navigational cost a permission prompt, a GPS wait and, with
+        // no fix, a "no location" reply instead of an answer.
+        let bare = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "?.!"))
+        if bare == "nearby" { return .navigational }
+        for suffix in [" nearby", " near by", " close by", " close to me"]
+            where bare.hasSuffix(suffix) {
+            let subject = String(bare.dropLast(suffix.count))
+            // Anything else ending in "nearby" ("pizza nearby", "find a
+            // pharmacy close to me", "things to do nearby") is a map query;
+            // only a question ABOUT something ("which galaxies are …", "is
+            // the andromeda galaxy …", "who is …") is not.
+            if isPlaceSearchSubject(subject) || !isNonPlaceQuestionSubject(subject) {
+                return .navigational
+            }
         }
 
         // Explanatory signals: multi-step reasoning or multi-entity

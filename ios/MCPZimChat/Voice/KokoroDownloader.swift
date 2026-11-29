@@ -147,6 +147,13 @@ extension KokoroDownloader: URLSessionDownloadDelegate {
         let staging = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("kokoro-dl-\(UUID().uuidString)")
         do {
+            // A captive-portal page or 4xx/5xx body would otherwise be moved
+            // into place as the model, leaving Kokoro "installed" but unable
+            // to initialise until the user deleted it.
+            if let http = downloadTask.response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
             try FileManager.default.moveItem(at: location, to: staging)
             Task { @MainActor [weak self] in
                 self?.currentContinuation?.resume(returning: staging)

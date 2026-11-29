@@ -1582,8 +1582,12 @@ public final class ChatSession {
         // `origin` string at all and no origin_lat/lon, inject the
         // user's coords as the origin string.
         let routingTools: Set<String> = ["route_from_places", "plan_driving_route"]
+        // `from` is an accepted alias for `origin`: a model that named its
+        // start that way must not have it silently replaced by GPS.
         if routingTools.contains(toolName),
-           out["origin"] == nil, out["origin_lat"] == nil, out["origin_lon"] == nil {
+           out["origin"] == nil,
+           ((out["from"] as? String)?.trimmingCharacters(in: .whitespaces).isEmpty ?? true),
+           out["origin_lat"] == nil, out["origin_lon"] == nil {
             out["origin"] = coord
         }
         return out
@@ -1594,6 +1598,19 @@ public final class ChatSession {
         if let i = any as? Int { return Double(i) }
         if let s = any as? String { return Double(s) }
         return nil
+    }
+
+    /// What to say when a location-relative question arrives with no fix.
+    private func missingLocationReply() -> String {
+        #if !canImport(UIKit)
+        // The Mac build never subscribes to location fixes, so "allow it and
+        // ask again" (and the iOS Settings path) could never help there.
+        return "Zimfo's chat on the Mac can't use your location. Name the place instead (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+        #else
+        return LocationFetcher.isAuthorizationDenied
+            ? "I need your location for that, but location access is turned off for Zimfo. Turn it on in the Settings app under Privacy & Security → Location Services, or name the place (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+            : "I don't have a location fix yet. If you were just asked for location access, allow it and ask again — or name the place (for example “cafes in Palo Alto” or “directions from Palo Alto to San Jose”)."
+        #endif
     }
 
     /// Block the caller for up to `maxWait` seconds to let an
@@ -2240,6 +2257,7 @@ public final class ChatSession {
         let existingPaths = Set(library.map { $0.url.path })
         let fresh = opened.filter { !existingPaths.contains($0.url.path) }
         library.append(contentsOf: fresh)
+        dropDormantBookmarks(forPaths: Set(fresh.map { $0.url.standardizedFileURL.path }))
         persistBookmarks()
         await rebuildService()
         // New ZIM changes the tool preamble (per-ZIM guidance) so the
@@ -2277,7 +2295,11 @@ public final class ChatSession {
                     isEnabled: !disabled.contains(ArchiveFilePolicy.identity(url, documents: docs))))
             } catch {
                 debug("open failed for \(url.lastPathComponent): \(error)", category: "Library")
-                libraryError = "Could not open \(url.lastPathComponent): \(error)"
+                // Launch restore keeps the bookmark and retries next launch;
+                // an alert there would recur every launch with no way to act.
+                if !restoringBookmarks {
+                    libraryError = "Could not open \(url.lastPathComponent): \(error)"
+                }
             }
         }
         return opened
@@ -2291,6 +2313,17 @@ public final class ChatSession {
     // (macOS) or `URL.bookmarkData()` (iOS).
 
     private static let bookmarksKey = "library.externalBookmarks"
+    /// Bookmarks that could not be resolved or opened this launch (drive
+    /// unplugged, file provider offline). They are written back unchanged so
+    /// one bad launch doesn't drop an external archive forever; `addReaders`
+    /// dedupes by URL if the same file is later added again.
+    /// `path` is the file the bookmark resolved to, when it resolved at all;
+    /// it lets a later add or remove of that same file drop the stale copy
+    /// (otherwise a removed archive came back on the next launch).
+    @ObservationIgnored private var dormantBookmarks: [(blob: Data, path: String?)] = []
+    /// True while launch restore opens bookmarked archives: a failure there
+    /// is retried next launch, so it must not raise an alert every launch.
+    @ObservationIgnored private var restoringBookmarks = false
     private static let selectedModelKey = "chat.selectedModelId"
     private static let articleCapKBKey = "chat.articleCapKB"
 
@@ -2319,8 +2352,10 @@ public final class ChatSession {
             return try? url.bookmarkData()
             #endif
         }
-        UserDefaults.standard.set(blobs, forKey: Self.bookmarksKey)
-        debug("persisted \(blobs.count) external bookmark(s)", category: "Library")
+        UserDefaults.standard.set(blobs + dormantBookmarks.map(\.blob), forKey: Self.bookmarksKey)
+        debug("persisted \(blobs.count) external bookmark(s)"
+              + (dormantBookmarks.isEmpty ? "" : " + \(dormantBookmarks.count) unavailable this launch"),
+              category: "Library")
     }
 
     /// Resolve previously-persisted bookmarks and open them as external
@@ -2329,34 +2364,67 @@ public final class ChatSession {
         guard let blobs = UserDefaults.standard.array(forKey: Self.bookmarksKey) as? [Data],
               !blobs.isEmpty else { return }
         var urls: [URL] = []
+        var resolved: [(url: URL, blob: Data)] = []
+        dormantBookmarks = []
         for blob in blobs {
-            var isStale = false
-            #if os(macOS)
-            let url = try? URL(
-                resolvingBookmarkData: blob,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #else
-            let url = try? URL(
-                resolvingBookmarkData: blob,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #endif
-            if let url {
-                if isStale {
+            if let resolvedBookmark = Self.resolveBookmark(blob) {
+                let url = resolvedBookmark.url
+                if resolvedBookmark.isStale {
                     debug("bookmark stale for \(url.lastPathComponent); will refresh after open", category: "Library")
                 }
                 urls.append(url)
+                resolved.append((url: url, blob: blob))
+            } else {
+                debug("bookmark unresolvable this launch; keeping it for next time", category: "Library")
+                dormantBookmarks.append((blob: blob, path: nil))
             }
         }
         if !urls.isEmpty {
+            restoringBookmarks = true
             await addReaders(
                 urls: urls,
                 invalidatePromptCache: false)
+            restoringBookmarks = false
+        }
+        // addReaders → persistBookmarks() kept only archives that opened;
+        // re-attach bookmarks that resolved but could not be opened.
+        let openedURLs = Set(library.map { $0.url.standardizedFileURL })
+        let unopened = resolved
+            .filter { !openedURLs.contains($0.url.standardizedFileURL) }
+            .map { (blob: $0.blob, path: Optional($0.url.standardizedFileURL.path)) }
+        if !unopened.isEmpty {
+            dormantBookmarks.append(contentsOf: unopened)
+            persistBookmarks()
+        }
+    }
+
+    /// `quiet` is for background re-checks: never mount a volume or show UI
+    /// (an unmounted network share could otherwise stall the main actor).
+    private static func resolveBookmark(_ blob: Data, quiet: Bool = false) -> (url: URL, isStale: Bool)? {
+        var isStale = false
+        var options: URL.BookmarkResolutionOptions = quiet ? [.withoutUI, .withoutMounting] : []
+        #if os(macOS)
+        options.insert(.withSecurityScope)
+        #endif
+        let url = try? URL(
+            resolvingBookmarkData: blob,
+            options: options,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        return url.map { ($0, isStale) }
+    }
+
+    /// Forget dormant bookmarks for `path`: the file was just added again
+    /// (its fresh bookmark replaces the stale one) or deliberately removed.
+    /// A dormant bookmark that never resolved is re-resolved to check.
+    private func dropDormantBookmarks(forPaths paths: Set<String>) {
+        guard !dormantBookmarks.isEmpty, !paths.isEmpty else { return }
+        dormantBookmarks.removeAll { dormant in
+            let path = dormant.path
+                ?? Self.resolveBookmark(dormant.blob, quiet: true)?.url.standardizedFileURL.path
+            guard let path else { return false }
+            return paths.contains(path)
         }
     }
 
@@ -2473,6 +2541,7 @@ public final class ChatSession {
             debug("unlinked external \(entry.url.lastPathComponent)", category: "Library")
         }
         library.remove(at: idx)
+        dropDormantBookmarks(forPaths: [entry.url.standardizedFileURL.path])
         persistBookmarks()
         await rebuildService()
         invalidateSetupCache()
@@ -2774,13 +2843,24 @@ public final class ChatSession {
         }
     }
     public func loadSelectedModel() async {
-        LogArchive.shared.trace("loadSelectedModel: \(selectedModel.displayName) · auto")
-        debug("Loading \(selectedModel.displayName)…", category: "Load")
+        let provider = selectedModel
+        LogArchive.shared.trace("loadSelectedModel: \(provider.displayName) · auto")
+        debug("Loading \(provider.displayName)…", category: "Load")
         do {
-            try await selectedModel.load()
-            debug("Loaded \(selectedModel.displayName)", category: "Load")
+            try await provider.load()
+            // load() can't be cancelled: if the user picked another model while
+            // this one was still downloading, it maps its weights next to the
+            // new selection's when the download lands. Release them.
+            guard provider.id == selectedModel.id else {
+                debug("\(provider.displayName) finished loading after another model was selected — unloading it",
+                      category: "Load")
+                await provider.unload()
+                return
+            }
+            debug("Loaded \(provider.displayName)", category: "Load")
         } catch {
             debug("Load failed: \(error)", category: "Load")
+            guard provider.id == selectedModel.id else { return }
             lastError = String(describing: error)
         }
     }
@@ -2834,6 +2914,10 @@ public final class ChatSession {
         debug("user requested generation stop", category: "Chat")
         selectedModel.cancelGeneration()
         generationTask?.cancel()
+        // A generic turn may be parked in awaitLlamaPromptOptimizationIfNeeded(),
+        // whose `await task.value` ignores cancellation; end that build too or
+        // Stop does nothing until it finishes (up to about a minute).
+        if llamaPromptOptimizationTask != nil { cancelLlamaPromptOptimization() }
     }
 
     /// Classification of the most recent user turn. Set in `send()`
@@ -2952,6 +3036,21 @@ public final class ChatSession {
                 isGenerating = false
                 return
             }
+            // With nothing enabled the router still resolves titles against
+            // an empty library and tells the user to rephrase. Say what is
+            // actually missing. (`service` is nil only in test sessions.)
+            if service != nil, !library.contains(where: \.isEnabled) {
+                let message = library.isEmpty
+                    ? "No offline library is loaded yet. Open Settings (gear icon) → Get offline content to add Wikipedia or a map, then ask again."
+                    : "All your offline files are turned off. Turn one on in Settings (gear icon) → Loaded ZIMs, then ask again."
+                // These one-turn stashes would otherwise outlive the turn
+                // they were meant for (the normal path consumes them below).
+                pendingFactoidPredicate = nil
+                pendingDisambiguation = nil
+                updateAssistant(message)
+                debug(message, category: "Assistant")
+                return
+            }
             // Request location lazily, after voice recognition has finished
             // submitting the turn. General Wikipedia questions never need to
             // see a location sheet; nearest-place/directions questions do.
@@ -2962,7 +3061,14 @@ public final class ChatSession {
             // session (airplane mode, no GPS) — otherwise every
             // navigational turn stalls the full 4 s before prefill
             // (PERFORMANCE_REVIEW.md D7).
-            if complexity == .navigational, currentLocation == nil,
+            // iOS only: the Mac build never subscribes to fixes, so asking for
+            // permission there only produced a prompt and a 4 s wait.
+            #if canImport(UIKit)
+            let canWaitForLocation = true
+            #else
+            let canWaitForLocation = false
+            #endif
+            if canWaitForLocation, complexity == .navigational, currentLocation == nil,
                !LocationFetcher.isAuthorizationDenied,
                !locationFixTimedOut {
                 debug("location needed — requesting permission/fix after transcription",
@@ -2980,6 +3086,38 @@ public final class ChatSession {
                 }
             }
             guard !Task.isCancelled else { return }
+            // A turn that only makes sense relative to the user's position
+            // can't be answered without a fix. Without this it went to the
+            // LLM loop, whose prose is discarded, and ended in "I don't see an
+            // answer to that in the ZIM passages I found".
+            // A trailing "nearby" with a mapped place in focus ("is there a
+            // cafe nearby?" after looking up the Louvre) is still answerable
+            // offline — but only when the router actually anchors the search
+            // on that place; other shapes ("cafes nearby", "anything
+            // interesting nearby") would fall into a loop that can't succeed.
+            let routerAnchorsOnFocus: Bool = {
+                guard focus.mostRecent(kind: .place)?.lat != nil,
+                      let intent = IntentRouter.classify(
+                          text, currentLocation: nil, focus: focus, mode: conversationMode)
+                else { return false }
+                return ["near_places", "nearby_stories"].contains(intent.toolName)
+                    && intent.args["lat"] != nil
+            }()
+            let asksRelativeToUser = text.range(
+                of: #"\b(?:near me|around me|near here|around here|close to me|closest to me|nearest to me|where am i|my location)\b"#,
+                options: [.regularExpression, .caseInsensitive]) != nil
+            let asksNearby = text.range(
+                of: #"\b(?:nearby|near by|close by)\s*[?.!]*\s*$"#,
+                options: [.regularExpression, .caseInsensitive]) != nil
+            if complexity == .navigational, currentLocation == nil,
+               asksRelativeToUser || (asksNearby && !routerAnchorsOnFocus) {
+                pendingFactoidPredicate = nil
+                pendingDisambiguation = nil
+                let message = missingLocationReply()
+                updateAssistant(message)
+                debug(message, category: "Assistant")
+                return
+            }
             let pendingFactoidIntent: DirectIntent? = {
                 guard let predicate = pendingFactoidPredicate else {
                     return nil
@@ -3352,6 +3490,7 @@ public final class ChatSession {
                 messages[idx].modelContext = modelContextForCurrentTurn()
             }
             await awaitLlamaPromptOptimizationIfNeeded()
+            guard !Task.isCancelled else { return }   // the outer defer writes "Stopped."
             await runGenerationLoop()
             // Drift: end the reply by offering 1–3 vetted threads
             // (related wikilinks / nearby places) surfaced from this
@@ -3370,8 +3509,10 @@ public final class ChatSession {
     /// the transcript, and restarts.
     private func runGenerationLoop() async {
         activeQueryTelemetry?.setRoute("llm")
+        // isGenerating is cleared by send()'s outer defer, after the turn's
+        // last await (appendThreadOfferIfUseful). Clearing it here opened a
+        // window in which a second send started while this turn still ran.
         defer {
-            isGenerating = false
             if let idx = messages.indices.last, messages[idx].role == .assistant {
                 messages[idx].finishedAt = Date()
             }
@@ -3578,6 +3719,9 @@ public final class ChatSession {
                     + "Try resetting the conversation or closing any open fullscreen maps.",
                     availableMB, minHeadroomMB
                 )
+                // The alert alone is invisible in hands-free voice mode, which
+                // would otherwise hear nothing and silently re-arm the mic.
+                updateAssistant("I'm too low on memory to answer that right now. Start a new conversation or close any open map, then ask again.")
                 return
             }
 
@@ -3758,11 +3902,18 @@ public final class ChatSession {
                 return
             } catch {
                 debug("generate threw: \(error)", category: "Chat")
-                lastError = String(describing: error)
                 // Never leave a silently EMPTY assistant bubble — the user
                 // has no idea the turn died (real capture 2026-07-02: an
                 // n_ctx overflow threw here and the reply was blank).
-                updateAssistant("I couldn't finish searching the loaded ZIM files. Please try again.")
+                // "Try again" is wrong advice when no model is loaded: the
+                // next step is Settings, not a retry.
+                if !modelState.isReady {
+                    lastError = "\(selectedModel.displayName) isn't loaded. Open Settings to finish its download or choose another model."
+                    updateAssistant("I can't answer that yet because the AI model isn't loaded. Open Settings to finish its download or pick another model, then ask again.")
+                } else {
+                    lastError = String(describing: error)
+                    updateAssistant("I couldn't finish searching the loaded ZIM files. Please try again.")
+                }
                 return
             }
 
@@ -4079,6 +4230,12 @@ public final class ChatSession {
                 text = IntentRouter.synthesizeNearbyStoriesReply(args: item.args, fullResult: item.result)
             case "near_named_place", "near_places", "locate":
                 text = IntentRouter.synthesizePlacesReply(toolName: item.name, args: item.args, fullResult: item.result)
+            case "distance_to":
+                text = IntentRouter.synthesizeDistanceToReply(fullResult: item.result)
+            case "route_status":
+                text = IntentRouter.synthesizeRouteStatusReply(fullResult: item.result)
+            case "what_is_here":
+                text = IntentRouter.synthesizeWhatIsHereReply(fullResult: item.result)
             case "search":
                 let hits = (item.result["hits"] as? [[String: Any]]) ?? []
                 let choices = hits.prefix(6).compactMap { hit -> DiscoveryThread? in
@@ -6177,6 +6334,10 @@ public final class ChatSession {
                     fullResult: fullResult
                 )
                 updateAssistant(synth.isEmpty ? "Location below." : synth)
+            } else if intent.toolName == "distance_to" {
+                updateAssistant(IntentRouter.synthesizeDistanceToReply(fullResult: fullResult))
+            } else if intent.toolName == "route_status" {
+                updateAssistant(IntentRouter.synthesizeRouteStatusReply(fullResult: fullResult))
             } else {
                 updateAssistant("Results below.")
             }
@@ -6247,6 +6408,37 @@ public final class ChatSession {
                     toolName: "article_overview",
                     args: ["title": .string(fallbackTitle)])
                 if await executeDirectIntent(retry) { return true }
+            }
+            // These failures are as deterministic as a geocode miss: no
+            // model retry can conjure a map, a road, or coverage. Falling
+            // through to the LLM loop cost ~25 s and then showed "I don't
+            // see an answer…", since tool-loop prose is discarded.
+            if let zimError = error as? ZimServiceError {
+                var deterministic: String?
+                switch zimError {
+                case .noStreetzim:
+                    deterministic = "I don't have an offline map loaded, so I can't look up places or directions. Add one in Settings → Get offline content."
+                case .noRoute:
+                    deterministic = "I couldn't find a drivable route between those places in the loaded offline map."
+                case .routeOutsideCoverage:
+                    deterministic = zimError.description
+                default:
+                    break
+                }
+                if let deterministic {
+                    updateAssistant(deterministic)
+                    debug(deterministic, category: "Assistant")
+                    return true
+                }
+            }
+            // "my location" is substituted with coordinates only when a fix
+            // exists; without one the geocoder fails on the literal phrase,
+            // and the miss message below would blame the map.
+            if currentLocation == nil, errText.contains("my location") {
+                let message = missingLocationReply()
+                updateAssistant(message)
+                debug(message, category: "Assistant")
+                return true
             }
             if placesAndRouting.contains(intent.toolName), isGeocodeMiss {
                 focus.recordPlaceSearch(toolName: intent.toolName, args: dictArgs,
@@ -6911,7 +7103,10 @@ public final class ChatSession {
                 out["by_category"] = Array(categories.prefix(12))
             }
             return out
-        case "get_article":
+        case "get_article", "get_article_section", "get_article_by_title":
+            // The section tools return a whole section (a headingless
+            // article is one "lead" holding the entire body), and the
+            // untrimmed tool turn is replayed into every later prompt.
             // Gemma 4 E2B has a 32 K-token context — ~96 KB of text — so we
             // can comfortably pass a ~24 KB article (~6 K tokens) and still
             // leave room for the system turn, tool declarations, and reply.

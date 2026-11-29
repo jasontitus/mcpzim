@@ -26,7 +26,17 @@ record:
   failure, because Mac and phone operating points differ.
 - `requires_streetzim`: skip the conversation unless a StreetZIM is supplied.
 
-List or run cases with the headless Mac binary:
+Build the headless Mac binary into the path the commands below (and
+`eval/run_prepared_discussion_ab.sh`) expect:
+
+```sh
+cd ios
+xcodebuild -project MCPZimChat.xcodeproj -scheme MCPZimEvalCLI \
+  -destination 'platform=macOS' -configuration Debug \
+  -derivedDataPath build-eval -skipMacroValidation build
+```
+
+List or run cases with it:
 
 ```sh
 cd ios

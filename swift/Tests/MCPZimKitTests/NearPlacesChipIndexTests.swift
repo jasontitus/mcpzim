@@ -254,6 +254,51 @@ final class NearPlacesChipIndexTests: XCTestCase {
                        "1.1M-record search-data must be skipped, not scanned")
     }
 
+    func testCorruptCoordinatesAreSkippedNotTrapped() async throws {
+        // lon + 360000° wraps to "0 m away" through the bbox and haversine
+        // tests, then trapped narrowing lon * 1e4 to Int32 in summarize.
+        var json = newZimWithChips()
+        json["category-index/chip-restaurants.json"] = """
+        [{"n":"Joe's Diner","t":"poi","s":"restaurant","a":37.4423,"o":-122.1553},
+         {"n":"Corrupt","t":"poi","s":"restaurant","a":37.441,"o":359877.845},
+         {"n":"Also Corrupt","t":"poi","s":"restaurant","a":3600037.441,"o":-122.155}]
+        """
+        let r = try await service(json).nearPlaces(
+            lat: lat, lon: lon, radiusKm: 5, limit: 20,
+            kinds: ["restaurant"], zim: nil, hasWiki: false)
+        XCTAssertEqual(r.results.map { $0.place.name }, ["Joe's Diner"])
+    }
+
+    func testOverflowingManifestCountsDoNotTrap() async throws {
+        var json = newZimWithChips()
+        json["search-data/manifest.json"] = #"{"chunks":{"00":9223372036854775807,"01":1,"02":-5}}"#
+        let r = try await service(json).nearPlaces(
+            lat: lat, lon: lon, radiusKm: 5, limit: 20,
+            kinds: ["atm"], zim: nil, hasWiki: false)
+        XCTAssertEqual(r.results.count, 0)
+    }
+
+    func testSpecificKindOnHugeMapIsReportedAsUnsearchedNotNoneFound() async throws {
+        // A specific kind was actually searched (chips, then the name
+        // fallback); an empty result is "none found", and must not tell the
+        // user to "ask for a specific kind". A generic query still is.
+        var json = newZimWithChips()
+        json["search-data/manifest.json"] = #"{"chunks":{"00":600000,"01":500000}}"#
+        let specific = try await service(json).nearPlaces(
+            lat: lat, lon: lon, radiusKm: 5, limit: 20,
+            kinds: ["atm"], zim: nil, hasWiki: false)
+        // Never read, so not "none found" — but not "ask for a specific
+        // kind" either: the user asked for one.
+        XCTAssertTrue(specific.scanSkipped)
+        let message = MCPToolAdapter.scanSkippedError(specific, kinds: ["atm"])?["error"] as? String
+        XCTAssertEqual(message?.contains("couldn't search this offline map for atm"), true, message ?? "nil")
+        XCTAssertEqual(message?.contains("Ask for a specific kind"), false)
+        let generic = try await service(json).nearPlaces(
+            lat: 10, lon: 10, radiusKm: 1, limit: 20,
+            kinds: nil, zim: nil, hasWiki: false)
+        XCTAssertTrue(generic.scanSkipped)
+    }
+
     func testNewZimPlaceUsesLightCategory() async throws {
         // kinds=["place"] → the manifest's light `place` category (cities),
         // not any chip. Confirms direct-category hits still work alongside

@@ -902,7 +902,19 @@ private final class SessionDelegateShim: NSObject, URLSessionDownloadDelegate {
             let filename = downloadTask.originalRequest?.url?.lastPathComponent
                 ?? URL(string: label?.urlString ?? "")?.lastPathComponent
                 ?? location.lastPathComponent
-            let message = "Couldn't save \(filename): \(error.localizedDescription)"
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
+            // A 404/5xx body is correctly rejected above, but "NSURLErrorDomain
+            // error -1011" tells the user nothing; dated catalog URLs go stale
+            // when the mirror rotates editions, and a refresh fixes that.
+            let isCatalogItem = label?.kind != "model"
+            let message: String
+            if status == 200 || status == 206 {
+                message = "Couldn't save \(filename): \(error.localizedDescription)"
+            } else if (status == 404 || status == 410) && isCatalogItem {
+                message = "The server no longer has \(filename) (HTTP \(status)). Pull down to refresh the catalog, then choose it again."
+            } else {
+                message = "Downloading \(filename) failed (HTTP \(status)). Try again later."
+            }
             Task { @MainActor [weak manager] in
                 manager?.failed(taskID: taskID, label: label, message: message, resumeData: nil)
             }
@@ -926,11 +938,20 @@ private final class SessionDelegateShim: NSObject, URLSessionDownloadDelegate {
                     didCompleteWithError error: Error?) {
         guard let error else { return } // success already handled above
         let nsError = error as NSError
-        if nsError.code == NSURLErrorCancelled { return } // pause/cancel path
+        // The system also cancels background tasks — when the user swipes the
+        // app away, or Background App Refresh is off — and redelivers that on
+        // the next launch with a reason key and usually resume data. Dropping
+        // it with the user's own pause/cancel lost the row and every byte of
+        // a multi-GB transfer. Only those system cancels carry the key.
+        let systemCancelled = nsError.code == NSURLErrorCancelled
+            && nsError.userInfo[NSURLErrorBackgroundTaskCancelledReasonKey] != nil
+        if nsError.code == NSURLErrorCancelled, !systemCancelled { return } // pause/cancel path
         let label = TaskLabel(taskDescription: task.taskDescription)
         let taskID = task.taskIdentifier
         let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        let message = nsError.localizedDescription
+        let message = systemCancelled
+            ? "Interrupted when Zimfo was closed. Choose Retry to continue."
+            : nsError.localizedDescription
         Task { @MainActor [weak manager] in
             manager?.failed(taskID: taskID, label: label, message: message,
                             resumeData: resumeData)

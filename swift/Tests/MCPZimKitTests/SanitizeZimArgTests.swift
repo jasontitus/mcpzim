@@ -27,12 +27,22 @@ final class SanitizeZimArgTests: XCTestCase {
         XCTAssertNil(out["zim"])
     }
 
-    func testEmptyZimArgIsPassThrough() {
-        // Empty string is treated as "not specified" — leave it alone
-        // so the dispatcher sees the same shape it always sees.
-        let args: [String: Any] = ["title": "X", "zim": ""]
+    func testEmptyZimArgIsRemoved() {
+        // An empty pin means "not specified". Passing it through reached
+        // the service's exact-name compare as `zim: ""`, which matched no
+        // archive and reported a false "no article titled …".
+        for empty in ["", "   "] {
+            let args: [String: Any] = ["title": "X", "zim": empty]
+            let out = MCPToolAdapter.sanitizeZim(args, loadedZimNames: ["a.zim"])
+            XCTAssertNil(out["zim"], "zim=\"\(empty)\" should be dropped")
+            XCTAssertEqual(out["title"] as? String, "X")
+        }
+    }
+
+    func testNonStringZimArgIsRemoved() {
+        let args: [String: Any] = ["title": "X", "zim": 3]
         let out = MCPToolAdapter.sanitizeZim(args, loadedZimNames: ["a.zim"])
-        XCTAssertEqual(out["zim"] as? String, "")
+        XCTAssertNil(out["zim"])
     }
 
     func testExactMatchIsPreserved() {
@@ -45,17 +55,26 @@ final class SanitizeZimArgTests: XCTestCase {
                        "wikipedia_en_all_maxi_2025-10.zim")
     }
 
-    func testCaseInsensitiveMatchIsPreserved() {
-        // Models occasionally lowercase ZIM filenames in their
-        // emissions even when the on-disk name has caps. Don't punish
-        // that — match case-insensitively.
+    func testCaseInsensitiveMatchIsCanonicalised() {
+        // Models occasionally change the case of ZIM filenames. Match
+        // case-insensitively, but hand the service the loaded archive's
+        // real name: it compares names exactly, so the model's casing
+        // still failed downstream with "unknown zim".
         let args: [String: Any] = ["zim": "WIKIPEDIA_EN_ALL_MAXI_2025-10.ZIM"]
         let out = MCPToolAdapter.sanitizeZim(
             args, loadedZimNames: ["wikipedia_en_all_maxi_2025-10.zim"]
         )
         XCTAssertEqual(out["zim"] as? String,
-                       "WIKIPEDIA_EN_ALL_MAXI_2025-10.ZIM",
-                       "case-insensitive match should keep the original arg")
+                       "wikipedia_en_all_maxi_2025-10.zim")
+    }
+
+    func testSurroundingWhitespaceIsTrimmed() {
+        let args: [String: Any] = ["zim": " wikipedia_en_all_maxi_2025-10.zim\n"]
+        let out = MCPToolAdapter.sanitizeZim(
+            args, loadedZimNames: ["wikipedia_en_all_maxi_2025-10.zim"]
+        )
+        XCTAssertEqual(out["zim"] as? String,
+                       "wikipedia_en_all_maxi_2025-10.zim")
     }
 
     func testHallucinatedZimIsRemoved() {

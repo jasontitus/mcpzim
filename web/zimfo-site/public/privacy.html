@@ -26,7 +26,7 @@
   <main id="main">
     <header class="page-hero">
       <div class="shell">
-        <p class="eyebrow">Effective July 16, 2026</p>
+        <p class="eyebrow">Effective November 28, 2026</p>
         <h1>Privacy built around local processing.</h1>
         <p class="lede">This policy explains what the Zimfo apps collect, what stays on your device, and the limited diagnostics used to improve the beta.</p>
       </div>
@@ -39,6 +39,7 @@
           <a href="#summary">Summary</a>
           <a href="#local">On-device data</a>
           <a href="#telemetry">Telemetry</a>
+          <a href="#debug-logs">Optional log sharing</a>
           <a href="#downloads">Downloads</a>
           <a href="#retention">Retention &amp; control</a>
           <a href="#children">Children</a>
@@ -51,14 +52,14 @@
         <section id="summary">
           <h2>The short version</h2>
           <div class="callout">
-            <p><strong>Your questions and reading stay private.</strong> Zimfo does not send query text, article titles, ZIM filenames, voice recordings, speech transcripts, or precise location through its analytics and diagnostic systems.</p>
+            <p><strong>Your questions and reading stay private.</strong> Zimfo does not send query text, article titles, ZIM filenames, voice recordings, speech transcripts, or precise location through its analytics and diagnostic systems, unless you turn on the optional debug-log sharing described below.</p>
           </div>
           <p>Zimfo is an on-device AI application for searching and discussing offline archives. The core language model and content processing run locally. You do not need a Zimfo account to use the app.</p>
         </section>
 
         <section id="local">
           <h2>Information that stays on your device</h2>
-          <p>The following information is processed locally and is not collected by Tiltas Technologies through Zimfo telemetry:</p>
+          <p>Unless you turn on <a href="#debug-logs">optional debug-log sharing</a>, the following information is processed locally and is not collected by Tiltas Technologies:</p>
           <ul>
             <li>Your typed questions, prompts, and conversation text.</li>
             <li>Your voice recordings and speech-recognition transcripts.</li>
@@ -88,6 +89,13 @@
             </tbody>
           </table>
           <p>Firebase is operated by Google. See <a href="https://firebase.google.com/support/privacy">Firebase Privacy and Security</a> for more information about its data practices.</p>
+        </section>
+
+        <section id="debug-logs">
+          <h2>Optional debug-log sharing</h2>
+          <p>Zimfo keeps logs of its most recent sessions (up to 20) on your device. Settings includes a <strong>Share debug logs for analysis</strong> switch, which is <strong>off by default</strong>. While it is on, each finished session’s log is uploaded to a private Google Firebase Storage bucket operated by Tiltas Technologies. <strong>Turning it on also uploads the earlier session logs still stored on the device.</strong></p>
+          <p>Those logs contain your questions and Zimfo’s answers, speech transcripts, retrieved article titles and passages, archive names, and GPS coordinates used for nearby search and routing, tagged with a short identifier derived from the device’s vendor identifier. We review them, including with the help of AI tools operated by third-party providers under their business terms, to find and fix wrong or unhelpful answers. They are not used for advertising or sold, and we keep them only as long as they are useful for that work.</p>
+          <p>Turn the switch off at any time to stop further uploads. To ask for uploaded logs to be deleted, email us with the approximate dates you used the app with sharing on.</p>
         </section>
 
         <section id="downloads">
@@ -130,7 +138,7 @@
         <div><a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true"></span>Zimfo</a><p class="footer-copy">A private, offline conversation with the knowledge and maps you choose to carry.</p></div>
         <nav class="footer-links" aria-label="Footer navigation"><a href="beta.html">Open beta</a><a href="support.html">Support</a><a href="privacy.html">Privacy</a><a href="licenses.html">Licenses</a></nav>
       </div>
-      <p class="footer-meta">© 2026 Tiltas Technologies. Effective July 16, 2026.</p>
+      <p class="footer-meta">© 2026 Tiltas Technologies. Effective November 28, 2026.</p>
     </div>
   </footer>
 </body>

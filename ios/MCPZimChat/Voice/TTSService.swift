@@ -416,6 +416,18 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
     /// and prevents the buffer from being queued.
     private func scheduleAndAwaitPlayback(of buffer: AVAudioPCMBuffer) async {
         let id = UUID()
+        // A stopped engine (AirPods out, Bluetooth drop, a call, backgrounding)
+        // never delivers the played-back callback, so this await — and the
+        // voice loop's awaitPlayback() — hung in SPEAKING with the mic never
+        // re-armed. Release the waiter once the engine is no longer running.
+        // (Supertonic got the equivalent deadline in the 2026-09-07 review.)
+        let watchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self?.releaseWaiterIfEngineStopped(id)
+            }
+        }
+        defer { watchdog.cancel() }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             stateLock.lock()
             guard !stopFlag else {
@@ -434,6 +446,14 @@ public final class KokoroTTSService: NSObject, TTSService, @unchecked Sendable {
             if !player.isPlaying { player.play() }
             stateLock.unlock()
         }
+    }
+
+    /// Synchronous so the lock is never taken from an async context.
+    private func releaseWaiterIfEngineStopped(_ id: UUID) {
+        stateLock.lock()
+        let waiter = engine.isRunning ? nil : playbackWaiters.removeValue(forKey: id)
+        stateLock.unlock()
+        waiter?.resume()
     }
 
     @discardableResult

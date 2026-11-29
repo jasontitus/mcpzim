@@ -36,24 +36,29 @@ usage() {
 
 scan_reports() {
   # Prints a line per report hash: BEGIN count, END count, total expected.
+  # Rows come out in the order each report first appeared in the buffer, so
+  # the last complete row is the newest report (`latest` relies on this).
+  # POSIX awk only — macOS ships BWK awk, which has no gawk `gensub`.
   awk '
+    function field(s, key,    n) {
+      if (!match(s, key "=[A-Za-z0-9]+")) return ""
+      n = length(key) + 1
+      return substr(s, RSTART + n, RLENGTH - n)
+    }
     /\[DebugReport BEGIN hash=/ {
-      h = gensub(/.*hash=([A-Fa-f0-9]+).*/, "\\1", 1, $0)
-      t = gensub(/.*total=([0-9]+).*/, "\\1", 1, $0)
-      sz = gensub(/.*size=([0-9]+).*/, "\\1", 1, $0)
-      begin[h] = 1; total[h] = t + 0; size[h] = sz + 0
-      first_seen[h] = $0
+      h = field($0, "hash")
+      if (!(h in begin)) order[++count] = h
+      begin[h] = 1; total[h] = field($0, "total") + 0; size[h] = field($0, "size") + 0
     }
     /\[DebugReport seq=/ {
-      h = gensub(/.*hash=([A-Fa-f0-9]+).*/, "\\1", 1, $0)
-      seq[h]++
+      seq[field($0, "hash")]++
     }
     /\[DebugReport END hash=/ {
-      h = gensub(/.*hash=([A-Fa-f0-9]+).*/, "\\1", 1, $0)
-      done[h] = 1
+      done[field($0, "hash")] = 1
     }
     END {
-      for (h in begin) {
+      for (i = 1; i <= count; i++) {
+        h = order[i]
         printf "%s\tchunks=%d/%d\tbytes=%d\tend=%s\n",
           h, seq[h]+0, total[h], size[h], (done[h] ? "yes" : "NO")
       }

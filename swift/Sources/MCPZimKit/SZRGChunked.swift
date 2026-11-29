@@ -101,6 +101,15 @@ public enum SZRGChunked {
             }
             declaredSum = sum
         }
+        // Reserve only what the chunk list itself accounts for: a manifest
+        // claiming a 4 GB total over a handful of tiny chunks would
+        // otherwise allocate the full claim before the size check below
+        // rejects it.
+        if declaredSum != m.total_bytes {
+            throw SZRGError.chunkedReassembly(
+                "declared chunk sizes sum to \(declaredSum), manifest total_bytes is \(m.total_bytes)"
+            )
+        }
 
         var out = Data()
         out.reserveCapacity(m.total_bytes)

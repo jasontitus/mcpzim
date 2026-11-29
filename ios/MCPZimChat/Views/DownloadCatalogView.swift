@@ -50,8 +50,11 @@ struct DownloadCatalogView: View {
         }
         .task {
             guard !didLoadCatalogs else { return }
-            didLoadCatalogs = true
             await refreshCatalogs()
+            // Opened offline, the screen kept the bundled (dated, soon dead)
+            // lists until the user thought to pull to refresh. Retry on the
+            // next appearance until a live catalog has loaded.
+            didLoadCatalogs = catalogNotice == nil
         }
         .refreshable { await refreshCatalogs() }
     }

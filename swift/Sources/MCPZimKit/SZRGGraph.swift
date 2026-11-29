@@ -2,7 +2,8 @@
 //
 // Parser for streetzim's SZRG binary routing graph (entry
 // "routing-data/graph.bin" inside the ZIM). Byte layout mirrors the writer in
-// streetzim/create_osm_zim.py and the JS reader in resources/viewer/index.html.
+// streetzim/routing/build.py, the reference reader streetzim/routing/reader.py
+// and the viewer's resources/viewer/src/index/510-routing-graph-formats.js.
 // All multi-byte integers are little-endian.
 //
 // Supports:
@@ -63,11 +64,35 @@ public struct SZRGGraph: Sendable {
     public let edgeSpeedKmh: [UInt8]
     public let edgeGeomIdx: [Int32]
     public let edgeNameIdx: [UInt32]
+    /// Low 16 bits of each edge's v4/v5 `class_access` word (streetzim
+    /// docs/formats.md): bits 0..4 road-class ordinal, 7 one-way, 8
+    /// roundabout, 9 no motor vehicles, 10 a walk/bike record against a
+    /// one-way, 11 geometry stored in the other direction. The bits above 15
+    /// are walk/bike details a car router never reads, so they are not kept
+    /// (2 B/edge instead of 4). Empty for v2/v3 graphs, which have no such
+    /// word — use `classAccess(_:)`.
+    public let edgeClassAccess: [UInt16]
     public let names: [String]
     public let geoms: [[(lat: Double, lon: Double)]]
     /// Fastest edge speed in the graph, computed once at parse. Lets the
     /// A* heuristic use a tight admissible ceiling on slow city graphs.
     public let maxSpeedKmh: Double
+    /// Fastest edge a car may use (speed > 0, not no-motor) — the A*
+    /// heuristic's ceiling.
+    public let maxDrivableSpeedKmh: Double
+
+    /// `class_access` (low 16 bits) of edge `e`; 0 on v2/v3 graphs.
+    @inline(__always)
+    public func classAccess(_ e: Int) -> UInt16 {
+        e < edgeClassAccess.count ? edgeClassAccess[e] : 0
+    }
+
+    /// Whether a car may use edge `e`: a non-zero speed (0 marks a walk/bike
+    /// record against a one-way) and not closed to motor vehicles.
+    @inline(__always)
+    public func isDrivable(_ e: Int) -> Bool {
+        edgeSpeedKmh[e] != 0 && !isNoMotor(UInt32(classAccess(e)))
+    }
 
     public var numNodes: Int { lat.count }
     public var numEdges: Int { edgeTargets.count }
@@ -93,6 +118,7 @@ public struct SZRGGraph: Sendable {
              + 1 * e  // edgeSpeedKmh UInt8
              + 4 * e  // edgeGeomIdx Int32
              + 4 * e  // edgeNameIdx UInt32
+             + 2 * edgeClassAccess.count  // edgeClassAccess UInt16
     }
 
     /// Parse the binary routing graph. When `decodeGeoms` is `false` the
@@ -123,15 +149,13 @@ public struct SZRGGraph: Sendable {
             //     — speed/dist are packed instead, geom widened to full u32
             //     (0xFFFFFFFF = no geom). Everything outside the edge record
             //     is identical to v2.
-            // v4: same 4 u32s as v3 + one trailing class_access_u32 per edge.
-            //     Bits 0..4 encode a road-class ordinal (motorway / footway /
-            //     …), bits 5..7 are access-override flags (foot=no, bicycle=no,
-            //     oneway). The rest is reserved. Routing here still only
-            //     consumes (dist, speed, geom, name), so we skip-parse the
-            //     extra u32 — enough to make v4 ZIMs load. When road-class
-            //     warnings graduate out of the design doc in
-            //     streetzim/docs/driving-mode-road-class-warnings.md, widen
-            //     the graph struct to carry it.
+            // v4: same 4 u32s as v3 + one trailing class_access_u32 per edge
+            //     (what streetzim's builder writes today). Bits 0..4 encode a
+            //     road-class ordinal (motorway / footway / …), 7 one-way, 8
+            //     roundabout, 9 no motor vehicles, 10 a walk/bike record
+            //     against a one-way (speed 0), 11 reversed geometry; higher
+            //     bits are walk/bike detail. The low 16 bits are kept in
+            //     `edgeClassAccess`: the car router skips no-motor edges.
             // v5: same edge layout as v4, but geom_offsets + geom_blob are
             //     hoisted out of this buffer into a companion SZGM entry
             //     (see `parseSZGM`). The in-header geomBytes field is 0 as
@@ -190,6 +214,8 @@ public struct SZRGGraph: Sendable {
             var edgeSpeedKmh = [UInt8](); edgeSpeedKmh.reserveCapacity(numEdges)
             var edgeGeomIdx = [Int32](); edgeGeomIdx.reserveCapacity(numEdges)
             var edgeNameIdx = [UInt32](); edgeNameIdx.reserveCapacity(numEdges)
+            var edgeClassAccess = [UInt16]()
+            if version >= 4 { edgeClassAccess.reserveCapacity(numEdges) }
             for _ in 0..<numEdges {
                 let target = try p.readU32()
                 if version == 2 {
@@ -205,12 +231,14 @@ public struct SZRGGraph: Sendable {
                 } else {
                     // v3 / v4 / v5: speed+dist packed together, geom_idx
                     // gets a full u32. v4+v5 add a trailing class_access
-                    // u32 we don't consume yet — read + discard so the
-                    // cursor lands at the next edge.
+                    // u32: the car router needs its no-motor bit / class
+                    // ordinal, and the reversed-geometry bit.
                     let speedDist = try p.readU32()
                     let geom = try p.readU32()
                     let nameIdx = try p.readU32()
-                    if version == 4 || version == 5 { _ = try p.readU32() }
+                    if version == 4 || version == 5 {
+                        edgeClassAccess.append(UInt16(truncatingIfNeeded: try p.readU32()))
+                    }
                     edgeTargets.append(target)
                     let distDm24 = speedDist & 0x00FFFFFF
                     edgeDistMeters.append(Double(distDm24) / 10.0)
@@ -326,9 +354,18 @@ public struct SZRGGraph: Sendable {
                 edgeSpeedKmh: edgeSpeedKmh,
                 edgeGeomIdx: edgeGeomIdx,
                 edgeNameIdx: edgeNameIdx,
+                edgeClassAccess: edgeClassAccess,
                 names: names,
                 geoms: geoms,
-                maxSpeedKmh: Double(edgeSpeedKmh.max() ?? 0)
+                maxSpeedKmh: Double(edgeSpeedKmh.max() ?? 0),
+                maxDrivableSpeedKmh: {
+                    var m: UInt8 = 0
+                    for e in 0..<numEdges where edgeSpeedKmh[e] > m {
+                        let ca = e < edgeClassAccess.count ? UInt32(edgeClassAccess[e]) : 0
+                        if !isNoMotor(ca) { m = edgeSpeedKmh[e] }
+                    }
+                    return Double(m)
+                }()
             )
         }
     }
@@ -424,24 +461,21 @@ public struct SZRGGraph: Sendable {
         Int64(bitPattern: n >> 1) ^ -(Int64(bitPattern: n & 1))
     }
 
-    /// Linear-scan nearest node by equirectangular squared distance — the
-    /// same argmin as haversine at street-graph scales (the cos(lat)
-    /// correction is hoisted out once), with no trig or sqrt per node.
-    /// plan_driving_route calls this twice per request; if the plain scan
-    /// still profiles hot on country-scale graphs, swap in a k-d tree.
-    public func nearestNode(lat: Double, lon: Double) -> Int {
-        var best = -1
-        var bestD = Double.infinity
-        let cosLat = cos(lat * .pi / 180)
-        let lats = self.lat
-        let lons = self.lon
-        for i in 0..<numNodes {
-            let dLat = lats[i] - lat
-            let dLon = (lons[i] - lon) * cosLat
-            let d = dLat * dLat + dLon * dLon
-            if d < bestD { bestD = d; best = i }
-        }
-        return best
+    /// The graph node a request point snaps to, by streetzim's snapping
+    /// rules (`SpatialGraph.nearest_node` in streetzim/routing/spatial.py,
+    /// `snapNearestNode` in the viewer's routing-worker.js): planar distance
+    /// with longitude scaled by cos(lat) (and wrapped across the
+    /// antimeridian), only vertices a car can leave (or edgeless ones), the
+    /// first of the 6 nearest whose forward drivable component reaches 32
+    /// nodes within 1 km of the nearest, else of the 48 nearest within
+    /// 150 m; for a destination an edgeless vertex a drivable edge enters
+    /// is accepted too. Falls back to the nearest candidate; -1 when the
+    /// graph has no usable vertex. One linear scan over the node table plus
+    /// a few bounded BFSs.
+    public func nearestNode(lat: Double, lon: Double, mode: SnapMode = .origin) -> Int {
+        guard let latE7 = Int32(exactly: (lat * 1e7).rounded()),
+              let lonE7 = Int32(exactly: (lon * 1e7).rounded()) else { return -1 }
+        return monolithicSnap(self, latE7: latE7, lonE7: lonE7, mode: mode)
     }
 }
 

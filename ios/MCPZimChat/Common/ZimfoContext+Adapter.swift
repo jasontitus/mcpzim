@@ -59,7 +59,10 @@ extension ZimfoContext {
             }
             RouteSnapshotMemo.shared.store(owner: key, version: routeVersion, route: route)
         }
-        let location = lastLocation.map { c -> LocationSnapshot in
+        // Only a recent in-process fix: near_places / nearby_stories /
+        // what_is_here fall back to this when the model sends no
+        // coordinates, and a persisted fix can be from another city.
+        let location = recentLocation.map { c -> LocationSnapshot in
             LocationSnapshot(lat: c.lat, lon: c.lon)
         }
         return HostStateSnapshot(activeRoute: route, currentLocation: location)

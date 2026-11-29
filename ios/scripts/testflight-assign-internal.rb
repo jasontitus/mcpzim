@@ -17,6 +17,15 @@ def abort_with(message)
   exit 1
 end
 
+# Exit 4: App Store Connect rejected the build itself. Retrying the
+# assignment cannot help; a new upload (new build number) is needed.
+BUILD_UNUSABLE_EXIT = 4
+
+def abort_build_unusable(message)
+  warn "testflight: #{message}"
+  exit BUILD_UNUSABLE_EXIT
+end
+
 def base64url(bytes)
   Base64.urlsafe_encode64(bytes, padding: false)
 end
@@ -42,31 +51,76 @@ def app_store_token(key_id:, issuer_id:, key_path:)
 end
 
 class AppStoreConnect
-  def initialize(token)
-    @token = token
+  # App Store Connect tokens live 20 minutes (the API's maximum), but waiting
+  # for a build to process can take longer, so mint a fresh one every 10.
+  TOKEN_REFRESH_SECONDS = 600
+  # One dropped connection in a 15-minute poll must not abort the run: by then
+  # the upload has been accepted and only this assignment is outstanding.
+  TRANSIENT_ERRORS = [
+    Net::OpenTimeout, Net::ReadTimeout, SocketError, EOFError, IOError,
+    Errno::ECONNRESET, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
+    Errno::ETIMEDOUT, Errno::EPIPE, OpenSSL::SSL::SSLError
+  ].freeze
+  MAX_ATTEMPTS = 4
+
+  def initialize(&token_factory)
+    @token_factory = token_factory
+    @token = nil
+    @minted_at = nil
   end
 
   def get(path, query = {})
     request(Net::HTTP::Get, path, query: query)
   end
 
-  def post(path, body)
-    request(Net::HTTP::Post, path, body: body)
+  def post(path, body, accept_codes: [])
+    request(Net::HTTP::Post, path, body: body, accept_codes: accept_codes)
   end
 
   private
 
-  def request(request_class, path, query: {}, body: nil)
+  def token
+    if @token.nil? || Time.now - @minted_at > TOKEN_REFRESH_SECONDS
+      @token = @token_factory.call
+      @minted_at = Time.now
+    end
+    @token
+  end
+
+  def perform(uri, request)
+    attempt = 0
+    begin
+      attempt += 1
+      Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+    rescue *TRANSIENT_ERRORS => e
+      if attempt >= MAX_ATTEMPTS
+        abort_with("App Store Connect #{request.method} #{uri.path} failed after #{attempt} attempts: #{e.class}: #{e.message}")
+      end
+
+      warn "testflight: #{request.method} #{uri.path} hit #{e.class} (#{e.message}); retrying in 5s"
+      sleep 5
+      retry
+    end
+  end
+
+  def request(request_class, path, query: {}, body: nil, accept_codes: [])
     uri = URI.join(API_ORIGIN, path)
     uri.query = URI.encode_www_form(query) unless query.empty?
     request = request_class.new(uri)
-    request["Authorization"] = "Bearer #{@token}"
+    request["Authorization"] = "Bearer #{token}"
     request["Content-Type"] = "application/json"
     request.body = JSON.generate(body) if body
 
-    response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+    response = perform(uri, request)
     parsed = response.body.nil? || response.body.empty? ? {} : JSON.parse(response.body)
     return parsed if response.is_a?(Net::HTTPSuccess)
+    if accept_codes.include?(response.code)
+      # Accepted (the caller verifies the outcome), but keep the reason: a
+      # genuine conflict would otherwise end in an unexplained failure.
+      details = Array(parsed["errors"]).map { |error| error["detail"] || error["title"] }.compact.join("; ")
+      warn "testflight: #{request.method} #{uri.path} answered #{response.code}: #{details}" unless details.empty?
+      return parsed
+    end
 
     details = Array(parsed["errors"]).map { |error| error["detail"] || error["title"] }.compact.join("; ")
     abort_with("App Store Connect #{request.method} #{uri.path} failed (#{response.code}): #{details}")
@@ -91,7 +145,7 @@ issuer_id = ENV["ASC_ISSUER_ID"] || abort_with("ASC_ISSUER_ID is not set")
 key_path = ENV["ASC_KEY_PATH"] || abort_with("ASC_KEY_PATH is not set")
 abort_with("App Store Connect key not found at #{key_path}") unless File.file?(key_path)
 
-client = AppStoreConnect.new(app_store_token(key_id: key_id, issuer_id: issuer_id, key_path: key_path))
+client = AppStoreConnect.new { app_store_token(key_id: key_id, issuer_id: issuer_id, key_path: key_path) }
 
 apps = client.get("/v1/apps", "filter[bundleId]" => bundle_id, "limit" => 10).fetch("data", [])
 app = one_matching(apps, "app #{bundle_id}") { |item| item.dig("attributes", "bundleId") == bundle_id }
@@ -133,7 +187,7 @@ loop do
   end
   state = build.dig("attributes", "processingState")
   break if state == "VALID"
-  abort_with("build #{build_number} processing failed (#{state})") if state == "FAILED" || state == "INVALID"
+  abort_build_unusable("build #{build_number} processing failed (#{state})") if state == "FAILED" || state == "INVALID"
   abort_with("timed out waiting for build #{build_number} processing (#{state})") if Time.now >= deadline
 
   puts "testflight: build #{build_number} processing state = #{state}; waiting 30s"
@@ -146,8 +200,8 @@ loop do
   beta_detail = client.get("/v1/builds/#{build_id}/buildBetaDetail")["data"]
   internal_state = beta_detail&.dig("attributes", "internalBuildState")
   break if %w[READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(internal_state)
-  if %w[EXPIRED INVALID].include?(internal_state)
-    abort_with("build #{build_number} cannot enter internal testing (#{internal_state})")
+  if %w[EXPIRED INVALID PROCESSING_EXCEPTION].include?(internal_state)
+    abort_build_unusable("build #{build_number} cannot enter internal testing (#{internal_state})")
   end
   if Time.now >= deadline
     attributes = build.fetch("attributes", {}).slice("version", "uploadedDate", "expirationDate", "expired", "processingState", "usesNonExemptEncryption")
@@ -163,7 +217,9 @@ puts "testflight: selected build #{build_number} · id=#{build_id} · internal s
 relationship_path = "/v1/betaGroups/#{group_id}/relationships/builds"
 related = client.get(relationship_path, "limit" => 200).fetch("data", [])
 unless related.any? { |item| item["id"] == build_id }
-  client.post(relationship_path, data: [{ type: "builds", id: build_id }])
+  # A retried POST (timeout after the server applied it) may answer 409;
+  # the GET below verifies the assignment either way.
+  client.post(relationship_path, { data: [{ type: "builds", id: build_id }] }, accept_codes: ["409"])
 end
 
 verified = client.get(relationship_path, "limit" => 200).fetch("data", [])

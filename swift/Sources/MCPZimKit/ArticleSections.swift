@@ -121,10 +121,7 @@ public enum ArticleSections {
         var sections: [ArticleSection] = []
         // Lead = everything before the first h2/h3.
         let leadEndIdx = markers.first?.headingStart ?? html.endIndex
-        // Browser title and article h1 are metadata, not the first sentence.
-        // Keeping them produced “Duet Duet A duet…” in exact source excerpts.
-        let leadHTML = removeBlock(removeBlock(String(html[..<leadEndIdx]), tag: "head"), tag: "h1")
-        let leadText = stripHTML(leadHTML)
+        let leadText = Self.leadText(fromLeadHTML: String(html[..<leadEndIdx]))
         if !leadText.isEmpty {
             sections.append(ArticleSection(title: "", level: 0, text: leadText))
         }
@@ -257,6 +254,14 @@ public enum ArticleSections {
 
     /// Remove `<tag>…</tag>` blocks (outermost pairs). Crude but fine
     /// for tags that never nest (script/style/nav/video/audio).
+    /// Plain text of an article's lead HTML (everything before the first
+    /// h2/h3). The browser title and the article h1 are metadata, not the
+    /// first sentence; keeping them produced "Duet Duet A duet…" in source
+    /// excerpts and search snippets.
+    static func leadText(fromLeadHTML html: String) -> String {
+        stripHTML(removeBlock(removeBlock(html, tag: "head"), tag: "h1"))
+    }
+
     private static func removeBlock(_ html: String, tag: String) -> String {
         regexReplace(
             html, "<\(tag)\\b[^>]*>[\\s\\S]*?</\(tag)>", " ",
@@ -533,8 +538,22 @@ public enum ArticleSections {
         }
         rx("\\(\\s*listen\\s*\\)", "", ci: true)            // "(listen)"
         rx("english pronunciation:?", "", ci: true)         // label
-        rx("/[^/\\n]*\(ipa)[^/\\n]*/", "")                  // /ˈkæl…/ slash IPA
-        rx("\\[[^\\]\\n]*\(ipa)[^\\]\\n]*\\]", "")           // [neˈβaða] foreign IPA
+        // A transcription is short and its slashes are not glued to letters
+        // or digits. Unbounded, the slash pattern spanned whole sentences
+        // between two ordinary slashes ("200 km/h … Malmö, … Dragør … 160
+        // km/h") because æ/ø/ʻ/diacritics are ordinary letters in many
+        // languages, and deleted everything in between.
+        rx("(?<![\\p{L}\\p{N}])/[^/\\n]{0,60}\(ipa)[^/\\n]{0,60}/(?![\\p{L}\\p{N}])", "")  // /ˈkæl…/ slash IPA
+        // Brackets pair up, so a bracketed run can't span sentences the way
+        // slashes did; allow long ones (a full name's IPA runs past 60
+        // characters). Require either one unambiguous IPA symbol (stress,
+        // length, IPA letters — not the ʻokina/apostrophe modifiers) or two
+        // of the broader class, so bracketed prose with one ø or æ or an
+        // ʻokina ("[in Malmø]", "[Oʻahu]") survives.
+        let strictIPA = "[\\x{0250}-\\x{02BA}\\x{02BD}-\\x{02FF}\\x{1D00}-\\x{1D7F}]"
+        rx("\\[[^\\]\\n]{0,200}?\(strictIPA)[^\\]\\n]{0,200}\\]", "")  // [neˈβaða] foreign IPA
+        let bracketIPA = "[\\x{0250}-\\x{02BA}\\x{02BD}-\\x{02FF}\\x{0300}-\\x{036F}\\x{1D00}-\\x{1D7F}\\x{00E6}\\x{00F8}\\x{0153}]"
+        rx("\\[[^\\]\\n]{0,200}?\(bracketIPA)[^\\]\\n]{0,200}?\(bracketIPA)[^\\]\\n]{0,200}\\]", "")
         rx("\\b\\p{L}+:\\s*(?=[);])", "")                   // dangling "Spanish:" before ) or ;
         // Repeated: English + foreign IPA both emptied leave "( ; ; X".
         rx("\\(\\s*(?:[;,]\\s*)+", "(")                      // "( ; ; X" → "(X"

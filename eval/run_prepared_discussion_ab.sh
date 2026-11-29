@@ -35,6 +35,9 @@ run_mode() {
   local report="$OUT_DIR/$mode.json"
   local log="$OUT_DIR/$mode.log"
   print "Running $CASE · $mode · seed $SEED"
+  # A run that crashes before writing its report must not be summarised from
+  # the previous run's JSON.
+  rm -f "$report"
   env DYLD_FRAMEWORK_PATH="$PRODUCTS" "$BIN" --probe-discuss \
     --zim "$ZIM" \
     --gguf "$BONSAI_GGUF" \

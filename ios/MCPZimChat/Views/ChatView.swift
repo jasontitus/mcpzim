@@ -453,6 +453,7 @@ struct ChatView: View {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 28))
                     }
+                    .accessibilityLabel("Send message")
                     .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
@@ -513,6 +514,13 @@ struct ChatView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespaces)
+        // Send used to do nothing at all while a model switch downloads (the
+        // switch holds isSwitchingModel for the whole download, with no
+        // overlay); say why instead.
+        if !text.isEmpty, session.isSwitchingModel {
+            session.lastError = "\(session.selectedModel.displayName) is still downloading or loading. Wait for it to finish, or cancel its download in Settings → Model to choose another model."
+            return
+        }
         guard !text.isEmpty, !session.isGenerating, !session.isSwitchingModel,
               session.setupState == .ready else { return }
         let source = siriDraft

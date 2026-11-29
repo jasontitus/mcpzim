@@ -127,13 +127,16 @@ From the repository root:
 ios/scripts/testflight-upload.sh
 ```
 
-It creates a unique timestamped Release archive, verifies the distribution
-signature (`com.tiltastech.zimfo`, team `A6G8H8NGAM`), and uploads it using the
-private API-key config. If upload authentication/networking fails after the
+It creates a unique timestamped Release archive (unsigned by design; it checks
+the bundle ID `com.tiltastech.zimfo`), then distribution-signs it for team
+`A6G8H8NGAM` at export and uploads it using the private API-key config. If upload authentication/networking fails after the
 archive completes, reuse the printed `.xcarchive` with
 `MCPZIM_EXISTING_ARCHIVE=...`; never pay for the compile twice. The exact
 retry command and success markers are in `docs/SIGNED_APP_BUILDS.md`.
 
+Install and launch on a device:
+
+```sh
 # install to Jazzman 17 (edit UUID if device changes)
 xcrun devicectl device install app \
   --device 5AE213CA-315A-532A-878B-2CC4EB051ABD \

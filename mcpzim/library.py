@@ -157,9 +157,20 @@ def open_zim(path: Path) -> OpenZim:
     date = _metadata(archive, "Date")
     tags = _split_tags(_metadata(archive, "Tags"))
 
-    has_routing_entry = _has_entry(archive, "routing-data/graph.bin") or _has_entry(
-        archive, "routing-data/graph.json"
+    # has_routing means "the route tools can work on this ZIM": the spatial
+    # cell layout (graph-cells-index.bin + graph-cell-NNNNN.bin, what
+    # streetzim's production builds ship for countries), a monolithic SZRG
+    # graph.bin, or that graph split into chunks. The legacy graph.json still
+    # marks the archive as a streetzim but isn't routable by this server, so
+    # it must not make plan_driving_route appear in the tool list. (A legacy
+    # SZCI v1/v2 index is only found unreadable when the graph is first
+    # loaded; the route tools then report it, or use a graph.bin beside it.)
+    has_routing = (
+        _has_entry(archive, "routing-data/graph-cells-index.bin")
+        or _has_entry(archive, "routing-data/graph.bin")
+        or _has_entry(archive, "routing-data/graph-chunk-manifest.json")
     )
+    has_routing_entry = has_routing or _has_entry(archive, "routing-data/graph.json")
     has_streetzim_config = _has_entry(archive, "map-config.json")
 
     kind = classify(
@@ -187,7 +198,7 @@ def open_zim(path: Path) -> OpenZim:
         article_count=int(getattr(archive, "article_count", 0) or 0),
         has_fulltext_index=bool(getattr(archive, "has_fulltext_index", False)),
         has_title_index=bool(getattr(archive, "has_title_index", False)),
-        has_routing=has_routing_entry,
+        has_routing=has_routing,
     )
     return OpenZim(info=info, archive=archive)
 
@@ -216,9 +227,13 @@ class Library:
         return [z for z in self._zims if z.kind == ZimKind.STREETZIM and z.info.has_routing]
 
     def find_by_path(self, path_str: str) -> OpenZim | None:
-        target = Path(path_str).resolve()
+        target = Path(path_str).expanduser().resolve()
         for z in self._zims:
             if z.path.resolve() == target or z.path.name == path_str:
+                return z
+        # Agents often drop the extension or quote the archive's Name metadata.
+        for z in self._zims:
+            if path_str in (z.path.stem, z.info.name):
                 return z
         return None
 
@@ -281,6 +296,36 @@ def _iter_zim_files(p: Path) -> Iterable[Path]:
         return
     if p.is_dir():
         # First pass: direct .zim children.
-        yield from sorted(p.glob("*.zim"))
+        yield from _zim_children(p)
         # Second pass: one level deeper (e.g. ~/zims/wikipedia/foo.zim).
-        yield from sorted(p.glob("*/*.zim"))
+        for sub in _sorted_children(p):
+            if _is_kind(sub, "dir"):
+                yield from _zim_children(sub)
+
+
+def _is_kind(path: Path, kind: str) -> bool:
+    """``Path.is_dir()`` / ``is_file()`` that treat a permission or I/O error
+    as "no": on Python 3.12+ those re-raise EACCES/EIO, and one unreadable
+    entry would otherwise abort the whole library scan at startup."""
+    try:
+        return path.is_dir() if kind == "dir" else path.is_file()
+    except OSError as exc:
+        log.warning("cannot inspect %s: %s", path, exc)
+        return False
+
+
+def _sorted_children(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:  # unreadable subdirectory, vanished mount, ...
+        log.warning("cannot list %s: %s", directory, exc)
+        return []
+
+
+def _zim_children(directory: Path) -> Iterable[Path]:
+    # Suffix match is case-insensitive (``Wikipedia.ZIM`` off a FAT/exFAT stick
+    # is still a ZIM) and skips dotfiles such as macOS ``._foo.zim`` resource
+    # forks, which share the suffix but aren't archives.
+    for child in _sorted_children(directory):
+        if child.suffix.lower() == ".zim" and not child.name.startswith(".") and _is_kind(child, "file"):
+            yield child

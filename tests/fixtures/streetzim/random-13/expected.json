@@ -1,0 +1,522 @@
+{
+ "case": "random-13",
+ "generator": "tests/fixtures/streetzim/generate.py",
+ "num_cells": 4,
+ "num_edges": 150,
+ "num_nodes": 49,
+ "queries": {
+  "random_0": {
+   "mono": null,
+   "mono_dest": 9,
+   "mono_origin": 29,
+   "query": [
+    43.7012718,
+    7.3979829,
+    43.6977358,
+    7.3994925
+   ],
+   "raw_spatial_dest": 5,
+   "raw_spatial_origin": 29,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 5,
+   "spatial_origin": 29
+  },
+  "random_1": {
+   "mono": {
+    "dist_m": 255.60000000000002,
+    "nodes": [
+     16,
+     9,
+     2
+    ],
+    "time_s": 49.019999999999996
+   },
+   "mono_dest": 2,
+   "mono_origin": 16,
+   "query": [
+    43.6996705,
+    7.3976041,
+    43.696514,
+    7.3963193
+   ],
+   "raw_spatial_dest": 0,
+   "raw_spatial_origin": 10,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 255.60000000000002,
+    "nodes": [
+     8,
+     5,
+     2
+    ],
+    "time_s": 49.019999999999996
+   },
+   "spatial_dest": 2,
+   "spatial_origin": 8
+  },
+  "random_10": {
+   "mono": {
+    "dist_m": 915.3,
+    "nodes": [
+     48,
+     41,
+     34,
+     27,
+     20,
+     19,
+     26,
+     25,
+     18
+    ],
+    "time_s": 98.25479999999999
+   },
+   "mono_dest": 18,
+   "mono_origin": 48,
+   "query": [
+    43.7032632,
+    7.4023526,
+    43.6990327,
+    7.4014653
+   ],
+   "raw_spatial_dest": 21,
+   "raw_spatial_origin": 46,
+   "restricted": true,
+   "spatial": null,
+   "spatial_dest": 21,
+   "spatial_origin": 48
+  },
+  "random_11": {
+   "mono": {
+    "dist_m": 208.5,
+    "nodes": [
+     25,
+     18,
+     11
+    ],
+    "time_s": 26.37
+   },
+   "mono_dest": 11,
+   "mono_origin": 25,
+   "query": [
+    43.6998362,
+    7.4012166,
+    43.6975752,
+    7.4018297
+   ],
+   "raw_spatial_dest": 17,
+   "raw_spatial_origin": 25,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 208.5,
+    "nodes": [
+     25,
+     21,
+     17
+    ],
+    "time_s": 26.37
+   },
+   "spatial_dest": 17,
+   "spatial_origin": 25
+  },
+  "random_12": {
+   "mono": {
+    "dist_m": 726.7,
+    "nodes": [
+     24,
+     25,
+     26,
+     19,
+     20,
+     27,
+     34
+    ],
+    "time_s": 74.52779999999998
+   },
+   "mono_dest": 34,
+   "mono_origin": 24,
+   "query": [
+    43.7008145,
+    7.3992474,
+    43.7011201,
+    7.4038145
+   ],
+   "raw_spatial_dest": 39,
+   "raw_spatial_origin": 30,
+   "restricted": true,
+   "spatial": null,
+   "spatial_dest": 40,
+   "spatial_origin": 24
+  },
+  "random_13": {
+   "mono": null,
+   "mono_dest": 11,
+   "mono_origin": 14,
+   "query": [
+    43.699071,
+    7.3958706,
+    43.6980624,
+    7.4021035
+   ],
+   "raw_spatial_dest": 17,
+   "raw_spatial_origin": 6,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 17,
+   "spatial_origin": 6
+  },
+  "random_2": {
+   "mono": {
+    "dist_m": 1039.0,
+    "nodes": [
+     11,
+     18,
+     25,
+     26,
+     33,
+     32,
+     39,
+     38,
+     37,
+     44
+    ],
+    "time_s": 122.37
+   },
+   "mono_dest": 44,
+   "mono_origin": 11,
+   "query": [
+    43.6976663,
+    7.4019256,
+    43.7033776,
+    7.3986107
+   ],
+   "raw_spatial_dest": 36,
+   "raw_spatial_origin": 17,
+   "restricted": true,
+   "spatial": {
+    "dist_m": 1313.9,
+    "nodes": [
+     17,
+     21,
+     20,
+     24,
+     25,
+     26,
+     39,
+     38,
+     42,
+     41,
+     33,
+     36
+    ],
+    "time_s": 157.44
+   },
+   "spatial_dest": 36,
+   "spatial_origin": 17
+  },
+  "random_3": {
+   "mono": null,
+   "mono_dest": 14,
+   "mono_origin": 11,
+   "query": [
+    43.697891,
+    7.4010713,
+    43.6984322,
+    7.3959381
+   ],
+   "raw_spatial_dest": 6,
+   "raw_spatial_origin": 17,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 6,
+   "spatial_origin": 17
+  },
+  "random_4": {
+   "mono": {
+    "dist_m": 257.7,
+    "nodes": [
+     16,
+     17,
+     24
+    ],
+    "time_s": 24.002399999999998
+   },
+   "mono_dest": 24,
+   "mono_origin": 16,
+   "query": [
+    43.6984968,
+    7.3992674,
+    43.7012345,
+    7.399023
+   ],
+   "raw_spatial_dest": 30,
+   "raw_spatial_origin": 8,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 257.7,
+    "nodes": [
+     8,
+     20,
+     24
+    ],
+    "time_s": 24.002399999999998
+   },
+   "spatial_dest": 24,
+   "spatial_origin": 8
+  },
+  "random_5": {
+   "mono": {
+    "dist_m": 529.5,
+    "nodes": [
+     4,
+     11,
+     18,
+     17,
+     16
+    ],
+    "time_s": 53.2296
+   },
+   "mono_dest": 16,
+   "mono_origin": 4,
+   "query": [
+    43.6965807,
+    7.4008233,
+    43.6998669,
+    7.3977642
+   ],
+   "raw_spatial_dest": 10,
+   "raw_spatial_origin": 13,
+   "restricted": false,
+   "spatial": {
+    "dist_m": 529.5,
+    "nodes": [
+     13,
+     17,
+     21,
+     20,
+     8
+    ],
+    "time_s": 53.2296
+   },
+   "spatial_dest": 8,
+   "spatial_origin": 13
+  },
+  "random_6": {
+   "mono": null,
+   "mono_dest": 24,
+   "mono_origin": 37,
+   "query": [
+    43.7019484,
+    7.3989004,
+    43.7001578,
+    7.4004624
+   ],
+   "raw_spatial_dest": 24,
+   "raw_spatial_origin": 33,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 24,
+   "spatial_origin": 33
+  },
+  "random_7": {
+   "mono": null,
+   "mono_dest": 26,
+   "mono_origin": 42,
+   "query": [
+    43.7029204,
+    7.3958083,
+    43.7009935,
+    7.4022953
+   ],
+   "raw_spatial_dest": 38,
+   "raw_spatial_origin": 34,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 26,
+   "spatial_origin": 34
+  },
+  "random_8": {
+   "mono": {
+    "dist_m": 1107.0000000000002,
+    "nodes": [
+     2,
+     9,
+     16,
+     17,
+     24,
+     25,
+     26,
+     19,
+     20,
+     27
+    ],
+    "time_s": 131.59019999999998
+   },
+   "mono_dest": 27,
+   "mono_origin": 2,
+   "query": [
+    43.6961059,
+    7.3984733,
+    43.6991813,
+    7.4039807
+   ],
+   "raw_spatial_dest": 27,
+   "raw_spatial_origin": 2,
+   "restricted": true,
+   "spatial": null,
+   "spatial_dest": 27,
+   "spatial_origin": 2
+  },
+  "random_9": {
+   "mono": null,
+   "mono_dest": 11,
+   "mono_origin": 37,
+   "query": [
+    43.7016755,
+    7.3990195,
+    43.697202,
+    7.4016875
+   ],
+   "raw_spatial_dest": 17,
+   "raw_spatial_origin": 33,
+   "restricted": false,
+   "spatial": null,
+   "spatial_dest": 17,
+   "spatial_origin": 33
+  }
+ },
+ "restrictions": [
+  [
+   6,
+   [
+    8,
+    1,
+    2
+   ]
+  ],
+  [
+   6,
+   [
+    10,
+    17,
+    16
+   ]
+  ],
+  [
+   6,
+   [
+    11,
+    18,
+    25
+   ]
+  ],
+  [
+   6,
+   [
+    12,
+    5,
+    6
+   ]
+  ],
+  [
+   6,
+   [
+    16,
+    23,
+    30
+   ]
+  ],
+  [
+   6,
+   [
+    19,
+    20,
+    27
+   ]
+  ],
+  [
+   6,
+   [
+    28,
+    29,
+    22
+   ]
+  ],
+  [
+   6,
+   [
+    28,
+    35,
+    42
+   ]
+  ],
+  [
+   6,
+   [
+    38,
+    31,
+    24
+   ]
+  ],
+  [
+   6,
+   [
+    41,
+    34,
+    27
+   ]
+  ]
+ ],
+ "spatial_to_mono": [
+  0,
+  1,
+  2,
+  7,
+  8,
+  9,
+  14,
+  15,
+  16,
+  21,
+  22,
+  23,
+  3,
+  4,
+  5,
+  6,
+  10,
+  11,
+  12,
+  13,
+  17,
+  18,
+  19,
+  20,
+  24,
+  25,
+  26,
+  27,
+  28,
+  29,
+  30,
+  35,
+  36,
+  37,
+  42,
+  43,
+  44,
+  31,
+  32,
+  33,
+  34,
+  38,
+  39,
+  40,
+  41,
+  45,
+  46,
+  47,
+  48
+ ],
+ "streetzim": "203250a"
+}

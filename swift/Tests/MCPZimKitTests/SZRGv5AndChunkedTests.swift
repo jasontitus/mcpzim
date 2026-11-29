@@ -210,6 +210,22 @@ final class SZRGv5AndChunkedTests: XCTestCase {
         }
     }
 
+    func testChunkedReassemblyRejectsUnderdeclaredChunksBeforeReserving() throws {
+        // A manifest whose chunk list accounts for less than total_bytes must
+        // fail before the output buffer is sized from the (forged) total.
+        var loads = 0
+        let manifest: [String: Any] = [
+            "schema": 1,
+            "total_bytes": 4_000_000_000,
+            "chunks": [["path": "c.bin", "bytes": 8]],
+        ]
+        let md = try JSONSerialization.data(withJSONObject: manifest)
+        XCTAssertThrowsError(try SZRGChunked.reassembleChunked(manifest: md) { _ in
+            loads += 1; return Data(count: 8)
+        })
+        XCTAssertEqual(loads, 0, "no chunk should be read once the declared sizes disagree")
+    }
+
     func testChunkedReassemblyRejectsShaMismatch() throws {
         let payload = Data(repeating: 0xCD, count: 100)
         let manifest: [String: Any] = [
