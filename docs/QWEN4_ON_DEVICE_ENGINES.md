@@ -1,9 +1,10 @@
 # Qwen4-35B-A3B on device: engines, switching, benchmarking
 
 Status: provider, template, stream parser and A/B harness landed; the
-in-process mlx-serve iPhone build is a phased plan (below). Swift changes are
-unit-tested in `swift/Tests` but were written on Linux: build them on a Mac
-before trusting them.
+in-process mlx-serve iPhone build is a phased plan (below). MCPZimKit and its
+872 tests (the new template and stream tests included) pass under Swift 6.4.3
+on Linux; the provider type-checks there with and without `MCPZIM_MLXSERVE`.
+The app target itself still needs a Mac build.
 
 ## What TensorFold learned running Qwen4 on an 8 GB iPhone
 
@@ -143,5 +144,9 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
   model writes them in its own order. A fast-path call injected by the app
   therefore differs from what the model would have written, which costs
   prefix-cache reuse on that turn, not correctness.
-- **Untested Swift.** No Swift toolchain was available while writing this.
-  Run `swift test` in `swift/` and build the app before merging.
+- **Linux-only verification.** Swift was compiled and tested on Linux:
+  MCPZimKit's five Apple-only files (Darwin, os.Logger, CryptoKit, Mach) were
+  swapped for Linux equivalents in a throwaway package, and the provider was
+  type-checked against a stand-in for `URLSession.bytes`. `ChatSession` and
+  the Xcode targets were not built. Run `swift test` in `swift/` and build
+  the app on a Mac before merging.

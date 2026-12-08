@@ -224,12 +224,17 @@ public struct Qwen4Template: ModelTemplate {
         case let s as String:
             return quote(s)
         case let n as NSNumber:
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
-            if CFNumberIsFloatType(n) {
+            // objCType works on every Foundation (CFBoolean does not on Linux):
+            // "c" is a JSON or Swift Bool, "d"/"f" a float; integers are never "c" from JSON.
+            switch String(cString: n.objCType) {
+            case "c":
+                return n.boolValue ? "true" : "false"
+            case "d", "f":
                 let d = n.doubleValue
                 return d == d.rounded() && abs(d) < 1e15 ? String(format: "%.1f", d) : "\(d)"
+            default:
+                return n.stringValue
             }
-            return n.stringValue
         case let a as [Any]:
             return "[" + a.map(json).joined(separator: ", ") + "]"
         case let d as [String: Any]:
