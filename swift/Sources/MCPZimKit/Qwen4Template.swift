@@ -106,16 +106,21 @@ public struct Qwen4Template: ModelTemplate {
             bodyEnd = close.lowerBound
             callEnd = close.upperBound
         } else if allowImplicitClose {
-            let cut = buffer.range(of: "</tool", range: tail)
-                ?? buffer.range(of: "<|im_end|>", range: tail)
-            bodyEnd = cut?.lowerBound ?? buffer.endIndex
-            callEnd = bodyEnd
+            if let partial = buffer.range(of: "</tool", range: tail) {
+                // Keep the partial closer inside the call so history replays what the model wrote.
+                bodyEnd = partial.lowerBound
+                callEnd = buffer.range(of: ">", range: partial.upperBound..<buffer.endIndex)?.upperBound
+                    ?? buffer.endIndex
+            } else {
+                bodyEnd = buffer.range(of: "<|im_end|>", range: tail)?.lowerBound ?? buffer.endIndex
+                callEnd = bodyEnd
+            }
         } else {
             return nil
         }
         let body = String(buffer[open.upperBound..<bodyEnd])
-        guard let (name, args) = Self.parseFunction(body) else { return nil }
-        return ToolCallMatch(range: open.lowerBound..<callEnd, name: name, arguments: args)
+        guard let parsed = Self.parseFunction(body) else { return nil }
+        return ToolCallMatch(range: open.lowerBound..<callEnd, name: parsed.0, arguments: parsed.1)
     }
 
     /// Parse `<function=NAME> (<parameter=K>\nV\n</parameter>)* </function>`.

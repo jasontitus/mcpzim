@@ -91,6 +91,7 @@ final class Qwen4TemplateTests: XCTestCase {
         XCTAssertNil(t.firstToolCall(in: out))
         let m = try XCTUnwrap(t.firstToolCallAfterClip(in: out))
         XCTAssertEqual(m.arguments["place"] as? String, "North Beach")
+        XCTAssertEqual(m.range.upperBound, out.endIndex, "the partial closer stays in the replayed call")
     }
 
     func testJsonCallsInQwen3StyleAreNotMistakenForQwen4Calls() {

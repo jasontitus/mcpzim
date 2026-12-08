@@ -125,6 +125,7 @@ public final class MLXServeProvider: ModelProvider, @unchecked Sendable {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = request.body()
         urlRequest.timeoutInterval = 600
+        let req = urlRequest
 
         return AsyncThrowingStream { continuation in
             let task = Task { [weak self] in
@@ -133,7 +134,7 @@ public final class MLXServeProvider: ModelProvider, @unchecked Sendable {
                 var firstToken: Date?
                 var parser = MLXServeSSEParser()
                 do {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
                     if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                         var body = ""
                         for try await line in bytes.lines { body += line }
@@ -213,8 +214,9 @@ public final class MLXServeProvider: ModelProvider, @unchecked Sendable {
         let models = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("mlx-serve/models").path
         try? FileManager.default.createDirectory(atPath: models, withIntermediateDirectories: true)
+        // ctx 0 = mlx-serve's auto context: our tools prompt alone is ~6k tokens, past a fixed 4096.
         Thread.detachNewThread {
-            _ = mlxserve_start(models, "127.0.0.1", 8080, 4096, 1)
+            _ = mlxserve_start(models, "127.0.0.1", 8080, 0, 1)
         }
     }()
     private static func startInProcessServerOnce() { _ = startOnce }

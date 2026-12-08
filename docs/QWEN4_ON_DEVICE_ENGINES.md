@@ -22,7 +22,7 @@ points that carry over to any engine:
 | `com.apple.developer.kernel.increased-memory-limit`; expert cache = available − 2.9 GB | Without it the app is jetsam-killed | Our signed builds need the entitlement on the App ID (see `docs/SIGNED_APP_BUILDS.md`; do not change team or bundle id) |
 | A18 Pro kernels: 32-thread threadgroups for 4/8-bit expert GEMVs, serial per-column 4-bit experts, split expert execution, keep the GPU warm | Phone GPUs are occupancy-starved at decode width | Measure mlx-serve's `moe_affine4` / `gatherQmv` on A18 first; port only what loses |
 | Greedy reference check after every change | Phone kernels drift silently | `engine_ab.py --temperature 0` reports "same text as" the reference arm |
-| Context 4096 | Memory and prefill time, not the model | Our provider starts mlx-serve with ctx 4096 |
+| Context 4096 | Memory and prefill time, not the model | Too small for us: our tools prompt alone is ~6k tokens. The provider starts mlx-serve with ctx 0 (auto: the largest context whose KV fits) |
 
 TensorFold's C API (`tf_qwen4_chat`) takes user text only and keeps its own
 chat template, so it cannot run our tool loop. It is a decode-speed reference,
@@ -106,7 +106,7 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
 | Phase | Work | Exit bar |
 |---|---|---|
 | 0 (done) | qwen4_moe parse, completions timings, provider, template, A/B harness | Unit tests green; A/B on a Mac against the LAN server |
-| 1 | Link `libmlxserve.a` into the app behind `MCPZIM_MLXSERVE`; models under Application Support; ctx 4096; small dense Qwen first | App loads and chats a small model in-process; `engine_ab` numbers match the Mac-hosted run's tokens |
+| 1 | Link `libmlxserve.a` into the app behind `MCPZIM_MLXSERVE`; models under Application Support; auto context; replace the `@_silgen_name` binding with a bridging header; small dense Qwen first | App loads and chats a small model in-process; `engine_ab` numbers match the Mac-hosted run's tokens |
 | 2 | Expert streaming for `qwen4_exp` (reuse `lib/mlx-stream`'s resident + `experts.bin` split; LRU byte cap = available − 2.9 GB; forecast 2); dense at 8-bit | 35B-A3B loads under the entitlement with peak < 4.5 GiB; greedy output == Mac reference on 5 prompts |
 | 3 | Layer-major prefill for streamed experts (≤512-token blocks, dedupe per layer, warm the last row's experts) | Prefill flash bytes and tok/s improve on a 2k-token agent prompt vs window-major, same tokens |
 | 4 | A18 kernel sweep (threadgroup width, serial 4-bit experts) only where mlx-serve's kernels lose in situ | Per-shape A/B wins, parity vs fp32 truth |
@@ -135,5 +135,13 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
   parse (`"1"` becomes the number 1), matching the reference parser. A
   string-typed schema field that receives a numeric-looking value relies on
   the tool layer's coercion.
+- **Context guard.** ChatSession's exact-context guard only knows
+  `LlamaCppProvider`. A prompt past mlx-serve's context comes back as a
+  named HTTP 400 ("prompt N tokens exceeds context M"), shown as a failed
+  turn. Extend the guard to read `/v1/models` `context_length`.
+- **Synthetic tool calls.** `formatToolCall` sorts argument keys, but the
+  model writes them in its own order. A fast-path call injected by the app
+  therefore differs from what the model would have written, which costs
+  prefix-cache reuse on that turn, not correctness.
 - **Untested Swift.** No Swift toolchain was available while writing this.
   Run `swift test` in `swift/` and build the app before merging.

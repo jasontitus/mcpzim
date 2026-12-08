@@ -106,8 +106,9 @@ def run_one(eng, prompt, args):
     return {
         "ttft": ttft if ttft is not None else total,
         "total": total,
-        "prompt_tokens": t.get("prompt_n") or usage.get("prompt_tokens") or 0,
-        "cached": t.get("cached_n", details.get("cached_tokens", 0)),
+        "prompt_tokens": usage.get("prompt_tokens") or t.get("prompt_n", 0) + t.get("cache_n", 0),
+        # mlx-serve names it cached_n; llama-server cache_n (and its prompt_n excludes them).
+        "cached": t.get("cached_n", t.get("cache_n", details.get("cached_tokens", 0))),
         "prefill_tps": t.get("prompt_per_second"),
         "decode_tps": t.get("predicted_per_second") or client_decode,
         "server_clock": timings is not None,
@@ -163,10 +164,11 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--stop", action="append", default=["<|im_end|>"])
+    ap.add_argument("--stop", action="append", help="stop string (repeatable; default <|im_end|>)")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--out", help="write per-request JSONL here")
     args = ap.parse_args(argv)
+    args.stop = args.stop or ["<|im_end|>"]
 
     prompts = load_prompts(args.prompts)
     engines = args.engine

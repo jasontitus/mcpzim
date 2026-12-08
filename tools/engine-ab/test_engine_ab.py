@@ -67,6 +67,16 @@ class EngineABTest(unittest.TestCase):
         self.assertIn("| 16/40 |", rows["other"])  # usage-only cached count
         self.assertIn("| 0/4 |", rows["other"])     # different text than the first engine
 
+    def test_llama_server_cache_count_is_read_from_cache_n(self):
+        srv, _ = make_server(["a", "b"], {"prompt_n": 7, "cache_n": 3, "predicted_n": 2,
+                                          "predicted_per_second": 9.0})
+        eng = engine_ab.parse_engine(f"llama=http://127.0.0.1:{srv.server_port}")
+        args = engine_ab.argparse.Namespace(max_tokens=4, temperature=0.0, top_k=20, top_p=0.95,
+                                            stop=["<|im_end|>"], timeout=10)
+        r = engine_ab.run_one(eng, "p", args)
+        srv.shutdown(); srv.server_close()
+        self.assertEqual((r["cached"], r["prompt_tokens"]), (3, 10))
+
     def test_jsonl_prompts(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
             f.write('{"id": "a", "prompt": "p1"}\n\n{"prompt": "p2"}\n')
