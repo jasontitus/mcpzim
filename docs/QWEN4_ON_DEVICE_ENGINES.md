@@ -16,7 +16,7 @@ points that carry over to any engine:
 
 | Learning | Why it matters | Where it lands for us |
 |---|---|---|
-| Routed experts are **streamed from flash** through a bounded LRU cache (1536 MB), with read-ahead of at most 2 predicted next-layer experts | 256 experts x 40 layers cannot be resident; a phone has ~5 GB usable | mlx-serve already streams experts for other MoE plugins (`src/sdk/weights/streamed/`, opted into with `Streamed.forLoad`, `moe.bindStreamed` and `Caps.experts_stream`, as `qwen3_5` does). `qwen4_exp` does not yet: Phase 2 |
+| Routed experts are **streamed from flash** through a bounded LRU cache (1536 MB), with read-ahead of at most 2 predicted next-layer experts | 256 experts x 40 layers cannot be resident; a phone has ~5 GB usable | mlx-serve already streams experts for other MoE plugins (`src/sdk/weights/streamed/`, opted into with `Streamed.forLoad`, `moe.bindStreamed` and `Caps.experts_stream`, as `qwen3_5` does). `qwen4_exp` now does on our branch, on macOS only: Phase 2 |
 | Dense/shared matrices stay **resident at 8-bit** | Shared weights are touched every token; flash reads would dominate | Resident, but at the pack's 4 bits: 1.59 GB. At 8 bits they take 3.0 GB, which pushes the prefill peak past the app's 5.5 GB model budget (see "Will it fit in iPhone memory?") |
 | **Layer-major prefill** in blocks of ≤512 tokens: each layer runs over the whole prompt so its experts are fetched once, deduplicated | 163-token prompt: 11.9 vs 6.7 tok/s, 8.3 vs 24.1 GB of flash reads | The single largest win for a tool-heavy agent like ours (long system prompt + tool results). Phase 3 |
 | Warm the experts the last prompt token routed to | The first reply token finds its experts in memory | Phase 3, same pass |
@@ -152,12 +152,29 @@ the phone once its iOS library and MLX are built for 26.2 (phase 1).
 The branch tracks upstream `ddalcu/mlx-serve` main and keeps its own changes to
 what upstream lacks. Upstream already serves `qwen4`, `qwen4_moe` and their
 `_text` spellings on the `qwen4_exp` plugin (`src/plugins/qwen4_exp/config.zig`).
-The branch adds one change, a candidate to send upstream:
+The branch adds these changes, each a candidate to send upstream:
 
 - Streamed `/v1/completions` carries the server `timings` object, as chat
   completions does: on the usage chunk when `include_usage` is set, else on
   the finish chunk. Before this, raw-prompt benchmarks had to fall back to
   client clocks.
+- `qwen4_exp` streams its routed experts (`stream_experts`). A streamed layer
+  runs on the SDK MoE block (`src/sdk/bases/blocks/moe.zig`) over the trunk's
+  own router and gated shared expert, through `trunk/streamed.zig`. The load
+  never reads the routed banks. The plugin declares `Caps.experts_stream` for
+  MLX MoE packs and refuses tensor parallel, Thunderbolt parts and outside
+  quant packs by name. The MTP head's experts stay resident.
+- An SDK fix found on the way: the streamed MoE arm read its routes from a
+  strided array as if contiguous, so wherever the fused router declines, a
+  streamed call of several rows paired experts with the wrong weights
+  (`hostIds`, a contiguous copy first).
+- `qwen4_exp` declares `Caps.prompt_last_row`: a prompt's LM head projects its
+  last 32 rows, not the whole chunk (finding 3 below).
+
+What still needs Apple hardware: every check above ran on Linux on the CPU.
+mlx-serve's conformance suite (streamed vs in-memory logits at one slot and
+16 batched) and the Metal arms skip there, and need a run on a Mac before
+these go upstream.
 
 An earlier commit gave the qwen4 parse transformers' layout defaults for
 configs that omit `layer_types` or `split_ngram_parts`. It was reverted to keep
@@ -221,7 +238,8 @@ the streamed plan fits but is not roomy until a device run measures them.
 
 Findings that change the phase 2 plan, each verified in mlx-serve's source:
 
-1. **Experts are copied, and streaming is macOS-only.** The `qwen4_exp` load
+1. **Experts are copied, and streaming is macOS-only.** (Phase 2: `qwen4_exp`
+   now streams on macOS; the iOS build of the stream remains.) The `qwen4_exp` load
    evaluates every trunk, expert, MTP and vision weight into MLX buffers
    (`trunk_load.zig`). The SDK's streamed banks build only on macOS
    (`sdk/weights/streamed.zig`: `built = os.tag == .macos`), and `qwen4_exp`
@@ -231,7 +249,8 @@ Findings that change the phase 2 plan, each verified in mlx-serve's source:
    `loadQwen4Mtp` runs whenever the pack carries the head, and the streamed
    pack reader skips `mtp.` keys. On the phone, skip the head or stream its
    experts: 0.48 GB.
-3. **Prompt logits are projected for every row of the last chunk.** The
+3. **Prompt logits are projected for every row of the last chunk.** (Fixed on
+   the branch: the head now reads the last 32 rows.) The
    qwen4 forward runs the LM head over the whole chunk, then slices the last
    row (`shapeLogits`). The plugin does not declare `prompt_last_row`. At a
    248k vocabulary that is 485 KB a row: 254 MB at chunk 512, 4 GB at 8192.
@@ -300,7 +319,7 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
 |---|---|---|
 | 0 (done) | Completions timings, provider, template, A/B harness, memory budget (`tools/qwen4-memory/`) | Unit tests green; A/B on a Mac against the LAN server |
 | 1 | Link `libmlxserve.a` into the app behind `MCPZIM_MLXSERVE`; models under Application Support; auto context; replace the `@_silgen_name` binding with a bridging header; small dense Qwen first | App loads and chats a small model in-process; `engine_ab` numbers match the Mac-hosted run's tokens |
-| 2 | Expert streaming for `qwen4_exp` through the SDK's streamed banks (`src/sdk/weights/streamed/`, wired the way `qwen3_5` is): build the streamed source on iOS too; a streamed arm in the plugin's own `trunk/moe.zig`; `Caps.experts_stream`; rows per layer from the memory left (21 ≈ 1536 MB); MTP head skipped on the phone; PLE warm skipped when the table outgrows RAM; last-row prompt logits. Dense stays at the pack's 4 bits. Send each piece upstream | 35B-A3B loads under the entitlement with `phys_footprint` peak < 5.0 GB at 8k context (budget: 4.7 to 5.0); greedy output == Mac reference on 5 prompts |
+| 2 | Expert streaming for `qwen4_exp` through the SDK's streamed banks (`src/sdk/weights/streamed/`, wired the way `qwen3_5` is). Done on the branch, verified on Linux CPU only: the streamed arm (the SDK MoE block), `Caps.experts_stream`, last-row prompt logits. Left: Mac conformance; build the streamed source on iOS; rows per layer from the memory left (21 ≈ 1536 MB); MTP head skipped on the phone; PLE warm skipped when the table outgrows RAM. Dense stays at the pack's 4 bits. Send each piece upstream | 35B-A3B loads under the entitlement with `phys_footprint` peak < 5.0 GB at 8k context (budget: 4.7 to 5.0); greedy output == Mac reference on 5 prompts |
 | 3 | Layer-major prefill for streamed experts (≤512-token blocks, dedupe per layer, warm the last row's experts) | Prefill flash bytes and tok/s improve on a 2k-token agent prompt vs window-major, same tokens |
 | 4 | A18 kernel sweep (threadgroup width, serial 4-bit experts) only where mlx-serve's kernels lose in situ | Per-shape A/B wins, parity vs fp32 truth |
 
