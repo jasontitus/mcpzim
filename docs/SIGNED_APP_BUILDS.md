@@ -93,6 +93,21 @@ MCPZIM_APP_PATH="$PWD/ios/build-bonsai/Build/Products/Debug-iphoneos/MCPZimChat.
 that the process stays alive. Its default device UUID is the current iPhone;
 override it with `MCPZIM_DEVICE_UUID` when needed.
 
+### Optional: the TensorFold Qwen4 engine
+
+The "Qwen4 35B-A3B (TensorFold)" model is compiled in only when its engine is
+staged (details: `docs/QWEN4_ON_DEVICE_ENGINES.md`). Before the build above:
+
+```sh
+TENSORFOLD_REPO=~/src/tensorfold ios/scripts/stage-tensorfold.sh
+(cd ios && xcodegen generate)   # once, for TensorFoldProvider.swift and TensorFold/Engine.xcconfig
+```
+
+After `xcodegen generate`, check the Mac target's team as above. Staging is
+local and git-ignored, and it applies to every `iphoneos` build, TestFlight
+archives included: run `ios/scripts/stage-tensorfold.sh --remove` before a
+TestFlight upload unless that build is meant to carry the engine.
+
 ## TestFlight: archive, sign, and upload
 
 The TestFlight build uses the same iOS target and bundle ID as phone

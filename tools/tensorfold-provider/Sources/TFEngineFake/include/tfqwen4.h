@@ -12,7 +12,7 @@ typedef struct {
     uint32_t generated;
     int32_t error_code;
     char error_name[64];
-    // chat turns only: tokens prefilled this turn, tokens the stream holds after it, prefill rate
+    // chat, complete and prime turns: tokens prefilled this turn, tokens the stream holds after it, prefill rate
     uint32_t prompt_tokens, context_tokens;
     double prefill_tokens_per_second;
     // chat and complete turns: tokens the stream already held when the turn started (not prefilled again)

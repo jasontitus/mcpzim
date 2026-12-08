@@ -77,7 +77,8 @@ between its `[Perf]` rows (`runtime=tensorfold`) and mlx-serve's.
 
 **Engine API** (jasontitus/tensorfold, branch `claude/vibrant-brown-syo1wt`,
 based on TensorFold's `phone-preview`, the engine the TensorFold iPhone app
-pins):
+pins; TensorFold's `docs/ios-phone.md`, "Embedding the Engine in Your Own
+App", documents it there):
 
 - `tf_qwen4_complete(session, prompt, len, max_new, temperature, piece, user,
   stats)`: one turn on a prompt the caller rendered. Control tokens are parsed,
@@ -108,7 +109,8 @@ TENSORFOLD_REPO=~/src/tensorfold ios/scripts/stage-tensorfold.sh
 cd ios && xcodegen generate     # then build MCPZimChat for a device
 ```
 
-The script builds `libtfqwen4.a` and copies it, its header and
+Signed device and TestFlight builds: `docs/SIGNED_APP_BUILDS.md`, "Optional:
+the TensorFold Qwen4 engine". The script builds `libtfqwen4.a` and copies it, its header and
 `Staged.xcconfig` into `ios/TensorFold/` (git-ignored). The target's
 `TensorFold/Engine.xcconfig` includes that file when present. It defines
 `MCPZIM_TENSORFOLD` and links the library for `iphoneos` only: the library is
