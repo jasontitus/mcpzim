@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on device: engines, switching, benchmarking
 
-Status: provider, template, stream parser and A/B harness landed; the
+Status: provider, template, stream parser, A/B harness and memory budget landed; the
 in-process mlx-serve iPhone build is a phased plan (below). MCPZimKit and its
 872 tests (the new template and stream tests included) pass under Swift 6.4.3
 on Linux; the provider type-checks there with and without `MCPZIM_MLXSERVE`.
@@ -16,14 +16,14 @@ points that carry over to any engine:
 | Learning | Why it matters | Where it lands for us |
 |---|---|---|
 | Routed experts are **streamed from flash** through a bounded LRU cache (1536 MB), with read-ahead of at most 2 predicted next-layer experts | 256 experts x 40 layers cannot be resident; a phone has ~5 GB usable | mlx-serve already streams experts for other MoE plugins (`src/sdk/weights/streamed/`, opted into with `Streamed.forLoad`, `moe.bindStreamed` and `Caps.experts_stream`, as `qwen3_5` does). `qwen4_exp` does not yet: Phase 2 |
-| Dense/shared matrices stay **resident at 8-bit** | Shared weights are touched every token; flash reads would dominate | 8-bit dense mirror of the pack, or a mixed pack (4-bit experts, 8-bit dense) |
+| Dense/shared matrices stay **resident at 8-bit** | Shared weights are touched every token; flash reads would dominate | Resident, but at the pack's 4 bits: 1.59 GB. At 8 bits they take 3.0 GB, which pushes the prefill peak past the app's 5.5 GB model budget (see "Will it fit in iPhone memory?") |
 | **Layer-major prefill** in blocks of ≤512 tokens: each layer runs over the whole prompt so its experts are fetched once, deduplicated | 163-token prompt: 11.9 vs 6.7 tok/s, 8.3 vs 24.1 GB of flash reads | The single largest win for a tool-heavy agent like ours (long system prompt + tool results). Phase 3 |
 | Warm the experts the last prompt token routed to | The first reply token finds its experts in memory | Phase 3, same pass |
 | **Prime the system prompt** right after load | Our system prompt + tool schema is ~2-3k tokens; at phone prefill rates that is minutes | mlx-serve's prefix cache (+ SSD tier) does this once and keeps it across launches; the app sends the system turn at load |
-| `com.apple.developer.kernel.increased-memory-limit`; expert cache = available − 2.9 GB | Without it the app is jetsam-killed | Our signed builds need the entitlement on the App ID (see `docs/SIGNED_APP_BUILDS.md`; do not change team or bundle id) |
+| `com.apple.developer.kernel.increased-memory-limit`; expert cache = available − 2.9 GB | Without it the app is jetsam-killed | The app already carries it and `extended-virtual-addressing` (`MCPZimChat-iOS.entitlements`). With it iOS caps the process at 6144 MiB whatever the RAM (`DeviceProfile.swift`). mlx-serve sizes the expert cache in slot rows per layer, not bytes: 21 rows is TensorFold's 1536 MB |
 | A18 Pro kernels: 32-thread threadgroups for 4/8-bit expert GEMVs, serial per-column 4-bit experts, split expert execution, keep the GPU warm | Phone GPUs are occupancy-starved at decode width | Measure mlx-serve's `moe_affine4` / `gatherQmv` on A18 first; port only what loses |
 | Greedy reference check after every change | Phone kernels drift silently | `engine_ab.py --temperature 0` reports "same text as" the reference arm |
-| Context 4096 | Memory and prefill time, not the model | Too small for us: our tools prompt alone is ~6k tokens. The provider starts mlx-serve with ctx 0 (auto: the largest context whose KV fits) |
+| Context 4096 | Memory and prefill time, not the model | Too small for us: our tools prompt alone is ~6k tokens. On the phone, pin 8k to 16k: KV and QSA state cost 22.4 KB a token, and at 32k the prefill peak passes the app budget. The LAN provider can keep ctx 0 (auto) |
 
 TensorFold's C API (`tf_qwen4_chat`) takes user text only and keeps its own
 chat template, so it cannot run our tool loop. It is a decode-speed reference,
@@ -66,27 +66,118 @@ still `A6G8H8NGAM`.
 
 ## mlx-serve changes (branch `claude/vibrant-brown-syo1wt`)
 
-The branch is merged with upstream `ddalcu/mlx-serve` main. Upstream already
-serves `qwen4`, `qwen4_moe` and their `_text` spellings on the `qwen4_exp`
-plugin (`src/plugins/qwen4_exp/config.zig`). Its parse takes transformers' QSA
-defaults (MoE: 4 heads, hd 256, budget 2048, ratio 4), reads the attention
-period from `layer_types`, and refuses a multi-head indexer key by name. The
-branch adds only what upstream lacks:
+The branch tracks upstream `ddalcu/mlx-serve` main and keeps its own changes to
+what upstream lacks. Upstream already serves `qwen4`, `qwen4_moe` and their
+`_text` spellings on the `qwen4_exp` plugin (`src/plugins/qwen4_exp/config.zig`).
+The branch adds one change, a candidate to send upstream:
 
-- A Qwen4 or Qwen4-MoE config that omits both `layer_types` and
-  `full_attention_interval` takes the reference's period of 4. Before this,
-  every layer ran as full attention. Qwen4-MoE also takes the reference
-  class's 512 n-gram parts when `split_ngram_parts` is omitted (upstream
-  defaulted to 128). Both the plugin parse and the engine's own parse apply
-  the defaults, and a test pins the two parses equal. Released packs are
-  unaffected: `Qwen/Qwen4-35B-A3B` and its MLX conversions spell every key,
-  and their values are not the class defaults (`split_ngram_parts` 128,
-  `indexer_head_dim` 128). Only a trimmed or hand-written config reaches
-  these defaults, and it now parses as transformers would parse it.
 - Streamed `/v1/completions` carries the server `timings` object, as chat
   completions does: on the usage chunk when `include_usage` is set, else on
   the finish chunk. Before this, raw-prompt benchmarks had to fall back to
   client clocks.
+
+An earlier commit gave the qwen4 parse transformers' layout defaults for
+configs that omit `layer_types` or `split_ngram_parts`. It was reverted to keep
+the parse identical to upstream's: released Qwen4 packs spell every key.
+
+## Will it fit in iPhone memory?
+
+Short answer: mlx-serve as it stands on upstream cannot serve
+Qwen4-35B-A3B on an iPhone, and refuses the load cleanly. With expert streaming
+wired for `qwen4_exp` (phase 2), the budget fits an 8 GB iPhone on paper:
+4.1 GB while decoding and 5.0 GB at the prefill peak, against a 6.4 GB process
+cap and the app's 5.5 GB model budget. TensorFold measured 4.3 GiB (4.6 GB).
+Everything below is computed, not measured on a device.
+
+How it was checked (`tools/qwen4-memory/`, test: `pypy3
+tools/qwen4-memory/test_qwen4_budget.py`):
+
+- Every tensor of `mlx-community/Qwen4-35B-A3B-4bit` is sized from its
+  `config.json` and the reference model's shapes (4-bit affine, group 64,
+  bf16 scales and biases). The sum matches the pack's published `total_size`,
+  32,154,633,936 bytes, within 0.03%.
+- KV, QSA state, GDN state, the load preflight and the prefill reserve are
+  mlx-serve's own arithmetic, printed by a probe test against the same config
+  (`mlx_serve_bill_probe.zig`).
+
+What the 32.2 GB pack is made of:
+
+| Component | Size | Touched per token |
+|---|---|---|
+| Routed experts, 40 layers x 256 (1.77 MB each) | 18.12 GB | 8 per layer, 320 in all (~0.57 GB of reads if none is cached) |
+| PLE n-gram table (160M rows x 128, one layer) | 11.52 GB | 16 rows of 72 bytes |
+| Dense trunk: attention, GDN, shared experts, routers, hyper-connections | 1.02 GB | all |
+| `embed_tokens` + `lm_head` | 0.57 GB | one row + all |
+| MTP head (one layer, its own 256 experts) | 0.48 GB | speculative decode only |
+| Vision tower | 0.45 GB | images only |
+
+Per slot at run time: 20,480 bytes a token of bf16 KV (10 attention layers),
+1,920 bytes a token of QSA state, 64 MB of f32 GDN state, 80 KB of QSA ring.
+
+| Arm (8k context) | Weights in memory | Load needs | Decode peak | Prefill peak | Verdict |
+|---|---|---|---|---|---|
+| Upstream today: every weight copied into MLX buffers | 20.19 GB | 23.8 GB | 21.1 GB | 22.0 GB | Preflight refuses the load: iOS reports at most the 6.4 GB cap free. An error, not a jetsam kill |
+| Streamed, 21 expert rows a layer, MTP and vision not loaded | 3.16 GB | 4.6 GB | 4.1 GB | 5.0 GB | Fits: 0.5 GB under the app's 5.5 GB model budget, 1.4 GB under the cap |
+| Same, prompt logits for the last row only | 3.16 GB | 4.6 GB | 4.1 GB | 4.7 GB | Fits |
+| Streamed at 16k context | 3.16 GB | 4.6 GB | 4.3 GB | 5.2 GB | Fits |
+| Streamed at 32k context | 3.16 GB | 4.6 GB | 4.6 GB | 5.7 GB | Over the app budget |
+| Streamed with 8-bit dense weights | 4.58 GB | 6.2 GB | 5.5 GB | 6.4 GB | Over the app budget; at the cap |
+| Streamed with `stream_experts: on` (a quarter of the experts, 64 rows) | 6.21 GB | 8.1 GB | 7.1 GB | 8.0 GB | Refused at load |
+
+The peaks add the iOS entry's own caps: the MLX buffer cache limit (384 MiB),
+the RAM prefix cache (256 MiB) and the engine's prefill reserve at chunk 512.
+That reserve is 1.0 GB, including mlx-serve's 512 MiB runtime floor. The
+load pins chunk 512 itself (`pinPrefillChunk`, read by every forward). The
+next rung's 1.3 GB reserve would need a quarter share of 5.2 GB beyond the
+weights, which no phone has.
+
+What the numbers do not include: the engine's process baseline (Metal, the
+248k-entry tokenizer, threads) and the app's own resident set (ZIM readers,
+TTS, speech recognizer). The 0.5 GB under the app budget has to hold both, so
+the streamed plan fits but is not roomy until a device run measures them.
+
+Findings that change the phase 2 plan, each verified in mlx-serve's source:
+
+1. **Experts are copied, and streaming is macOS-only.** The `qwen4_exp` load
+   evaluates every trunk, expert, MTP and vision weight into MLX buffers
+   (`trunk_load.zig`). The SDK's streamed banks build only on macOS
+   (`sdk/weights/streamed.zig`: `built = os.tag == .macos`), and `qwen4_exp`
+   does not declare `Caps.experts_stream`. Its MoE is a plugin-owned fork
+   (`trunk/moe.zig`), so `moe.bindStreamed` does not apply as-is.
+2. **The MTP head always loads, and its experts are never streamed.**
+   `loadQwen4Mtp` runs whenever the pack carries the head, and the streamed
+   pack reader skips `mtp.` keys. On the phone, skip the head or stream its
+   experts: 0.48 GB.
+3. **Prompt logits are projected for every row of the last chunk.** The
+   qwen4 forward runs the LM head over the whole chunk, then slices the last
+   row (`shapeLogits`). The plugin does not declare `prompt_last_row`. At a
+   248k vocabulary that is 485 KB a row: 254 MB at chunk 512, 4 GB at 8192.
+   The prefill bill has no logits term, so the chunk chooser cannot see it.
+   Slicing the final hidden row before the head is a small upstream change
+   that helps every Mac too.
+4. **The PLE table is read in place, then warmed whole.** The embedded n-gram
+   rows are `pread` from the shards per token, never copied. The GPU arm
+   declines on a phone, as it should. But a background warm reads all 11.5 GB
+   through the page cache at every launch, and `/health` reports `warming`
+   until it ends. On an 8 GB phone that is seconds of flash traffic for pages
+   it cannot keep. The warm should be skipped when the table is larger than
+   RAM.
+5. **The expert cache knob is rows per layer, not bytes.** `stream_experts:
+   on` means a quarter of the experts per layer, 4.5 GB here. The phone
+   needs `{"rows": N}`, with N picked from the memory left after the
+   rest. 21 rows is TensorFold's 1536 MB.
+6. **The iOS entry never calls the engine's `configure`.** `--ple-gpu`,
+   `--prefill-chunk`, `--kv-quant` and `--gpu-ceiling-gib` keep their
+   defaults on iOS. The defaults happen to be right for the phone, apart from
+   the PLE warm (finding 4). Whether the iOS entry loads the vision tower for
+   a model chosen later, or only skips it for the initial placeholder, is not
+   yet checked.
+
+Device verification, once phase 1 links `libmlxserve.a`: log
+`phys_footprint`, its peak (`ledger_phys_footprint_peak`) and
+`os_proc_available_memory()` at load, after a 2k-token prompt and after 200
+decoded tokens. Compare each with the tool's line items, at 8k and 16k
+context.
 
 ## Benchmarking engines
 
@@ -118,21 +209,20 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
 
 | Phase | Work | Exit bar |
 |---|---|---|
-| 0 (done) | Qwen4 layout defaults, completions timings, provider, template, A/B harness | Unit tests green; A/B on a Mac against the LAN server |
+| 0 (done) | Completions timings, provider, template, A/B harness, memory budget (`tools/qwen4-memory/`) | Unit tests green; A/B on a Mac against the LAN server |
 | 1 | Link `libmlxserve.a` into the app behind `MCPZIM_MLXSERVE`; models under Application Support; auto context; replace the `@_silgen_name` binding with a bridging header; small dense Qwen first | App loads and chats a small model in-process; `engine_ab` numbers match the Mac-hosted run's tokens |
-| 2 | Expert streaming for `qwen4_exp` through the SDK's streamed banks (`src/sdk/weights/streamed/`, wired the way `qwen3_5` is; its trunk is a plugin-owned copy, so the bind goes in `trunk_load.zig`; LRU byte cap = available − 2.9 GB; forecast 2); dense at 8-bit | 35B-A3B loads under the entitlement with peak < 4.5 GiB; greedy output == Mac reference on 5 prompts |
+| 2 | Expert streaming for `qwen4_exp` through the SDK's streamed banks (`src/sdk/weights/streamed/`, wired the way `qwen3_5` is): build the streamed source on iOS too; a streamed arm in the plugin's own `trunk/moe.zig`; `Caps.experts_stream`; rows per layer from the memory left (21 ≈ 1536 MB); MTP head skipped on the phone; PLE warm skipped when the table outgrows RAM; last-row prompt logits. Dense stays at the pack's 4 bits. Send each piece upstream | 35B-A3B loads under the entitlement with `phys_footprint` peak < 5.0 GB at 8k context (budget: 4.7 to 5.0); greedy output == Mac reference on 5 prompts |
 | 3 | Layer-major prefill for streamed experts (≤512-token blocks, dedupe per layer, warm the last row's experts) | Prefill flash bytes and tok/s improve on a 2k-token agent prompt vs window-major, same tokens |
 | 4 | A18 kernel sweep (threadgroup width, serial 4-bit experts) only where mlx-serve's kernels lose in situ | Per-shape A/B wins, parity vs fp32 truth |
 
 ## Risks found by adversarial review
 
 - **Silent wrong layout.** A config that leaves out a key still loads and
-  still produces tokens, just possibly the wrong ones. Without the QSA
-  defaults, attention ran dense past 2048 tokens (upstream fixed this);
-  without the period of 4, every layer ran as full attention (fixed on the
-  branch). Released configs spell every key, and their values differ from
-  the class defaults, so a trimmed config can still be wrong. Keep the
-  pack's own `config.json`.
+  still produces tokens, just possibly the wrong ones. Upstream takes
+  transformers' QSA defaults and reads the attention period from
+  `layer_types`. A config with neither `layer_types` nor
+  `full_attention_interval` still runs every layer as full attention there.
+  Released configs spell every key, so keep the pack's own `config.json`.
 - **Special tokens in raw-prompt mode.** `/v1/completions` tokenizes special
   markers in the prompt. That is required for our rendered template, but it
   also means a ZIM article or user text containing `<|im_end|>` becomes a real
@@ -144,9 +234,13 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
 - **Memory accounting.** With a LAN server, `approximateMemoryMB` is 0, so the
   app's memory guard ignores the engine. In-process (phase 1+), the guard must
   read mlx-serve's `/props` memory instead.
-- **iOS mmap/VA limits.** A 47 GB pack cannot be mapped whole on iOS. Expert
-  streaming has to use pread into a bounded arena (TensorFold does this), not
-  mmap.
+- **iOS mmap/VA limits.** A 32 GB pack cannot be mapped whole on iOS.
+  mlx-serve already reads the PLE table with `pread`. Its streamed expert
+  source also uses uncached `pread` into slot rows, so phase 2 needs no
+  mapping of the shards.
+- **Memory margin.** The streamed budget leaves 0.5 GB under the app's model
+  budget for the engine's process baseline and the app's own resident set,
+  neither measured. TensorFold's 4.3 GiB was a bare test app.
 - **Value typing in tool calls.** Parameter values decode as JSON when they
   parse (`"1"` becomes the number 1), matching the reference parser. A
   string-typed schema field that receives a numeric-looking value relies on
