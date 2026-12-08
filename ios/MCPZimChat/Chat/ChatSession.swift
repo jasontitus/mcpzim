@@ -1910,6 +1910,19 @@ public final class ChatSession {
             providers.append(FoundationModelsProvider())
             providers.append(FoundationModelsProvider(useNativeTools: true))
         }
+        // Qwen4 35B-A3B served by mlx-serve (a Mac/LAN server at Settings'
+        // `mlxServeBaseURL`, or in-process with MCPZIM_MLXSERVE). Same
+        // rendered prompt as every other engine, so `[Perf]` rows compare
+        // engines. The phone needs mlx-serve's streamed experts first:
+        // docs/QWEN4_ON_DEVICE_ENGINES.md.
+        providers.append(MLXServeProvider(
+            id: "qwen4-35b-a3b-mlxserve",
+            displayName: "Qwen4 35B-A3B (mlx-serve)",
+            serverModel: UserDefaults.standard.string(forKey: "mlxServeModel")
+                ?? "mlx-community/Qwen4-35B-A3B-4bit",
+            approximateMemoryMB: 0,
+            template: Qwen4Template(),
+            samplingProfile: GenerationSamplingProfile(temperature: 1.0, topP: 0.95, topK: 20)))
         providers.append(mock)
         self.models = providers
         // Gemma 4 is the intended runtime; Apple Foundation Models is
