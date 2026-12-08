@@ -1,0 +1,1 @@
+../../../../ios/MCPZimChat/Providers/ModelProvider.swift

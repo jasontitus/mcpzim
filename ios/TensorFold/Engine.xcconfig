@@ -1,0 +1,4 @@
+// TensorFold's Qwen4 engine (TensorFoldProvider) links into iPhone device builds once
+// ios/scripts/stage-tensorfold.sh has staged libtfqwen4.a, tfqwen4.h and Staged.xcconfig here.
+// Without them this file sets nothing and the app builds as before.
+#include? "Staged.xcconfig"

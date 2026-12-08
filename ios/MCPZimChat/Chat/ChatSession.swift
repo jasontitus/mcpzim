@@ -1923,6 +1923,12 @@ public final class ChatSession {
             approximateMemoryMB: 0,
             template: Qwen4Template(),
             samplingProfile: GenerationSamplingProfile(temperature: 1.0, topP: 0.95, topK: 20)))
+        #if MCPZIM_TENSORFOLD
+        // The same model on TensorFold's engine, in-process (iPhone device
+        // builds after ios/scripts/stage-tensorfold.sh). Same rendered
+        // prompt, so its `[Perf]` rows compare with mlx-serve's.
+        providers.append(TensorFoldProvider())
+        #endif
         providers.append(mock)
         self.models = providers
         // Gemma 4 is the intended runtime; Apple Foundation Models is

@@ -62,3 +62,8 @@ ios/MCPZimChat/GoogleService-Info-Mac.plist
 # `git add -A ios/` sweeps in gigabytes of SPM checkouts (and trips the
 # embedded-repo warning). Caught 2026-08-13.
 ios/build-*/
+
+# TensorFold engine staged by ios/scripts/stage-tensorfold.sh (built per checkout, not vendored).
+ios/TensorFold/libtfqwen4.a
+ios/TensorFold/tfqwen4.h
+ios/TensorFold/Staged.xcconfig

@@ -9,6 +9,11 @@
 
 #import "../Voice/ObjCExceptionWrapper.h"
 
+// TensorFold's Qwen4 engine (TensorFoldProvider), when ios/scripts/stage-tensorfold.sh has staged it.
+#if __has_include("../../TensorFold/tfqwen4.h")
+#include "../../TensorFold/tfqwen4.h"
+#endif
+
 #if __has_include(<zim/archive.h>)
 
 #import <Foundation/Foundation.h>

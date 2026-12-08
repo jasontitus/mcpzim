@@ -91,6 +91,11 @@ targets:
   MCPZimChat:
     type: application
     platform: iOS
+    # Links TensorFold's Qwen4 engine into device builds once ios/scripts/stage-tensorfold.sh
+    # has staged it; sets nothing otherwise.
+    configFiles:
+      Debug: TensorFold/Engine.xcconfig
+      Release: TensorFold/Engine.xcconfig
     scheme:
       testTargets: []
       gatherCoverageData: false

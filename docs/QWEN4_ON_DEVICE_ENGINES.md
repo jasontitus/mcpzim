@@ -1,10 +1,11 @@
 # Qwen4-35B-A3B on device: engines, switching, benchmarking
 
-Status: provider, template, stream parser, A/B harness and memory budget landed; the
-in-process mlx-serve iPhone build is a phased plan (below). MCPZimKit and its
-872 tests (the new template and stream tests included) pass under Swift 6.4.3
-on Linux; the provider type-checks there with and without `MCPZIM_MLXSERVE`.
-The app target itself still needs a Mac build.
+Status: two engines behind one template. TensorFold's engine runs in-process
+on the iPhone today (`TensorFoldProvider`, below); mlx-serve runs as a Mac/LAN
+server, and its in-process iPhone build is a phased plan. MCPZimKit and its
+872 tests pass under Swift 6.4.3 on Linux; the mlx-serve provider type-checks
+there, and the TensorFold provider's 9 tests pass there against a fake engine.
+The app target itself still needs a Mac build and a device run.
 
 ## What TensorFold learned running Qwen4 on an 8 GB iPhone
 
@@ -25,18 +26,20 @@ points that carry over to any engine:
 | Greedy reference check after every change | Phone kernels drift silently | `engine_ab.py --temperature 0` reports "same text as" the reference arm |
 | Context 4096 | Memory and prefill time, not the model | Too small for us: our tools prompt alone is ~6k tokens. On the phone, pin 8k to 16k: KV and QSA state cost 22.4 KB a token, and at 32k the prefill peak passes the app budget. The LAN provider can keep ctx 0 (auto) |
 
-TensorFold's C API (`tf_qwen4_chat`) takes user text only and keeps its own
-chat template, so it cannot run our tool loop. It is a decode-speed reference,
-not a drop-in engine for MCPZim.
+TensorFold's original C API (`tf_qwen4_chat`) takes user text only and keeps
+its own chat template, so it cannot run our tool loop. Our TensorFold branch adds
+`tf_qwen4_complete`, which takes the prompt we render (next section).
 
 ## Engine architecture in MCPZim
 
 ```
 ChatSession ── ModelProvider ──┬─ LlamaCppProvider / MLX providers (existing)
-                               └─ MLXServeProvider ── HTTP /v1/completions ── mlx-serve
-                                        │                                  (Mac on LAN today,
-                                        │                                   in-process on iPhone: phase 1)
-                                        └─ Qwen4Template (MCPZimKit) renders the prompt + parses tool calls
+                               ├─ MLXServeProvider ── HTTP /v1/completions ── mlx-serve
+                               │        │                                  (Mac on LAN today,
+                               │        │                                   in-process on iPhone: phase 1)
+                               └─ TensorFoldProvider ── tf_qwen4_complete ── libtfqwen4.a (in-process, iPhone)
+                                        │
+                                        └─ both: Qwen4Template (MCPZimKit) renders the prompt + parses tool calls
 ```
 
 - **One template, any engine.** `Qwen4Template` renders the exact bytes of the
@@ -54,8 +57,8 @@ ChatSession ── ModelProvider ──┬─ LlamaCppProvider / MLX providers (
 - **Settings** (UserDefaults): `mlxServeBaseURL` (default
   `http://127.0.0.1:8080`), `mlxServeModel` (default
   `mlx-community/Qwen4-35B-A3B-4bit`, an mlx-serve discovery id or a path).
-- **Engine switch** = pick "Qwen4 35B-A3B (mlx-serve)" in the model picker.
-  It never becomes the default model.
+- **Engine switch** = pick "Qwen4 35B-A3B (mlx-serve)" or "Qwen4 35B-A3B
+  (TensorFold)" in the model picker. Neither becomes the default model.
 - The in-process server compiles only with `MCPZIM_MLXSERVE` defined and
   `libmlxserve.a` linked (`mlxserve_start` from mlx-serve's `src/ios_lib.zig`).
   Without it the provider talks to whatever `mlxServeBaseURL` points at.
@@ -63,6 +66,84 @@ ChatSession ── ModelProvider ──┬─ LlamaCppProvider / MLX providers (
 New Swift files are not in `ios/MCPZimChat.xcodeproj` until someone runs
 `xcodegen generate` in `ios/` on a Mac. Then check the Mac target's team is
 still `A6G8H8NGAM`.
+
+## TensorFold engine (in-process on the iPhone)
+
+`TensorFoldProvider` (`ios/MCPZimChat/Providers/TensorFoldProvider.swift`)
+links TensorFold's Qwen4 Metal engine into the app. It is the engine that
+already runs this model on an iPhone. The provider hands `Qwen4Template`'s
+rendered prompt to `tf_qwen4_complete`, so the engine is the only difference
+between its `[Perf]` rows (`runtime=tensorfold`) and mlx-serve's.
+
+**Engine API** (jasontitus/tensorfold, branch `claude/vibrant-brown-syo1wt`,
+based on TensorFold's `phone-preview`, the engine the TensorFold iPhone app
+pins):
+
+- `tf_qwen4_complete(session, prompt, len, max_new, temperature, piece, user,
+  stats)`: one turn on a prompt the caller rendered. Control tokens are parsed,
+  so tool results keep their own role. The stream is kept when the prompt
+  extends the last prompt and reply, closed by `<|im_end|>`. Any other prompt
+  starts the stream over, which costs time, not correctness. Prefill and decode
+  are the same code as `tf_qwen4_chat`, so TensorFold's measured speeds carry
+  over.
+- `stats.reused_tokens`: the tokens the stream already held, reported as
+  `reusedTokens`. A turn that should have extended the last one but shows
+  `reused=0` means the app re-rendered the last reply differently from what
+  the model wrote.
+- The branch also fixes a stale-state bug: after a turn refused for room
+  (`ContextFull`) once the stream had been reset, the next turn could feed the
+  old conversation's tail onto an empty stream.
+- `tfqwen4.h` gained `extern "C"` guards: the app's bridging header is
+  imported as Objective-C++, which otherwise asks for C++-mangled names the
+  library does not export.
+- `qwen4-app-check MODEL_DIR complete` (macOS) checks that the reply on the
+  chat render matches `tf_qwen4_chat`'s, that a tool turn feeds only its
+  suffix and its stream equals the whole prompt's tokens, and that a refused
+  turn keeps nothing.
+
+**Build and stage** (on a Mac, with Zig 0.17.0, the version TensorFold's build requires):
+
+```sh
+TENSORFOLD_REPO=~/src/tensorfold ios/scripts/stage-tensorfold.sh
+cd ios && xcodegen generate     # then build MCPZimChat for a device
+```
+
+The script builds `libtfqwen4.a` and copies it, its header and
+`Staged.xcconfig` into `ios/TensorFold/` (git-ignored). The target's
+`TensorFold/Engine.xcconfig` includes that file when present. It defines
+`MCPZIM_TENSORFOLD` and links the library for `iphoneos` only: the library is
+aarch64-ios, with no simulator or Mac slice. Without staging, nothing changes.
+`stage-tensorfold.sh --remove` unstages. The script refuses an engine whose
+`tfqwen4.h` differs from the copy in `tools/tensorfold-provider/`. The stats
+struct is shared memory, so a silent layout change would corrupt it.
+
+**Model**: TensorFold's pack `RadixArk/Qwen4-35B-A3B-NVFP4` (46.9 GB), the
+folder copied into the app's Documents through Finder, as ZIM files are. The
+provider takes the first Documents folder whose `config.json` says `qwen4*`,
+or `tensorFoldModelDir` (a folder name or an absolute path).
+
+**Memory**: the expert cache is 1536 MB (`tensorFoldExpertCacheMB`),
+shrunk at load to the memory left after the engine's own 2.9 GB,
+the context's state and 700 MB the app keeps free. ChatSession refuses a
+turn below 700 MB available, so a cache sized to every last megabyte, as the
+TensorFold app sizes it, would stop every turn. Context is 16K
+(`tensorFoldContext`): our tools prompt alone is ~6k tokens, past
+TensorFold's 4096. The 16K state cost is an estimate until measured.
+
+**Sampling**: the engine takes only the temperature (1.0 with the model's
+profile, the caller's otherwise; <= 0 is greedy). Top-k 20 and top-p 0.95 are
+fixed in the engine, which is Qwen4's own recipe.
+
+**Tests**: `cd tools/tensorfold-provider && swift test` (macOS) runs the
+app's provider source against a fake engine built from that header:
+streaming, stats, stop sequences, max tokens, cancellation, `ContextFull`,
+model discovery and cache sizing.
+
+**NAX**: the iPhone 17 Pro Max's A19 Pro has NAX, and MLX enables it from
+iOS 26.2 on (gen 18 phone GPUs). TensorFold's library and its test app now
+target iOS 26.2. TensorFold's Qwen4 kernels do not use NAX yet, though, so
+for TensorFold the higher target is only a floor. mlx-serve will use NAX on
+the phone once its iOS library and MLX are built for 26.2 (phase 1).
 
 ## mlx-serve changes (branch `claude/vibrant-brown-syo1wt`)
 
@@ -181,6 +262,12 @@ context.
 
 ## Benchmarking engines
 
+On the phone, both engines run the same prompts through the app, and each
+`generate()` logs one `[Perf]` line (`runtime=tensorfold` or `runtime=mlxserve`,
+the same fields). Compare those rows: reused tokens, prefill, TTFT, decode
+tok/s and footprint. TensorFold has no HTTP server, so the harness below
+covers mlx-serve and other HTTP engines on a Mac.
+
 1. Capture the app's real prompts: run `MCPZimEvalCLI` with prompt capture on.
    It writes `invocation-*.json` files with the exact rendered `prompt`.
 2. Start each engine on its own port with the same model (mlx-serve on
@@ -253,6 +340,17 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
   model writes them in its own order. A fast-path call injected by the app
   therefore differs from what the model would have written, which costs
   prefix-cache reuse on that turn, not correctness.
+- **TensorFold on the device, unverified.** The library cross-built for iOS
+  on Linux and the check tool compiled for macOS, but neither ran: the
+  `complete` check needs the model on a Mac, and the app needs a device.
+  TensorFold's profile was tuned on the A18 Pro, so re-measure it on the A19
+  Pro. Its 4.3 GiB peak was a bare app at 4K context; ours adds the app and
+  16K of state.
+- **Stream reuse depends on verbatim replies.** TensorFold keeps its stream
+  only if the next prompt contains the last reply byte for byte. If
+  ChatSession trims or rewrites a reply (say, a tool call it re-formats),
+  every turn re-prefills the whole conversation. `reused=0` in `[Perf]` shows
+  it.
 - **Linux-only verification.** Swift was compiled and tested on Linux:
   MCPZimKit's five Apple-only files (Darwin, os.Logger, CryptoKit, Mach) were
   swapped for Linux equivalents in a throwaway package, and the provider was
