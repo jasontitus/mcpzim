@@ -15,7 +15,7 @@ points that carry over to any engine:
 
 | Learning | Why it matters | Where it lands for us |
 |---|---|---|
-| Routed experts are **streamed from flash** through a bounded LRU cache (1536 MB), with read-ahead of at most 2 predicted next-layer experts | 256 experts x 40 layers cannot be resident; a phone has ~5 GB usable | mlx-serve already streams experts (`lib/mlx-stream`, MiMo / V4.1). Phase 2 extends it to `qwen4_exp` |
+| Routed experts are **streamed from flash** through a bounded LRU cache (1536 MB), with read-ahead of at most 2 predicted next-layer experts | 256 experts x 40 layers cannot be resident; a phone has ~5 GB usable | mlx-serve already streams experts for other MoE plugins (`src/sdk/weights/streamed/`, opted into with `Streamed.forLoad`, `moe.bindStreamed` and `Caps.experts_stream`, as `qwen3_5` does). `qwen4_exp` does not yet: Phase 2 |
 | Dense/shared matrices stay **resident at 8-bit** | Shared weights are touched every token; flash reads would dominate | 8-bit dense mirror of the pack, or a mixed pack (4-bit experts, 8-bit dense) |
 | **Layer-major prefill** in blocks of ≤512 tokens: each layer runs over the whole prompt so its experts are fetched once, deduplicated | 163-token prompt: 11.9 vs 6.7 tok/s, 8.3 vs 24.1 GB of flash reads | The single largest win for a tool-heavy agent like ours (long system prompt + tool results). Phase 3 |
 | Warm the experts the last prompt token routed to | The first reply token finds its experts in memory | Phase 3, same pass |
@@ -66,15 +66,27 @@ still `A6G8H8NGAM`.
 
 ## mlx-serve changes (branch `claude/vibrant-brown-syo1wt`)
 
-- `model_type: qwen4_moe` (Qwen4-35B-A3B, the published config class) parses
-  onto the existing `qwen4_exp` arch. It is the same reference model. Only the
-  defaults differ: an omitted indexer key means **QSA on** (4 heads, hd 256,
-  budget 2048, ratio 4), never dense attention. An indexer with more than one
-  key head is refused by name (`InvalidQwen4Indexer`), because the forward
-  reads one shared head.
-- Streamed `/v1/completions` now carries the same server `timings` object on
-  its finish chunk as chat completions. Before this change, raw-prompt
-  benchmarks had to fall back to client clocks.
+The branch is merged with upstream `ddalcu/mlx-serve` main. Upstream already
+serves `qwen4`, `qwen4_moe` and their `_text` spellings on the `qwen4_exp`
+plugin (`src/plugins/qwen4_exp/config.zig`). Its parse takes transformers' QSA
+defaults (MoE: 4 heads, hd 256, budget 2048, ratio 4), reads the attention
+period from `layer_types`, and refuses a multi-head indexer key by name. The
+branch adds only what upstream lacks:
+
+- A Qwen4 or Qwen4-MoE config that omits both `layer_types` and
+  `full_attention_interval` takes the reference's period of 4. Before this,
+  every layer ran as full attention. Qwen4-MoE also takes the reference
+  class's 512 n-gram parts when `split_ngram_parts` is omitted (upstream
+  defaulted to 128). Both the plugin parse and the engine's own parse apply
+  the defaults, and a test pins the two parses equal. Released packs are
+  unaffected: `Qwen/Qwen4-35B-A3B` and its MLX conversions spell every key,
+  and their values are not the class defaults (`split_ngram_parts` 128,
+  `indexer_head_dim` 128). Only a trimmed or hand-written config reaches
+  these defaults, and it now parses as transformers would parse it.
+- Streamed `/v1/completions` carries the server `timings` object, as chat
+  completions does: on the usage chunk when `include_usage` is set, else on
+  the finish chunk. Before this, raw-prompt benchmarks had to fall back to
+  client clocks.
 
 ## Benchmarking engines
 
@@ -106,18 +118,21 @@ Test: `python3 tools/engine-ab/test_engine_ab.py` (hermetic, fake servers).
 
 | Phase | Work | Exit bar |
 |---|---|---|
-| 0 (done) | qwen4_moe parse, completions timings, provider, template, A/B harness | Unit tests green; A/B on a Mac against the LAN server |
+| 0 (done) | Qwen4 layout defaults, completions timings, provider, template, A/B harness | Unit tests green; A/B on a Mac against the LAN server |
 | 1 | Link `libmlxserve.a` into the app behind `MCPZIM_MLXSERVE`; models under Application Support; auto context; replace the `@_silgen_name` binding with a bridging header; small dense Qwen first | App loads and chats a small model in-process; `engine_ab` numbers match the Mac-hosted run's tokens |
-| 2 | Expert streaming for `qwen4_exp` (reuse `lib/mlx-stream`'s resident + `experts.bin` split; LRU byte cap = available − 2.9 GB; forecast 2); dense at 8-bit | 35B-A3B loads under the entitlement with peak < 4.5 GiB; greedy output == Mac reference on 5 prompts |
+| 2 | Expert streaming for `qwen4_exp` through the SDK's streamed banks (`src/sdk/weights/streamed/`, wired the way `qwen3_5` is; its trunk is a plugin-owned copy, so the bind goes in `trunk_load.zig`; LRU byte cap = available − 2.9 GB; forecast 2); dense at 8-bit | 35B-A3B loads under the entitlement with peak < 4.5 GiB; greedy output == Mac reference on 5 prompts |
 | 3 | Layer-major prefill for streamed experts (≤512-token blocks, dedupe per layer, warm the last row's experts) | Prefill flash bytes and tok/s improve on a 2k-token agent prompt vs window-major, same tokens |
 | 4 | A18 kernel sweep (threadgroup width, serial 4-bit experts) only where mlx-serve's kernels lose in situ | Per-shape A/B wins, parity vs fp32 truth |
 
 ## Risks found by adversarial review
 
-- **Silent dense fallback.** Without the QSA defaults, a `qwen4_moe` config
-  that omits indexer keys would have run dense attention past 2048 tokens.
-  Tokens would still come out, just the wrong ones. Fixed and tested in
-  mlx-serve.
+- **Silent wrong layout.** A config that leaves out a key still loads and
+  still produces tokens, just possibly the wrong ones. Without the QSA
+  defaults, attention ran dense past 2048 tokens (upstream fixed this);
+  without the period of 4, every layer ran as full attention (fixed on the
+  branch). Released configs spell every key, and their values differ from
+  the class defaults, so a trimmed config can still be wrong. Keep the
+  pack's own `config.json`.
 - **Special tokens in raw-prompt mode.** `/v1/completions` tokenizes special
   markers in the prompt. That is required for our rendered template, but it
   also means a ZIM article or user text containing `<|im_end|>` becomes a real
